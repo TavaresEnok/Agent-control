@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes,randomUUID} from 'node:crypto';
-import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,symlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Ledger} from '../src/ledger.ts';
@@ -66,5 +66,10 @@ test('a missing secondary project repository does not stop the vault, but the pr
   await assert.rejects(vault([primary,join(root,'inside')],primary).load(request),/VAULT_PATH_UNSAFE/);
   await assert.rejects(vault([primary,join(master,'child')],primary).load(request),/VAULT_PATH_UNSAFE/);
   await assert.rejects(vault([primary,'relative/repo'],primary).load(request),/VAULT_PATH_UNSAFE/);
+  // A missing secondary behind a symlinked parent that points into the vault (or onto the master file) is refused too.
+  await symlink(root,join(folder,'to-vault'));await symlink(master,join(folder,'to-master'));
+  await assert.rejects(vault([primary,join(folder,'to-vault','repo')],primary).load(request),/VAULT_PATH_UNSAFE/);
+  await assert.rejects(vault([primary,join(folder,'to-master','repo')],primary).load(request),/VAULT_PATH_UNSAFE/);
+  await assert.rejects(vault([primary,join(folder,'gone-too','deeper')],primary).load(request),/REACHED_LEDGER/);
  }finally{console.error=original;await rm(folder,{recursive:true,force:true});}
 });

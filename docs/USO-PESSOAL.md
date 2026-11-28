@@ -285,7 +285,9 @@ Para o Claude, rode o comando num terminal do servidor (não pelo painel):
 3. Quando o CLI termina, o produto confere que `.credentials.json` foi gravado com refresh token. Só então a conta é registrada, o arquivo vai para a home da conta em modo `0600` e a resposta sai com `"state":"active"`.
 4. Se o CLI não gravou o login, a resposta é `CLAUDE_LOGIN_NOT_SAVED` e nenhuma conta fica registrada; rode de novo.
 
-Pelo painel, ou sem terminal, o Claude é recusado com `CLAUDE_LOGIN_TERMINAL_REQUIRED`. Para o Codex, o comando mostra a URL e o código do `codex login --device-auth`; abra a URL, informe o código e conclua o login (também pelo painel).
+Antes do login o comando confere a pasta `accounts/` (dono e modo `0700`) e apaga pastas `.login-*` mais velhas que o tempo de vida do login (10 minutos). Ctrl-C encerra o CLI (SIGTERM e, depois de alguns segundos, SIGKILL) e sai com `ACCOUNT_ADD_CANCELED`, sem conta ativa registrada.
+
+Pelo painel, ou sem terminal, o Claude é recusado com `CLAUDE_LOGIN_TERMINAL_REQUIRED`. Para o Codex, o comando mostra a URL e o código do `codex login --device-auth`; abra a URL, informe o código e conclua o login (também pelo painel). Pelo terminal, o comando espera o login terminar; se ele falhar, vencer ou for cancelado, a conta fica desabilitada e o comando diz como removê-la (`npm run gateway -- account-remove`). Ao aplicar um combo, vale a primeira conta Codex ativa que tenha `.codex/auth.json`; `CODEX_LOGIN_REQUIRED` só aparece quando nenhuma tem.
 
 Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" ou "sem cota até" a hora em que o provedor libera, e o aviso de login quando houver. Enquanto uma conta está sem cota, assumem as reservas do combo que estão em outra conta; as que estão na mesma conta esperam com ela. "Liberar agora" encerra a pausa na hora; se o provedor ainda estiver sem cota, a pausa volta no próximo job.
 

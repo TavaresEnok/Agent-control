@@ -1,7 +1,7 @@
 import {createCipheriv,createDecipheriv,randomBytes,randomUUID} from 'node:crypto';
 import {constants} from 'node:fs';
 import {open,realpath,stat,link,unlink} from 'node:fs/promises';
-import {isAbsolute,resolve,join,sep} from 'node:path';
+import {basename,dirname,isAbsolute,resolve,join,sep} from 'node:path';
 import {z} from 'zod';
 import {Id,Refusal} from './contracts.ts';
 import {ContextKeys,keyFingerprint} from './context-keys.ts';
@@ -17,6 +17,14 @@ const aad=(h:z.infer<typeof Header>)=>Buffer.from(JSON.stringify([h.schemaVersio
 const overlaps=(a:string,b:string)=>a===b||a.startsWith(b+sep)||b.startsWith(a+sep);
 const missingReported=new Set<string>();
 const isMissing=(error:unknown)=>['ENOENT','ENOTDIR'].includes(String((error as NodeJS.ErrnoException)?.code));
+/** Where a missing path would land: the realpath of its nearest existing parent plus the missing rest (a symlinked parent counts). */
+async function realMissingPath(path:string){
+ const rest=[basename(path)];
+ for(let parent=dirname(path);;parent=dirname(parent)){
+  try{return join(await realpath(parent),...rest);}
+  catch(error){if(!isMissing(error)||parent===dirname(parent))throw error;rest.unshift(basename(parent));}
+ }
+}
 const masterPaths=(masterFile:string)=>[masterFile,`${masterFile}.new`,`${masterFile}.old`];
 const MASTER_AUTH_ATTEMPTS=3;
 export type MasterProbe=(path:string,index:number)=>void;
@@ -140,6 +148,9 @@ export class ContextVault{
     // A missing secondary project repository cannot contain the vault; the primary one stays fatal.
     const secondary=this.primaryRepository!==undefined&&path!==this.primaryRepository&&this.protectedRepositories.includes(path);
     if(!secondary||!isMissing(error))throw error;
+    // Created later behind a symlinked parent, it could still land on the vault or the master file.
+    const landing=await realMissingPath(path);
+    if(overlaps(landing,this.root)||overlaps(landing,this.masterFile))throw new Refusal('VAULT_PATH_UNSAFE',403);
     if(!missingReported.has(path)){missingReported.add(path);console.error(`PROJECT_REPO_MISSING ${path}`);}
     continue;
    }

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,rm,stat,writeFile} from 'node:fs/promises';
+import {chmod,mkdir,mkdtemp,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
+import {AccountHomes} from '../src/account-homes.ts';
 import {Capacity} from '../src/capacity.ts';
 import {Refusal} from '../src/contracts.ts';
 import {Ledger} from '../src/ledger.ts';
 import {applyPersonalCombo,assertComboReviewerIndependent,assertPersonalComboAccounts,builtinCombos,findPersonalCombo,readOwnerCombos,setPersonalEvaluators,writeOwnerCombo} from '../src/personal-combos.ts';
+import {personalComboRefusal} from '../src/personal-conversation.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
 test('the built-in combos are Claude except the Codex reviewer, follow the AGENTS.md queue and never reserve a slot with itself',()=>{
@@ -63,6 +65,11 @@ test('a combo whose reviewer can never be independent of its programmers is refu
   await assert.rejects(applyPersonalCombo(untouched as never,'o',randomUUID(),'so-claude',dir),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_REVIEWER_NOT_INDEPENDENT');
   await assert.rejects(assertPersonalComboAccounts(untouched.pool as never,'o',randomUUID(),'so-claude',dir),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_REVIEWER_NOT_INDEPENDENT');
  }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('the owner reads why a combo was refused and what to do',()=>{
+ for(const code of ['COMBO_REVIEWER_NOT_INDEPENDENT','REVIEWER_INDEPENDENCE_IMPOSSIBLE'])assert.match(personalComboRefusal(code),/revisor.*provedor diferente.*Aplique um combo cujo revisor esteja em outro provedor/);
+ assert.match(personalComboRefusal('CODEX_LOGIN_REQUIRED'),/account-remove/);
 });
 
 test('a custom combo naming codex or grok still loads',async()=>{
@@ -190,5 +197,38 @@ test('applying a combo on one project leaves a profile that another project stil
   assert.equal(left.roles.manager.regular.includes(opus),false);
   await applyPersonalCombo(db,principal,projectB,'economia',dir);
   assert.equal(await enabled(opus),false);
+ }finally{await db.close();await database.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('a Codex account without login left first in the list does not hide a logged-in one',{skip:databaseUrl?false:'AC_TEST_DATABASE_URL is unset'},async()=>{
+ const database=await isolatedDatabase(databaseUrl!,'codexlogin'),db=new Ledger(database.url),dir=await mkdtemp(join(tmpdir(),'ac-combos-'));
+ try{
+  await db.migrate();
+  await db.pool.query("UPDATE ac_installation_activation SET mode='personal' WHERE id=1");
+  const principal='combo-owner',project=randomUUID(),capacity=new Capacity(db),accounts=join(dir,'accounts'),repo=join(dir,'repo');
+  await mkdir(accounts,{mode:0o700});await chmod(dir,0o700);await mkdir(repo,{mode:0o700});
+  await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)',[project,'Codex']);
+  await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')",[project,principal]);
+  await db.pool.query('INSERT INTO ac_control_admins VALUES($1)',[principal]);
+  await capacity.configure(principal,{programmingLimit:10,evaluationLimit:4});
+  const homes=new AccountHomes(db,accounts,[repo]);
+  const add=async(provider:'claude'|'codex',id:string)=>{
+   await capacity.addAccount(principal,project,{id,provider,label:provider,resourceIdentity:provider+':'+id,mode:'subscription_cli',eligibility:'documented_supported',eligibilitySource:'personal://owner',maxConcurrent:4});
+   await homes.initialize(principal,project,id);
+   return id;
+  };
+  // ORDER BY id puts the stale account (abandoned device login, no auth.json) first.
+  const stale=await add('codex','00000000-0000-4000-8000-'+randomUUID().slice(-12));
+  const good=await add('codex','ffffffff-0000-4000-8000-'+randomUUID().slice(-12));
+  await add('claude',randomUUID());
+  await assert.rejects(assertPersonalComboAccounts(db.pool,principal,project,'complexo',dir),(error:unknown)=>error instanceof Refusal&&error.code==='CODEX_LOGIN_REQUIRED');
+  await mkdir(join(accounts,good,'.codex'),{mode:0o700});
+  await writeFile(join(accounts,good,'.codex','auth.json'),'{}',{mode:0o600});
+  await assertPersonalComboAccounts(db.pool,principal,project,'complexo',dir);
+  const applied=await applyPersonalCombo(db,principal,project,'complexo',dir);
+  const snapshot=(await db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[project,applied.revision])).rows[0].snapshot;
+  const reviewer=(await db.pool.query('SELECT account_id FROM ac_profiles WHERE id=$1',[snapshot.roles.reviewer.regular[0]])).rows[0].account_id;
+  assert.equal(reviewer,good);
+  assert.notEqual(reviewer,stale);
  }finally{await db.close();await database.close();await rm(dir,{recursive:true,force:true});}
 });

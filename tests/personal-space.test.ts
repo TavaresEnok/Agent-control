@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {link, lstat, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {link, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Refusal} from '../src/contracts.ts';
-import {assertDiskSpaceForLaunch, assertSpaceBudgetForLaunch, launchDataDirectory, readSpaceVerdict, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useDiskMeasureForTests, useSpaceRemeasureForTests} from '../src/personal-disk.ts';
+import {assertDiskSpaceForLaunch, assertSpaceBudgetForLaunch, launchDataDirectory, readSpaceVerdict, remeasureInChild, sweepSpaceTemporaries, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useDiskMeasureForTests, useSpaceRemeasureForTests} from '../src/personal-disk.ts';
 import {assertBuildSpace} from '../src/personal-build-gate.ts';
 import {moduleCliFailureText} from '../src/personal-module-cli.ts';
 import {spaceNotice} from '../src/personal-health.ts';
-import {alignLayers, dedicatedBuilder, GB, layerUnion, measureDocker, measureSpace, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
+import {alignLayers, carryDockerFigures, dedicatedBuilder, GB, layerUnion, measureDocker, measureSpace, runSpaceCommand, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
 
 const L = (n: number) => 'sha256:' + String(n).padStart(64, '0');
 
@@ -340,4 +340,39 @@ test('o build de imagem passa pelo mesmo portão dos exames: disco e orçamento'
     const full = useDiskMeasureForTests(async () => 96);
     try { await assert.rejects(assertBuildSpace(file), {code: 'PERSONAL_DISK_FULL'}); } finally { full(); }
   } finally { restoreDisk(); await rm(root, {recursive: true, force: true}); }
+});
+
+test('the gate re-measure never writes a reading into another data directory, and killed writers leave no temporary behind', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'personal-space-remeasure-'));
+  try {
+    const gated = join(root, 'gated'), other = join(root, 'other');
+    await mkdir(gated, {mode: 0o700}); await mkdir(other, {mode: 0o700});
+    // An installation.json under the gated directory that names another data directory: nothing is measured or written.
+    const config = {schemaVersion: 1, mode: 'administration-only', activation: 'personal', databaseUrl: 'postgresql://postgres@127.0.0.1:1/none', dataDirectory: other,
+      project: {id: randomUUID(), label: 'P', repo: join(root, 'repo'), owner: 'o'}, http: {listen: '127.0.0.1', port: 8765, publicOrigin: 'http://127.0.0.1:8765'}};
+    await writeFile(join(gated, 'installation.json'), JSON.stringify(config), {mode: 0o600});
+    assert.equal(await runSpaceCommand([join(gated, 'installation.json'), '--diretorio-de-dados', gated], {load: async () => config as never,
+      docker: async () => { throw new Error('measured'); }} as never), 1);
+    await remeasureInChild(gated, 60_000);
+    assert.deepEqual(await readdir(other), []);
+    assert.deepEqual(await readdir(gated), ['installation.json']);
+    // A timeout kills the child at once and still returns.
+    const started = Date.now();
+    await remeasureInChild(gated, 1);
+    assert.ok(Date.now() - started < 30_000);
+    // A temporary whose writer is gone leaves; one of a live writer stays.
+    await writeFile(join(gated, `${SPACE_RECORD_FILE}.99999999.tmp`), '{}');
+    await writeFile(join(gated, `${SPACE_RECORD_FILE}.${process.pid}.tmp`), '{}');
+    await sweepSpaceTemporaries(gated);
+    assert.deepEqual((await readdir(gated)).sort(), ['installation.json', `${SPACE_RECORD_FILE}.${process.pid}.tmp`]);
+  } finally { await rm(root, {recursive: true, force: true}); }
+});
+
+test('a carried Docker figure with an unreadable origin date says no "há NaN h"', () => {
+  const at = new Date();
+  const categories = [{key: 'imagens', label: 'i', bytes: 1}, {key: 'conteineres', label: 'c', bytes: 0}, {key: 'volumes', label: 'v', bytes: 0}];
+  const carried = carryDockerFigures({...record(1, at), categories, incomplete: true}, {categories, measuredAt: 'ontem'});
+  assert.equal(carried.dockerFrom, 'ontem');
+  assert.ok(carried.problems.some(problem => problem.endsWith('da medição de ontem')));
+  assert.doesNotMatch(carried.problems.join('|'), /NaN/);
 });

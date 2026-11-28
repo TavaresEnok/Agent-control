@@ -2,10 +2,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
-import {lstat,mkdir,mkdtemp,readdir,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {chmod,lstat,mkdir,mkdtemp,readdir,readFile,realpath,rm,utimes,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {addProviderAccount} from '../src/account-add.ts';
+import {addProviderAccount,deviceLoginSettled} from '../src/account-add.ts';
 import {Refusal} from '../src/contracts.ts';
 import {Ledger} from '../src/ledger.ts';
 import {Projects} from '../src/projects.ts';
@@ -67,4 +67,51 @@ test('claude account-add runs the interactive login and registers the account on
  assert.deepEqual(await staging(),[]);
  assert.equal(await accounts(),1);
  assert.deepEqual((await ledger.pool.query('SELECT provider,enabled FROM ac_accounts WHERE id=$1',[result.accountId])).rows[0],{provider:'claude',enabled:true});
+});
+
+test('account-add checks the homes root before the login, sweeps stale staging, cancels cleanly and disables a Codex account whose device login failed',{skip:databaseUrl?false:'AC_TEST_DATABASE_URL is unset'},async t=>{
+ const fixture=await isolatedDatabase(databaseUrl!,'accountadd');
+ const area=await realpath(await mkdtemp(join(tmpdir(),'ac-account-add-')));
+ const path=process.env.PATH;
+ const ledger=new Ledger(fixture.url);
+ t.after(async()=>{process.env.PATH=path;await ledger.close();await fixture.close();await rm(area,{recursive:true,force:true});});
+ const repo=join(area,'repo'),data=join(area,'data'),homes=join(data,'accounts'),bin=join(area,'bin'),seen=join(area,'seen');
+ await mkdir(repo,{mode:0o700});await mkdir(data,{mode:0o700});await mkdir(bin);
+ execFileSync('git',['init','-q','-b','main',repo]);
+ const owner='owner@example.com',projectId=randomUUID();
+ await ledger.migrate();
+ await new Projects(ledger).register([{id:projectId,label:'p',repo,owner}]);
+ const config={activation:'personal',accountHomesDirectory:homes,dataDirectory:data,project:{id:projectId,label:'p',repo,owner},projects:[]} as never;
+ process.env.PATH=`${bin}:${path}`;
+ const accounts=async()=>Number((await ledger.pool.query('SELECT count(*)::int n FROM ac_accounts')).rows[0].n);
+
+ // An unsafe homes root is refused before the CLI runs.
+ await writeFile(join(bin,'claude'),`#!/bin/sh\ntouch "${seen}"\nexit 0\n`,{mode:0o700});
+ await mkdir(homes,{mode:0o755});await chmod(homes,0o755);
+ await assert.rejects(addProviderAccount(config,ledger,{provider:'claude',label:'Claude'},{interactive:true}),(error:unknown)=>error instanceof Refusal&&error.code==='ACCOUNT_HOME_ROOT_UNSAFE');
+ await assert.rejects(readFile(seen),/ENOENT/);
+ await chmod(homes,0o700);
+
+ // A staging folder older than the login lifetime leaves; a recent one (a login in progress) stays.
+ await mkdir(join(homes,'.login-old'),{mode:0o700});await mkdir(join(homes,'.login-new'),{mode:0o700});
+ const old=new Date(Date.now()-11*60_000);
+ await utimes(join(homes,'.login-old'),old,old);
+
+ // Ctrl-C during the Claude login: a CLI that ignores SIGTERM is killed, and the refusal says canceled; no account.
+ await writeFile(join(bin,'claude'),`#!/bin/sh\ntrap '' TERM\ntouch "${seen}"\nwhile true; do sleep 0.1; done\n`,{mode:0o700});
+ const cancel=new AbortController();
+ const pending=addProviderAccount(config,ledger,{provider:'claude',label:'Claude'},{interactive:true,signal:cancel.signal});
+ while(!await readFile(seen).then(()=>true,()=>false))await new Promise(resolve=>setTimeout(resolve,50));
+ cancel.abort();
+ await assert.rejects(pending,(error:unknown)=>error instanceof Refusal&&error.code==='ACCOUNT_ADD_CANCELED');
+ assert.equal(await accounts(),0);
+ assert.deepEqual((await readdir(homes)).filter(name=>name.startsWith('.login-')),['.login-new']);
+
+ // A Codex device login that ends in error leaves its account disabled; one that ends well stays enabled.
+ for(const [code,enabled] of [[1,false],[0,true]] as const){
+  await writeFile(join(bin,'codex'),`#!/bin/sh\necho 'Open https://auth.example.test/device and enter code: ABCD-1234'\nexit ${code}\n`,{mode:0o700});
+  const added=await addProviderAccount(config,ledger,{provider:'codex',label:'Codex '+code});
+  await deviceLoginSettled(added.accountId);
+  assert.equal((await ledger.pool.query('SELECT enabled FROM ac_accounts WHERE id=$1',[added.accountId])).rows[0].enabled,enabled,`exit ${code}`);
+ }
 });

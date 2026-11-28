@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {chmod, lstat, mkdir, mkdtemp, readFile, rename, rm} from 'node:fs/promises';
+import {chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
@@ -15,6 +15,10 @@ const sessions=new Map<string,ProviderLogin>();
 const terminalTimers=new Map<string,ReturnType<typeof setTimeout>>();
 let pendingLogins=0;
 const loginLifetime=10*60_000;
+/** A login CLI that ignores SIGTERM this long after an abort or a timeout gets SIGKILL. */
+const killGraceMs=5_000;
+/** Device logins still running, by account: the terminal command waits for them before closing the ledger. */
+const deviceLogins=new Map<string,Promise<void>>();
 type DeviceLoginOptions={signal?:AbortSignal;timeoutMs?:number;keepAlive?:boolean;
  /** True only when the owner runs account-add in a terminal: the Claude login is interactive and needs it. */
  interactive?:boolean};
@@ -57,7 +61,7 @@ function capture(accountId:string,chunk:Buffer){
 
 export function startDeviceLogin(login:ProviderLogin,home:string,options:DeviceLoginOptions={},release=reserveDeviceLogin()){
  const {provider,accountId}=login;
- const args=provider==='claude'?['setup-token']:['login','--device-auth'];
+ const args=['login','--device-auth'];
  const env=cliEnv(home,provider);
  let child:ReturnType<typeof spawn>;
  try{
@@ -131,16 +135,39 @@ async function runClaudeLogin(staging:string,options:DeviceLoginOptions){
   let child:ReturnType<typeof spawn>;
   try{child=spawn('claude',['auth','login','--claudeai'],{env,stdio:'inherit'});}
   catch{reject(new Refusal('CLAUDE_LOGIN_FAILED',409));return;}
-  const stop=()=>{try{child.kill('SIGTERM');}catch{/* already gone */}};
+  let escalate:ReturnType<typeof setTimeout>|undefined;
+  const stop=()=>{
+   try{child.kill('SIGTERM');}catch{/* already gone */}
+   escalate??=setTimeout(()=>{try{child.kill('SIGKILL');}catch{/* already gone */}},killGraceMs).unref();
+  };
   const timer=setTimeout(stop,options.timeoutMs??loginLifetime);
   options.signal?.addEventListener('abort',stop,{once:true});
-  child.once('error',()=>{clearTimeout(timer);options.signal?.removeEventListener('abort',stop);reject(new Refusal('CLAUDE_LOGIN_FAILED',409));});
-  child.once('close',()=>{clearTimeout(timer);options.signal?.removeEventListener('abort',stop);resolveLogin();});
+  const settle=()=>{clearTimeout(timer);clearTimeout(escalate);options.signal?.removeEventListener('abort',stop);};
+  child.once('error',()=>{settle();reject(new Refusal('CLAUDE_LOGIN_FAILED',409));});
+  child.once('close',()=>{settle();resolveLogin();});
  });
  options.signal?.throwIfAborted();
  // The exit code alone is not trusted: the file is the record of a login.
  await assertClaudeLoginSaved(join(staging,'.credentials.json'));
 }
+
+/** Staging folders (`.login-*`) left by a login that outlived its lifetime (a killed process never ran its cleanup). */
+async function sweepStaleStaging(root:string,now=Date.now()){
+ for(const name of await readdir(root)){
+  if(!name.startsWith('.login-'))continue;
+  const path=join(root,name);
+  const info=await lstat(path).catch(()=>undefined/* gone meanwhile */);
+  if(info?.isDirectory()&&info.uid===process.geteuid?.()&&now-info.mtimeMs>loginLifetime)await rm(path,{recursive:true,force:true});
+ }
+}
+
+/** An account registered by an add that did not finish (or whose login ended in error) stays, but disabled. */
+async function disableAccount(ledger:Ledger,accountId:string){
+ await ledger.pool.query('UPDATE ac_accounts SET enabled=false,revision=revision+1 WHERE id=$1 AND enabled',[accountId]);
+}
+
+/** Resolves when the device login started for `accountId` ended and, on error or abort, its account was disabled. */
+export function deviceLoginSettled(accountId:string){return deviceLogins.get(accountId)??Promise.resolve();}
 
 /** Registers one real subscription account and starts device login. Secrets stay in the private home.
  * A login file is never copied: two homes would share one refresh token, and the first renewal in one of them
@@ -155,10 +182,15 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
  if(provider==='claude'&&!options.interactive)throw new Refusal('CLAUDE_LOGIN_TERMINAL_REQUIRED',409);
  options.signal?.throwIfAborted();
  let release:(()=>void)|undefined=reserveDeviceLogin();
- let staging:string|undefined;
+ let staging:string|undefined,registered:string|undefined,finished=false;
+ const repositories=[config.project.repo,...config.projects.map(project=>project.repo)];
+ const homes=new AccountHomes(ledger,root,repositories);
  try{
-  // Create the private homes directory before any ledger write, so a missing directory cannot leave an account without a home.
+  // Create the private homes directory before any ledger write, so a missing directory cannot leave an account without a home,
+  // and refuse an unsafe one before the login: credentials never land in a folder the product would not use.
   await mkdir(root,{recursive:true,mode:0o700});
+  await homes.checkRoot();
+  await sweepStaleStaging(root);
   // The Claude login runs before any ledger write: a login that saves nothing leaves no account behind.
   if(provider==='claude'){
    staging=await mkdtemp(join(root,'.login-'));
@@ -175,12 +207,12 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   const subject=createHash('sha256').update(provider+'\0'+accountId).digest('hex');
   for(const profile of ACCOUNT_ADD_ROLES[provider])
    await capacity.registerModel(owner,{provider,model:profile.model,efforts:['low','medium','high'],roles:[...ACCOUNT_ADD_MODEL_ROLES],source:'personal://account-add'});
+  registered=accountId;
   await capacity.addAccount(owner,projectId,{id:accountId,provider,label,resourceIdentity:provider+':'+subject,mode:'subscription_cli',eligibility:'documented_supported',eligibilitySource:'personal://owner',maxConcurrent:2});
   for(const profile of ACCOUNT_ADD_ROLES[provider])
    await capacity.addProfile(owner,projectId,{id:randomUUID(),accountId,model:profile.model,effort:'medium',role:profile.role});
   await capacity.observeQuota(owner,accountId,{status:'available',source:'personal://account-add',ttlSeconds:3600});
-  const repositories=[config.project.repo,...config.projects.map(project=>project.repo)];
-  await new AccountHomes(ledger,root,repositories).initialize(owner,projectId,accountId);
+  await homes.initialize(owner,projectId,accountId);
   const home=resolve(root,accountId);
   const login:ProviderLogin={accountId,provider,label,state:'pending'};
   if(staging){
@@ -188,15 +220,26 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
    await rename(join(staging,'.credentials.json'),target);
    await chmod(target,0o600);
    await assertClaudeLoginSaved(target);
+   finished=true;
    rememberTerminal(login,'active');
    return sessions.get(accountId)!;
   }
   const reserved=release!;
   release=undefined;
-  void startDeviceLogin(login,home,options,reserved);
+  const ended=startDeviceLogin(login,home,options,reserved);
+  finished=true;
+  // A device login that ends in error, times out or is canceled leaves its account disabled, so it cannot shadow a good one.
+  const settled=ended.then(async()=>{if(sessions.get(accountId)?.state!=='active')await disableAccount(ledger,accountId);})
+   .catch(()=>{console.error('PROVIDER_LOGIN_DISABLE_FAILED');})
+   .finally(()=>{deviceLogins.delete(accountId);});
+  deviceLogins.set(accountId,settled);
   const deadline=Date.now()+4000;
   while(Date.now()<deadline&&sessions.get(accountId)?.state==='pending'&&!sessions.get(accountId)?.url)await new Promise(resolve=>setTimeout(resolve,200));
   return sessions.get(accountId)??{...login,state:'error' as const};
+ }catch(error){
+  if(registered&&!finished)await disableAccount(ledger,registered).catch(()=>{console.error('ACCOUNT_ADD_DISABLE_FAILED');});
+  if(options.signal?.aborted)throw new Refusal('ACCOUNT_ADD_CANCELED',409);
+  throw error;
  }finally{
   release?.();
   if(staging)await rm(staging,{recursive:true,force:true});

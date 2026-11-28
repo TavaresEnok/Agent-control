@@ -29,7 +29,6 @@ const ComboFile=z.object({schemaVersion:z.literal(1),combos:z.array(PersonalComb
 const slot=(provider:ComboSlot['provider'],model:string,effort:ComboSlot['effort'],count=1,reserve?:ComboReserve):ComboSlot=>
  ({provider,model,effort,count,...(reserve?{reserve}:{})});
 
-const sol=(effort:ComboSlot['effort']):ComboReserve=>({provider:'codex',model:'gpt-6.1-sol',effort});
 const sonnet=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-sonnet-5-5',effort});
 const opus=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-opus-5-5',effort});
 /** The three teams the owner asked for. Every role but the reviewer is Claude (AGENTS.md: Codex is off, Grok was retired):
@@ -202,7 +201,17 @@ export function snapshotProfileIds(snapshot:unknown):string[]{
 }
 
 type Queryable={query:(text:string,values?:unknown[])=>Promise<{rows:Array<Record<string,unknown>>}>};
-/** First enabled account per provider the project can use. Refuses when a provider the combo names has none, or a Codex login is missing. Read-only. */
+/** An enabled Codex account is usable when it is not a CLI subscription, or its home holds `.codex/auth.json`. */
+async function codexLoggedIn(c:Queryable,row:Record<string,unknown>){
+ if(String(row.mode??'')!=='subscription_cli')return true;
+ const home=(await c.query('SELECT root_path FROM ac_account_homes WHERE account_id=$1',[String(row.id)])).rows[0];
+ if(typeof home?.root_path!=='string')return false;
+ try{await requireCodexAuthFile(join(home.root_path,String(row.id)));return true;}
+ catch(error){if(error instanceof Refusal)return false;throw error;}
+}
+
+/** First enabled account per provider the project can use; for Codex, the first one logged in, so a stale account left by an
+ * abandoned device login does not hide a good one. Refuses when a provider the combo names has none, or no Codex account has its login. Read-only. */
 async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:readonly SlotUse[]){
  const accountRows=(await c.query(`SELECT a.id,a.provider,a.mode FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
   WHERE x.project_id=$1 AND a.owner_id=$2 AND a.enabled ORDER BY a.id`,[projectId,owner])).rows;
@@ -211,13 +220,10 @@ async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:read
  for(const provider of ['claude','grok','codex'] as const)
   if(uses.some(use=>use.slot.provider===provider||use.slot.reserve?.provider===provider)&&!accounts.has(provider))throw new Refusal(accountRequired(provider));
  if(uses.some(use=>use.slot.provider==='codex'||use.slot.reserve?.provider==='codex')){
-  const accountId=accounts.get('codex')!;
-  const mode=String(accountRows.find(row=>String(row.id)===accountId)?.mode??'');
-  if(mode==='subscription_cli'){
-   const home=(await c.query('SELECT root_path FROM ac_account_homes WHERE account_id=$1',[accountId])).rows[0];
-   if(typeof home?.root_path!=='string')throw new Refusal('CODEX_LOGIN_REQUIRED');
-   await requireCodexAuthFile(join(home.root_path,accountId));
-  }
+  let chosen:string|undefined;
+  for(const row of accountRows)if(String(row.provider)==='codex'&&await codexLoggedIn(c,row)){chosen=String(row.id);break;}
+  if(!chosen)throw new Refusal('CODEX_LOGIN_REQUIRED');
+  accounts.set('codex',chosen);
  }
  return accounts;
 }

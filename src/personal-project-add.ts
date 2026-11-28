@@ -30,7 +30,7 @@ const accountMissing=(name:string,provider:string)=>`Falta a conta ${name} com l
 const addMessages:Record<string,string>={
  CLAUDE_ACCOUNT_REQUIRED:accountMissing('Claude','claude'),
  CODEX_ACCOUNT_REQUIRED:accountMissing('Codex','codex'),
- CODEX_LOGIN_REQUIRED:accountMissing('Codex','codex'),
+ CODEX_LOGIN_REQUIRED:accountMissing('Codex','codex')+' Uma conta Codex que ficou sem login sai com npm run gateway -- account-remove <instalação.json> <conta> --sim.',
  GROK_ACCOUNT_REQUIRED:accountMissing('Grok','grok'),
  QUALITY_POLICY_REQUIRED:'O projeto principal ainda não tem política de qualidade; nada foi gravado. Rode npm run personal:setup -- <instalação.json> e repita o --add.',
  PROJECT_REPOSITORY_PERMISSIONS:'O repositório e o .git precisam pertencer ao usuário do serviço e não podem ter escrita para grupo ou outros. Comando sugerido: chmod go-w <repo> <repo>/.git',
@@ -216,13 +216,7 @@ export async function addPersonalProject(installationPath:string,repository:stri
   if(options?.insideRoot)await assertRepositoryInsideRoot(options.insideRoot,repo);
   // Before any write: the connect step must be able to give each pending project its first policies.
   // Otherwise the project would sit half-added in installation.json and the ledger, and every retry would fail.
-  await assertConnectReady(ledger,config,project.id,project.repo);
-  try{
-   await projectRepositoryIdentity(repo);
-  }catch{
-   // projectRepositoryIdentity throws when permissions or git identity are invalid (e.g. mode & 0o022 !== 0 or uid mismatch)
-   throw new Refusal('PROJECT_REPOSITORY_PERMISSIONS',400);
-  }
+  await assertConnectReady(ledger,config,project.id);
   await backupInstallation(installationPath,clean);
   if(!existing){
    const raw=JSON.parse(await readFile(installationPath,'utf8')) as {projects?:Installation['project'][]};
@@ -239,7 +233,7 @@ export async function addPersonalProject(installationPath:string,repository:stri
 /** Read-only. Mirrors what personalConnect needs for the projects it will connect (the primary when it has no
  * conversation yet, and the one being added): an existing capacity revision or accounts for the first combo, and an
  * existing quality revision or one it can copy (the primary's, or the native bootstrap default). */
-async function assertConnectReady(ledger:Ledger,config:Installation,projectId:string,repo:string){
+async function assertConnectReady(ledger:Ledger,config:Installation,projectId:string){
  const listed=new Set((config.managerTransport?.contexts??[]).map(item=>item.projectId));
  const boot=Boolean(config.nativeBootstrap&&config.nativeBootstrap.state!=='disabled'&&config.nativeBootstrap.state!=='bench');
  const has=async(table:'ac_policy_revisions'|'ac_quality_policies',id:string)=>
@@ -248,9 +242,11 @@ async function assertConnectReady(ledger:Ledger,config:Installation,projectId:st
  const pending=[...(listed.has(primary)?[]:[primary]),...(projectId===primary?[]:[projectId])];
  for(const id of pending){
   // personalConnect publishes the template on the checked-out branch: a detached HEAD would fail after the writes.
-  const checkout=id===primary?config.project.repo:repo;
-  try{execFileSync('/usr/bin/git',['-C',checkout,'symbolic-ref','--short','HEAD'],{stdio:['ignore','pipe','pipe']});}
-  catch{throw new Error('REPOSITORY_BRANCH_REQUIRED');}
+  // The new repository's branch was already checked by canonicalRepository.
+  if(id===primary){
+   try{execFileSync('/usr/bin/git',['-C',config.project.repo,'symbolic-ref','--short','HEAD'],{stdio:['ignore','pipe','pipe']});}
+   catch{throw new Error('REPOSITORY_BRANCH_REQUIRED');}
+  }
   // A new project inherits the primary's accounts, so the combo is checked against them.
   if(!await has('ac_policy_revisions',id))await assertPersonalComboAccounts(ledger.pool,config.project.owner,primary,PERSONAL_FIRST_COMBO,config.dataDirectory);
   if(!await has('ac_quality_policies',id)&&!await has('ac_quality_policies',primary)&&!boot)throw new Refusal('QUALITY_POLICY_REQUIRED',409);
@@ -274,6 +270,9 @@ async function canonicalRepository(repository:string){
  let topReal:string;
  try{topReal=await realpath(top);}catch{throw new Error('NOT_A_GIT_REPOSITORY');}
  if(topReal!==repo)throw new Error('NOT_A_GIT_REPOSITORY');
+ // An unsafe repository (owner, group or other write, a moved .git) is refused as such before its branch is looked at.
+ try{await projectRepositoryIdentity(repo);}
+ catch{throw new Refusal('PROJECT_REPOSITORY_PERMISSIONS',400);}
  if(git(['symbolic-ref','--short','HEAD'])===undefined)throw new Error('REPOSITORY_BRANCH_REQUIRED');
  return repo;
 }

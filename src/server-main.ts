@@ -61,9 +61,16 @@ async function main(){
   const cancel=new AbortController(),abort=()=>cancel.abort();
   process.once('SIGINT',abort);process.once('SIGTERM',abort);
   try{
-   const {addProviderAccount}=await import('./account-add.ts');
-   console.log(JSON.stringify(await addProviderAccount(config,ledger,{provider,label,authFile},{signal:cancel.signal,keepAlive:true,interactive:Boolean(process.stdin.isTTY&&process.stdout.isTTY)})));
-  }finally{await ledger.close();}
+   const {addProviderAccount,deviceLoginSettled,providerLogin}=await import('./account-add.ts');
+   const added=await addProviderAccount(config,ledger,{provider,label,authFile},{signal:cancel.signal,keepAlive:true,interactive:Boolean(process.stdin.isTTY&&process.stdout.isTTY)});
+   console.log(JSON.stringify(added));
+   // The device login goes on after the code is shown; the ledger stays open so a failed or canceled one can disable its account.
+   await deviceLoginSettled(added.accountId);
+   if(added.provider!=='claude'&&providerLogin(added.accountId)?.state!=='active'){
+    console.error(`O login do ${provider} não terminou; a conta ${added.accountId} ficou desabilitada. Remova-a com npm run gateway -- account-remove ${path} ${added.accountId} --sim e rode o account-add de novo.`);
+    process.exitCode=1;
+   }
+  }finally{process.off('SIGINT',abort);process.off('SIGTERM',abort);await ledger.close();}
   return;
  }
  if(command==='account-remove'){
@@ -349,6 +356,7 @@ main().catch(error=>{
  const detail=error instanceof Refusal&&code==='MIGRATIONS_PENDING'?migrationsPendingText
   :error instanceof Refusal&&code==='CLAUDE_LOGIN_TERMINAL_REQUIRED'?'O login do Claude é interativo. Rode num terminal do servidor: npm run gateway -- account-add <instalação> claude <nome>, e conclua o login no navegador.'
   :error instanceof Refusal&&(code==='CLAUDE_LOGIN_NOT_SAVED'||code==='CLAUDE_LOGIN_FAILED')?'O claude auth login não gravou .credentials.json com refresh token; nenhuma conta foi registrada. Rode o account-add de novo e conclua o login.'
+  :error instanceof Refusal&&code==='ACCOUNT_ADD_CANCELED'?'Cancelado; nenhuma conta ativa foi registrada.'
   :error instanceof Refusal&&code==='AUTH_FILE_COPY_REFUSED'?'Login copiado não é aceito: as duas cópias dividem o mesmo refresh token e a primeira renovação derruba a outra (talvez o seu próprio CLI). Faça o login próprio da conta num terminal do servidor: npm run gateway -- account-add <instalação> <provider> <nome>'
   :'inspect private configuration, initialization and service availability; secrets are not logged.';
  console.error('INSTALLATION_COMMAND_FAILED ('+code+'): '+detail);

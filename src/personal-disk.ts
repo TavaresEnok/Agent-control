@@ -1,4 +1,4 @@
-import {lstat, readFile, statfs} from 'node:fs/promises';
+import {lstat, readdir, readFile, rm, statfs} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {Refusal} from './contracts.ts';
@@ -177,15 +177,35 @@ function warnOncePerHour(key: string, text: string, now = Date.now()) {
 export const SPACE_REMEASURE_TIMEOUT_MS = 60_000;
 type Remeasure = (dataDirectory: string, timeoutMs: number) => Promise<void>;
 const productRoot = resolve(import.meta.dirname, '..');
-/** `personal:espaco` in a child process, killed at the timeout: the walk of the disk is synchronous and must not hold the event
- * loop of the gateway. The installation lives at <dataDirectory>/installation.json (personal mode); another layout is not guessed. */
-const defaultRemeasure: Remeasure = async (dataDirectory, timeoutMs) => {
+/** Removes `space-last.json.<pid>.tmp` files whose writer is gone (a measurement killed between write and rename). */
+export async function sweepSpaceTemporaries(dataDirectory: string): Promise<void> {
+  const pattern = /^space-last\.json\.(\d+)\.tmp$/;
+  for (const name of await readdir(dataDirectory).catch(() => [] as string[])) {
+    const pid = Number(pattern.exec(name)?.[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    let alive = true;
+    try { process.kill(pid, 0); } catch (error) { alive = (error as NodeJS.ErrnoException).code === 'EPERM'; }
+    if (!alive) await rm(join(dataDirectory, name), {force: true});
+  }
+}
+
+/** `personal:espaco` in a child process, killed with its whole process group at the timeout: the walk of the disk is synchronous
+ * and must not hold the event loop of the gateway. The installation lives at <dataDirectory>/installation.json (personal mode);
+ * another layout is not guessed, and the child measures only when that file names this same data directory. */
+export const remeasureInChild: Remeasure = async (dataDirectory, timeoutMs) => {
   const file = join(dataDirectory, 'installation.json');
   if (!(await lstat(file).then(info => info.isFile(), () => false))) return;
-  const {execFile} = await import('node:child_process');
-  await new Promise<void>(done => execFile(process.execPath, ['--import', 'tsx', join(productRoot, 'src', 'personal-space.ts'), file],
-    {cwd: productRoot, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024}, () => done()));
+  const {spawn} = await import('node:child_process');
+  await new Promise<void>(done => {
+    const child = spawn(process.execPath, ['--import', 'tsx', join(productRoot, 'src', 'personal-space.ts'), file, '--diretorio-de-dados', dataDirectory],
+      {cwd: productRoot, detached: true, stdio: 'ignore'});
+    const timer = setTimeout(() => { try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } }, timeoutMs);
+    child.once('error', () => { clearTimeout(timer); done(); });
+    child.once('close', () => { clearTimeout(timer); done(); });
+  });
+  await sweepSpaceTemporaries(dataDirectory);
 };
+const defaultRemeasure = remeasureInChild;
 // Under `node --test` (NODE_TEST_CONTEXT) the gate never measures the real Docker daemon and product repository by itself: a fixture
 // installation would be judged by the machine's real images. A test that wants the measurement installs one with useSpaceRemeasureForTests.
 let remeasure: Remeasure | undefined = process.env.NODE_TEST_CONTEXT ? undefined : defaultRemeasure;

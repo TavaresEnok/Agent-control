@@ -53,6 +53,8 @@ export class AccountHomes{
    return {handle,info:identity(opened),uid:String(uid)};
   }catch(error){await handle.close();throw error;}
  }
+ /** Refuses an unsafe homes root, or one that overlaps a protected repository, without creating anything. */
+ async checkRoot(){const root=await this.rootHandle();await root.handle.close();}
  private async homeInfo(root:FileHandle,rootIdentity:Identity,accountId:string,uid:string){
   const expected=join(this.root,accountId),anchored=join('/proc/self/fd',String(root.fd),accountId);
   const info=await lstat(anchored,{bigint:true});

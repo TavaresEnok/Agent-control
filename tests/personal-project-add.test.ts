@@ -31,6 +31,8 @@ test('adding a repository registers it once, shares accounts and publishes polic
    execFileSync('git',['-C',repo,'-c','user.name=Fixture','-c','user.email=fixture@invalid','commit','--allow-empty','-m','base'],{stdio:'ignore'});
   };
   gitRepo(primary);gitRepo(secondary);gitRepo(inside);gitRepo(foreign);gitRepo(dbonly);
+  // git init follows the umask; a group-writable .git would be refused as unsafe before the checks this test is about.
+  for(const repo of [primary,secondary,inside,foreign,dbonly])await chmod(join(repo,'.git'),0o755);
   const owner='owner@example.com',primaryId=randomUUID(),contextId=randomUUID(),managerAccount=randomUUID(),programmerAccount=randomUUID();
   const managerProfile=randomUUID(),programmerProfile=randomUUID(),dbProject=randomUUID();
   const installation={schemaVersion:1,mode:'administration-only',activation:'personal',databaseUrl:fixture.url,dataDirectory:data,
@@ -106,6 +108,8 @@ test('adding a repository registers it once, shares accounts and publishes polic
   await check.close();check=undefined;
 
   await chmod(secondary,0o775);await chmod(join(secondary,'.git'),0o775);
+  // Also on a detached HEAD: the unsafe repository is refused as such, before git is asked about the branch.
+  execFileSync('git',['-C',secondary,'checkout','-q','--detach'],{stdio:'ignore'});
   await assert.rejects(
    ()=>addPersonalProject(file,secondary,'Segundo'),
    (err:unknown)=>{
@@ -116,6 +120,7 @@ test('adding a repository registers it once, shares accounts and publishes polic
     return true;
    },
   );
+  execFileSync('git',['-C',secondary,'checkout','-q','-'],{stdio:'ignore'});
   assert.deepEqual(await readFile(file),beforeFile);
   await assert.rejects(()=>stat(join(data,'installation.json.before-add-Segundo')),{code:'ENOENT'});
   check=new Ledger(fixture.url);

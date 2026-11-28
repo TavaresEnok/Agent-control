@@ -1,7 +1,7 @@
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {lstatSync, readdirSync, readFileSync, realpathSync} from 'node:fs';
-import {chmod, rename, writeFile} from 'node:fs/promises';
+import {chmod, rename, rm, writeFile} from 'node:fs/promises';
 import {homedir, tmpdir} from 'node:os';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -472,11 +472,12 @@ export function carryDockerFigures(report: SpaceReport, previous: unknown): Spac
     : before.incomplete === true ? (typeof before.dockerFrom === 'string' ? before.dockerFrom : undefined)
     : typeof before.measuredAt === 'string' ? before.measuredAt : undefined;
   if (!from) return report;
-  const hoursOld = Math.max(0, Math.floor((Date.parse(report.measuredAt) - Date.parse(from)) / 3_600_000));
+  const age = Date.parse(report.measuredAt) - Date.parse(from);
+  const since = Number.isFinite(age) ? ` (há ${Math.max(0, Math.floor(age / 3_600_000))} h)` : '';
   const categories = report.categories.map(item => DOCKER_CATEGORIES.includes(item.key) ? {...item, bytes: Math.max(item.bytes, old.get(item.key)!)} : item);
   const acBytes = categories.reduce((sum, item) => sum + item.bytes, 0);
   return {...report, categories, acBytes, state: spaceState(acBytes, report.budgetGB, report.alertRatio), dockerFrom: from,
-    problems: [...report.problems, `Docker sem medição: mantidos os números de imagens, contêineres e volumes da medição de ${from} (há ${hoursOld} h)`]};
+    problems: [...report.problems, `Docker sem medição: mantidos os números de imagens, contêineres e volumes da medição de ${from}${since}`]};
 }
 
 /** Grava o último resultado em <dataDirectory>/space-last.json (0600, troca atômica), lido pelo portão de admissão.
@@ -487,9 +488,11 @@ export async function writeSpaceRecord(dataDirectory: string, report: SpaceRepor
   let previous: unknown = null;
   if (report.incomplete) try { previous = JSON.parse(readFileSync(path, 'utf8')); } catch { /* sem anterior: fica incompleta */ }
   const recorded = carryDockerFigures(report, previous);
-  await writeFile(temporary, JSON.stringify(recorded, null, 1) + '\n', {mode: 0o600});
-  await chmod(temporary, 0o600);
-  await rename(temporary, path);
+  try {
+    await writeFile(temporary, JSON.stringify(recorded, null, 1) + '\n', {mode: 0o600});
+    await chmod(temporary, 0o600);
+    await rename(temporary, path);
+  } catch (error) { await rm(temporary, {force: true}); throw error; }
   return path;
 }
 
@@ -517,9 +520,15 @@ export function renderSpaceReport(report: SpaceReport, options: {byProject?: boo
 
 export async function runSpaceCommand(argv: readonly string[], deps: SpaceDeps & {load?: typeof loadInstallation; print?: (line: string) => void} = {}): Promise<number> {
   const args = [...argv], path = args.shift();
+  // Internal: the launch gate's re-measure names the data directory it gates, so a reading never lands in another one.
+  const at = args.indexOf('--diretorio-de-dados'), expected = at < 0 ? undefined : args.splice(at, 2)[1];
   const known = new Set(['--json', '--por-projeto']);
-  if (!path || path.startsWith('--') || args.some(arg => !known.has(arg))) throw new Error('Uso: npm run personal:espaco -- <instalação.json> [--json] [--por-projeto]');
+  if (!path || path.startsWith('--') || args.some(arg => !known.has(arg)) || (at >= 0 && !expected)) throw new Error('Uso: npm run personal:espaco -- <instalação.json> [--json] [--por-projeto]');
   const config = await (deps.load ?? loadInstallation)(resolve(path));
+  if (expected !== undefined && resolve(config.dataDirectory) !== resolve(expected)) {
+    console.error(`A instalação ${path} usa outro diretório de dados (${config.dataDirectory}); nada foi medido para ${expected}.`);
+    return 1;
+  }
   const report = await measureSpace(config, deps);
   await writeSpaceRecord(config.dataDirectory, report);
   const print = deps.print ?? ((line: string) => console.log(line));
