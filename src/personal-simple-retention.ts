@@ -13,6 +13,7 @@ import {mountedInside,protectedDigests,type RetentionDeps} from './personal-arti
 import {commonToolTag} from './simple-tools-image.ts';
 import {storageSettings} from './storage-config.ts';
 import {Id} from './contracts.ts';
+import {installationName,LABEL_INSTALLATION} from '../scripts/ac-labels.mjs';
 
 export {discardableTempContents,simpleTempRetention} from './temp-retention.ts';
 
@@ -206,12 +207,15 @@ const moduleEntrypoint=/\/(?:opt\/banco\/collector\.rb|(?:qa|prontidao|desempenh
 /** Stopped containers, unused volumes and unpinned images of the AC leave only after this long. */
 export const DOCKER_MIN_AGE_MS=day;
 
-/** An image of the AC (by name or module entrypoint) that no pin, no container and no configuration names, built more than 24 h ago.
- * Protection comes from the pins (module digest.txt files, design-image-digest.txt, the native bootstrap including its retired
- * images, verification runs, other installations on the daemon) and from use, never from a name. Removal is by id, never forced. */
-export function removableSimpleImage(image:Image,pins:Set<string>,used:Set<string>,now=Date.now()){
+/** An image of the AC (by name, module entrypoint or the label `com.agent-control.installation=<installation>`) that no pin, no
+ * container and no configuration names, built more than 24 h ago. The label covers an image that lost its tag to a newer build and
+ * whose registration as a candidate failed. Protection comes from the pins (module digest.txt files, design-image-digest.txt, the
+ * native bootstrap including its retired images, verification runs, other installations on the daemon) and from use, never from a
+ * name. The 24 h count from the image's own creation time. Removal is by id, never forced. */
+export function removableSimpleImage(image:Image,pins:Set<string>,used:Set<string>,now=Date.now(),installation?:string){
  const names=[...(image.RepoTags??[]),...(image.RepoDigests??[])];
- const owned=names.some(n=>ownedImageName.test(n))||moduleEntrypoint.test(JSON.stringify(image.Config.Entrypoint));
+ const labelled=installation!==undefined&&image.Config.Labels?.[LABEL_INSTALLATION]===installation;
+ const owned=labelled||names.some(n=>ownedImageName.test(n))||moduleEntrypoint.test(JSON.stringify(image.Config.Entrypoint));
  const created=Date.parse(image.Created??'');
  return owned&&Number.isFinite(created)&&now-created>DOCKER_MIN_AGE_MS&&!used.has(image.Id)&&!pins.has(image.Id)&&!names.some(n=>pins.has(n)||pins.has(n.split('@').at(-1)!));
 }
@@ -266,6 +270,8 @@ export type SimpleDockerDeps={
  retention?:RetentionDeps;
  /** Which of these native job ids are terminal in the database. The default reads the ledger; failure keeps every native container. */
  terminalJobs?:(config:Installation,ids:string[])=>Promise<Set<string>>;
+ /** Runs one image removal under the installation's exclusive image lock. Tests observe it. */
+ imageLock?:(operation:()=>Promise<boolean>)=>Promise<boolean>;
 };
 
 async function defaultTerminalJobIds(config:Installation,ids:string[]){
@@ -276,8 +282,10 @@ async function defaultTerminalJobIds(config:Installation,ids:string[]){
  }finally{await ledger.close();}
 }
 
+/** The exclusive image lock is taken per image removal (recheck and `docker image rm`), not for the whole pass: a module exam that
+ * selects its image meanwhile waits at most one removal. */
 export async function simpleDockerRetention(config:Installation,apply:boolean,deps:SimpleDockerDeps={}){
- return withInstallationImageLock(config.dataDirectory,false,()=>retainDockerResources(config,apply,deps));
+ return retainDockerResources(config,apply,deps);
 }
 
 async function inspectAll(run:(args:string[])=>Promise<string>):Promise<Container[]>{
@@ -320,22 +328,29 @@ async function retainDockerResources(config:Installation,apply:boolean,deps:Simp
  const tools=await toolsPin();
  if(tools)pins.add(tools);
  const used=new Set(containers.map(c=>c.Image));
+ const installation=installationName(config.dataDirectory);
  const ids=[...new Set(words(await run(['image','ls','-aq','--no-trunc'])))];
  const images:Image[]=ids.length?JSON.parse(await run(['image','inspect',...ids])):[];
+ const lock=deps.imageLock??((operation:()=>Promise<boolean>)=>withInstallationImageLock(config.dataDirectory,false,operation));
  for(const image of images){
-  if(!removableSimpleImage(image,pins,used,now()))continue;
+  if(!removableSimpleImage(image,pins,used,now(),installation))continue;
   // Never force removal. With multiple tags, deleting by ID fails safely; avoid
   // dropping a tag that has since moved to a newer build.
   try{
    if(apply){
-    const fresh=await protectedDigests(config,deps.retention??{},result,{apply});
-    const [current]=JSON.parse(await run(['image','inspect',image.Id]));
-    const currentPins=new Set([...fresh.pinned,...fresh.foreign,...fresh.retired]);
-    const currentTools=await toolsPin();
-    if(currentTools)currentPins.add(currentTools);
-    const currentUsed=new Set((await inspectAll(run)).map(c=>c.Image));
-    if(!removableSimpleImage(current,currentPins,currentUsed,now()))continue;
-    await run(['image','rm',image.Id]);
+    // Under the lock, so no exam selects this image between the recheck and the removal.
+    const removed=await lock(async()=>{
+     const fresh=await protectedDigests(config,deps.retention??{},result,{apply});
+     const [current]=JSON.parse(await run(['image','inspect',image.Id]));
+     const currentPins=new Set([...fresh.pinned,...fresh.foreign,...fresh.retired]);
+     const currentTools=await toolsPin();
+     if(currentTools)currentPins.add(currentTools);
+     const currentUsed=new Set((await inspectAll(run)).map(c=>c.Image));
+     if(!removableSimpleImage(current,currentPins,currentUsed,now(),installation))return false;
+     await run(['image','rm',image.Id]);
+     return true;
+    });
+    if(!removed)continue;
    }
    lines.push((apply?'Imagem removida ':'Imagem elegível ')+image.Id);
   }catch{lines.push('Imagem preservada pelo Docker '+image.Id);}

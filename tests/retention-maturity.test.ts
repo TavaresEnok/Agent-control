@@ -19,6 +19,7 @@ import pg from 'pg';
 
 const HOUR=3600_000,DAY=24*HOUR;
 const sha=(c:string)=>'sha256:'+c.repeat(64);
+const own=(n:number)=>'sha256:'+'0'.repeat(63)+String(n);
 const gitEnv={PATH:'/usr/bin:/bin',HOME:'/nonexistent',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_TERMINAL_PROMPT:'0',LC_ALL:'C',
  GIT_AUTHOR_NAME:'t',GIT_AUTHOR_EMAIL:'t@example.invalid',GIT_COMMITTER_NAME:'t',GIT_COMMITTER_EMAIL:'t@example.invalid'};
 const git=(cwd:string,...args:string[])=>execFileSync('git',['-c','core.hooksPath=/dev/null',...args],{cwd,env:gitEnv,encoding:'utf8'}).trim();
@@ -34,7 +35,7 @@ async function base(){return realpathSync(await mkdtemp(join(tmpdir(),'retention
 // ---- Docker ------------------------------------------------------------------------------------------------------
 
 type FakeContainer={Id:string;Name:string;Image:string;Created:string;State:{Status:string;Running:boolean;FinishedAt?:string};Config:{Labels:Record<string,string>|null};Mounts:{Source:string;Name?:string}[]};
-type FakeImage={Id:string;Created:string;RepoTags:string[];RepoDigests:string[];Config:{Entrypoint:null}};
+type FakeImage={Id:string;Created:string;RepoTags:string[];RepoDigests:string[];Config:{Entrypoint:null;Labels?:Record<string,string>}};
 function fakeDocker(state:{containers:FakeContainer[];images:FakeImage[];volumes:{Name:string;CreatedAt:string;Labels:Record<string,string>|null}[]}){
  const calls:string[][]=[];
  const fail=(message:string)=>Object.assign(new Error(message),{stderr:message});
@@ -71,7 +72,7 @@ test('Docker retention: stopped AC containers, unpinned AC images and labelled o
   writeFileSync(join(product,'deploy','modules','qa','digest.txt'),sha('b')+'\n');
   writeFileSync(join(product,'deploy','design-image-digest.txt'),'localhost:5000/ac-design:fixada@'+sha('9')+'\n');
   const ended=randomUUID(),running=randomUUID();
-  const img=(c:string,tags:string[],digests:string[]=[],created=old):FakeImage=>({Id:sha(c),Created:created,RepoTags:tags,RepoDigests:digests,Config:{Entrypoint:null}});
+  const img=(c:string,tags:string[],digests:string[]=[],created=old,labels?:Record<string,string>):FakeImage=>({Id:sha(c),Created:created,RepoTags:tags,RepoDigests:digests,Config:{Entrypoint:null,...(labels?{Labels:labels}:{})}});
   const box=(id:string,name:string,image:string,status:'exited'|'running',finished:string,labels:Record<string,string>|null=null):FakeContainer=>
    ({Id:id,Name:'/'+name,Image:image,Created:old,State:{Status:status,Running:status==='running',FinishedAt:finished},Config:{Labels:labels},Mounts:[]});
   const state={
@@ -95,6 +96,10 @@ test('Docker retention: stopped AC containers, unpinned AC images and labelled o
     img('1',['ajust-erp/web:antiga']),
     img('2',['ac-module-qa:recente'],[],recent),
     img('5',['ac-native-execution:job-terminal']),
+    // Untagged by a newer build and never registered: owned through the installation label ('data', the data directory's name).
+    {...img('0',[],[],old,{'com.agent-control.installation':'data'}),Id:own(1)},
+    {...img('0',[],[],recent,{'com.agent-control.installation':'data'}),Id:own(2)},
+    {...img('0',[],[],old,{'com.agent-control.installation':'outra'}),Id:own(3)},
    ],
    volumes:[
     {Name:'ac-orfao-rotulado',CreatedAt:old,Labels:{'com.agent-control.project':'p'}},
@@ -111,14 +116,24 @@ test('Docker retention: stopped AC containers, unpinned AC images and labelled o
    nativeBootstrap:{state:'active',planning:{imageId:sha('3')},execution:{workerImage:sha('4'),toolsImage:sha('4'),retiredImages:[{workerImage:sha('c'),toolsImage:sha('4')}]}}} as unknown as Installation;
   const deps={docker:fake.docker,now:()=>now,terminalJobs:async(_c:Installation,ids:string[])=>new Set(ids.filter(id=>id===ended)),
    retention:{productRoot:product,sharedRefsRoot:join(root,'refs'),verifyRunImages:async()=>[]}};
-  const preview=await simpleDockerRetention(config,false,deps);
+  let locks=0;
+  const preview=await simpleDockerRetention(config,false,{...deps,imageLock:async(operation:()=>Promise<boolean>)=>{locks++;return operation();}});
+  assert.equal(locks,0,'a preview takes no image lock');
+  assert.ok(preview.includes('Imagem elegível '+own(1)));
   assert.ok(preview.includes('Contêiner parado elegível ac-native-worker-'+ended));
   assert.ok(preview.includes('Contêiner parado preservado (job ainda não terminal no banco) ac-native-tools-'+running));
   assert.equal(state.containers.length,7,'a preview removes nothing');
-  const applied=await simpleDockerRetention(config,true,deps);
+  let held=false,lockedRemovals=0;
+  const locking=async(args:string[])=>{if(args[0]==='image'&&args[1]==='rm'){assert.ok(held,'image removal outside the lock');lockedRemovals++;}return fake.docker(args);};
+  const applied=await simpleDockerRetention(config,true,{...deps,docker:locking,imageLock:async(operation:()=>Promise<boolean>)=>{
+   // The lock is per removal: never held across containers, volumes or another image.
+   assert.equal(held,false);held=true;try{return await operation();}finally{held=false;}
+  }});
+  assert.equal(lockedRemovals,4);
   assert.deepEqual(state.containers.map(c=>c.Name.slice(1)).sort(),['ac-native-tools-'+running,'ac-perf-recente','ac-personal-pg','ac-test-db-journal','ajust_test_db'].sort());
-  // a (unpinned), d ("design" in the name protects nothing) and 5 (its only container left) go.
-  assert.deepEqual(state.images.map(i=>i.Id).sort(),[sha('b'),sha('c'),sha('9'),sha('e'),sha('f'),sha('1'),sha('2')].sort());
+  // a (unpinned), d ("design" in the name protects nothing), 5 (its only container left) and own(1) (labelled for this installation) go;
+  // own(2) is labelled ours but recent, own(3) belongs to another installation.
+  assert.deepEqual(state.images.map(i=>i.Id).sort(),[sha('b'),sha('c'),sha('9'),sha('e'),sha('f'),sha('1'),sha('2'),own(2),own(3)].sort());
   assert.deepEqual(state.volumes.map(v=>v.Name).sort(),['0f00anonimo','ac-rotulado-recente']);
   assert.ok(applied.includes('Volume removido ac-orfao-rotulado'));
   assert.equal(fake.calls.some(args=>args.includes('builder')||args.includes('prune')||args.includes('system')),false,'never a prune on the shared daemon');
