@@ -226,6 +226,7 @@ test('na guarda, a mudança no checkout que o teste não fez vira aviso; a grava
     assert.equal(run.status,0,run.stdout+run.stderr);
     assert.match(run.stdout,/AVISO arquivos versionados mudaram[^]*editor\.test\.ts: git docs\/ESTADO\.md/);
     assert.match(run.stdout,/editor\.test\.ts: git em-edicao\.txt/);
+    assert.match(run.stdout,/RECOMENDAÇÃO rode a suíte de novo num checkout limpo/);
     assert.doesNotMatch(run.stderr,/deixou resíduos/);
   }finally{rmSync(sandbox,{recursive:true,force:true});}
 });

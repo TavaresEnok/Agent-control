@@ -234,7 +234,11 @@ async function main(){
   const foreign=left.filter(leak=>leak.foreign&&!shared.includes(leak));
   const own=left.filter(leak=>!shared.includes(leak)&&!foreign.includes(leak));
   if(shared.length)console.log(sharedLeakReport(shared));
-  if(foreign.length)console.log(foreignGitReport(foreign));
+  if(foreign.length){
+    console.log(foreignGitReport(foreign));
+    // Um arquivo já sujo que um teste sobrescreveu também cai aqui: só um checkout limpo separa os dois casos.
+    console.log('RECOMENDAÇÃO rode a suíte de novo num checkout limpo (worktree de integração sem edições): com o checkout sujo a guarda não separa a edição à mão de um teste que grava arquivo versionado.');
+  }
   if(own.length)console.error(leakReport(own));
   process.exitCode=failures.length||own.length?1:0;
 }
