@@ -15,6 +15,7 @@ import {
 } from './exam-provider.ts';
 import type {Ledger, VerificationModule} from './ledger.ts';
 import {safeFailureCode} from './exam-login.ts';
+import {preLaunchFailureCode} from './exam-breaker.ts';
 import {readPrivateFile, type Installation} from './installation.ts';
 import {type ModuleExamProvider, moduleExamProviders} from './module-exam-egress.ts';
 import type {ModuleExamCollectorContext} from './module-exam-collector-proof.ts';
@@ -430,10 +431,9 @@ function createModuleExamNativeWorker(input: WorkerInput): ModuleExamWorker {
         // Retirement can be resumed from the journal if housekeeping fails.
         await supervisor.retireTerminal(principal, authority, jobId).catch(() => undefined /* resumed from the journal by the retirement sweep */);
         if (outcome.state === 'failed') {
-          // The pre-launch receipt carries the login reason in lower case (exam_login_stale and siblings): the exam
-          // must stop on it, not retry every file against the same expired login.
-          const reported = typeof outcome.failureCode === 'string' && /^exam_login_[a-z_]+$/.test(outcome.failureCode)
-            ? outcome.failureCode.toUpperCase() : outcome.failureCode;
+          // The pre-launch receipt carries its reason in lower case: a login reason must stop the exam and an
+          // infrastructure reason (docker_*, native_*) must reach the breaker, not turn into a provider failure.
+          const reported = preLaunchFailureCode(outcome.failureCode);
           throw examJobExited(new Refusal(safeFailureCode(reported, 'MODULE_EXAM_PROVIDER_FAILED')));
         }
         return outcome.output;

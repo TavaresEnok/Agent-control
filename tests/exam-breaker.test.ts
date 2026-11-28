@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {EXAM_MODEL_CALL_LIMIT, ExamBreaker, ExamStop, isInfrastructureFailure} from '../src/exam-breaker.ts';
+import {EXAM_MODEL_CALL_LIMIT, ExamBreaker, ExamStop, isInfrastructureFailure, preLaunchFailureCode} from '../src/exam-breaker.ts';
+import {safeFailureCode} from '../src/exam-login.ts';
 import {examPreflight, ExamDependencyDown} from '../src/exam-preflight.ts';
 
 test('três falhas iguais de infraestrutura seguidas abrem o disjuntor', () => {
@@ -38,6 +39,36 @@ test('falha de conteúdo não conta: o modelo respondeu', () => {
     assert.equal(isInfrastructureFailure(code), true, code);
   }
   assert.equal(breaker.stopped, null);
+});
+
+test('tempo esgotado e recibos de pré-lançamento de infraestrutura contam para o disjuntor', () => {
+  for (const code of ['MODULE_EXAM_TIMEOUT', 'DOCKER_CREATE_REFUSED', 'MODULE_EXAM_TOOLS_CREATE_LOST']) assert.equal(isInfrastructureFailure(code), true, code);
+  const reported = (reason: string) => safeFailureCode(preLaunchFailureCode(reason), 'MODULE_EXAM_PROVIDER_FAILED');
+  assert.equal(reported('docker_create_refused'), 'DOCKER_CREATE_REFUSED');
+  assert.equal(reported('native_image_missing'), 'NATIVE_IMAGE_MISSING');
+  assert.equal(reported('module_exam_tools_create_lost'), 'MODULE_EXAM_TOOLS_CREATE_LOST');
+  assert.equal(reported('exam_login_stale'), 'EXAM_LOGIN_STALE');
+  assert.equal(reported('secret_in_task'), 'MODULE_EXAM_PROVIDER_FAILED');
+  assert.equal(reported('MODULE_EXAM_RESPONSE_INVALID'), 'MODULE_EXAM_RESPONSE_INVALID');
+  const breaker = new ExamBreaker();
+  for (const reason of ['docker_create_refused', 'docker_create_refused']) assert.equal(breaker.failure(reported(reason)), false);
+  assert.equal(breaker.failure(reported('docker_create_refused')), true);
+  assert.equal(breaker.stopped, 'DOCKER_CREATE_REFUSED');
+});
+
+test('cinco falhas seguidas de infraestrutura com códigos alternados abrem o disjuntor', () => {
+  const breaker = new ExamBreaker();
+  const codes = ['EXECUTION_TIMEOUT', 'MODULE_EXAM_TIMEOUT', 'EXECUTION_TIMEOUT', 'MODULE_EXAM_TIMEOUT'];
+  for (const code of codes) assert.equal(breaker.failure(code), false, code);
+  assert.equal(breaker.failure('WORKER_EXITED_WITHOUT_RESULT'), true);
+  assert.equal(breaker.stopped, 'WORKER_EXITED_WITHOUT_RESULT');
+  const reset = new ExamBreaker();
+  for (const code of codes) reset.failure(code);
+  reset.failure('MODULE_EXAM_RESPONSE_INVALID');
+  for (const code of codes) assert.equal(reset.failure(code), false, code);
+  reset.success();
+  for (const code of codes) assert.equal(reset.failure(code), false, code);
+  assert.equal(reset.stopped, null);
 });
 
 test('disco cheio para na primeira vez', () => {

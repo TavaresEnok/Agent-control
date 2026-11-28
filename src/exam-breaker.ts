@@ -2,6 +2,8 @@ import {Refusal} from './contracts.ts';
 
 /** Consecutive failures with the same infrastructure code that stop an exam. */
 export const EXAM_BREAKER_LIMIT = 3;
+/** Consecutive infrastructure failures, whatever their codes, that stop an exam. */
+export const EXAM_BREAKER_TOTAL_LIMIT = 5;
 /** The exam reached `economy.maxModelCalls`. */
 export const EXAM_MODEL_CALL_LIMIT = 'EXAM_MODEL_CALL_LIMIT';
 /** A dependency of the exam (egress proxy, database, pinned image) is down. */
@@ -14,7 +16,18 @@ export const EXAM_DEPENDENCY_DOWN = 'EXAM_DEPENDENCY_DOWN';
 export function isInfrastructureFailure(code: string): boolean {
   return /^EXECUTION_/u.test(code) || code === 'WORKER_EXITED_WITHOUT_RESULT' || /_EGRESS_/u.test(code)
     || /^NATIVE_/u.test(code) || /^PERSONAL_DISK_/u.test(code) || code === 'PERSONAL_SPACE_BUDGET_EXCEEDED'
-    || code === 'STORAGE_LOW_SPACE' || code === EXAM_DEPENDENCY_DOWN;
+    || code === 'STORAGE_LOW_SPACE' || code === EXAM_DEPENDENCY_DOWN || code === 'MODULE_EXAM_TIMEOUT' || /^DOCKER_/u.test(code)
+    || code === 'MODULE_EXAM_TOOLS_CREATE_LOST';
+}
+
+/**
+ * A pre-launch receipt carries its reason in lower case. Login reasons (exam_login_*) and infrastructure reasons
+ * (docker_*, native_*, module_exam_tools_create_lost) keep their meaning in upper case instead of collapsing into
+ * the fallback provider failure, so the exam stops on a stale login and the breaker sees the infrastructure.
+ */
+export function preLaunchFailureCode(code: unknown): unknown {
+  return typeof code === 'string' && /^(?:exam_login_[a-z_]+|docker_[a-z_]+|native_[a-z_]+|module_exam_tools_create_lost)$/u.test(code)
+    ? code.toUpperCase() : code;
 }
 
 /** Codes that stop the exam at the first occurrence: no space, a dependency down or the call ceiling reached. */
@@ -30,8 +43,8 @@ export class ExamStop extends Refusal {
 
 /**
  * One per exam, shared by examiner, visual critique and reviewer. Three failures in a row with the same infrastructure
- * code open it; a success or a content failure (the model answered) closes the streak; another infrastructure code
- * starts a new one. An immediate-stop code opens it at once.
+ * code open it, and so do five in a row with alternating codes; a success or a content failure (the model answered)
+ * closes both streaks; another infrastructure code starts a new same-code streak. An immediate-stop code opens it at once.
  */
 export class ExamBreaker {
   lastFailureCode: string | null = null;
@@ -39,21 +52,23 @@ export class ExamBreaker {
   calls = 0;
   stopped: string | null = null;
   private streakCode: string | null = null;
+  private infrastructureStreak = 0;
   constructor(readonly limit = EXAM_BREAKER_LIMIT, readonly maxCalls?: number) {}
 
   /** Records one failure. True when the breaker is (now) open. */
   failure(code: string): boolean {
     this.lastFailureCode = code;
     if (isImmediateStop(code)) { this.stopped ??= code; return true; }
-    if (!isInfrastructureFailure(code)) { this.streak = 0; this.streakCode = null; return this.stopped !== null; }
+    if (!isInfrastructureFailure(code)) { this.streak = 0; this.streakCode = null; this.infrastructureStreak = 0; return this.stopped !== null; }
     this.streak = this.streakCode === code ? this.streak + 1 : 1;
     this.streakCode = code;
-    if (this.streak >= this.limit) this.stopped ??= code;
+    this.infrastructureStreak++;
+    if (this.streak >= this.limit || this.infrastructureStreak >= EXAM_BREAKER_TOTAL_LIMIT) this.stopped ??= code;
     return this.stopped !== null;
   }
 
   /** The model answered: the infrastructure streak ends. */
-  success(): void { this.streak = 0; this.streakCode = null; }
+  success(): void { this.streak = 0; this.streakCode = null; this.infrastructureStreak = 0; }
 
   /** Before reserving a seat: throws ExamStop when the breaker is open or the call ceiling is reached. */
   admit(): void {
