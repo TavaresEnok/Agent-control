@@ -53,7 +53,7 @@ if(args[0]==='--contas'){
 const deviceLogin='npm run gateway -- account-add <instalação.json> claude Claude';
 if(args.includes('--import-logins')){
  console.error('--import-logins foi retirado: um login copiado divide o refresh token com o original e a primeira renovação derruba um dos dois (talvez o seu próprio CLI).');
- console.error('Faça o login por código, que cria um login próprio da conta: '+deviceLogin);
+ console.error('Faça o login próprio da conta, num terminal do servidor: '+deviceLogin);
  process.exit(1);
 }
 const repoArg=args[0]&&!args[0].startsWith('--')?args[0]:undefined,db=flag('--db');
@@ -95,7 +95,7 @@ run('node',['scripts/personal-setup.mjs',installation],images);
 const gateway=(...a)=>['--import','tsx','src/server-main.ts',...a];
 const registered=JSON.parse(capture('node',gateway('native-setup',installation),images).replace(/^[^{]*/,'')||'{}');
 const accountsMissing=()=>{
- say('falta registrar a conta Claude. Faça o login por código (rode e siga a URL):');
+ say('falta registrar a conta Claude. Rode num terminal do servidor e conclua o login que o claude abre:');
  console.log(`  npm run gateway -- account-add ${installation} claude Claude`);
  say('depois rode este mesmo comando de novo. A conversa do projeto ainda não foi criada.');
  process.exit(1);

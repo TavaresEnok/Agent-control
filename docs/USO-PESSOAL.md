@@ -28,7 +28,7 @@ Com as imagens dos workers já construídas (seção "Imagens dos workers") e um
 npm run personal:project -- /caminho/do/repositorio --db postgresql://usuario:senha@127.0.0.1:5432/banco --label meuprojeto
 ```
 
-O comando cria `~/.agent-control/<label>/installation.json` (fora do repositório, modo `0600`), inicializa o ledger, ativa o runtime nativo e cria a conversa. Sem conta registrada, ele para com código de saída 1 e mostra o comando `account-add` do login por código; faça o login e rode o mesmo comando de novo. Ele não copia login nenhum do seu usuário: uma cópia divide o refresh token com o original e a primeira renovação derruba um dos dois. Pode ser repetido sem duplicar nada.
+O comando cria `~/.agent-control/<label>/installation.json` (fora do repositório, modo `0600`), inicializa o ledger, ativa o runtime nativo e cria a conversa. Sem conta registrada, ele para com código de saída 1 e mostra o comando `account-add` do login da conta; rode-o num terminal, conclua o login e rode o mesmo comando de novo. Ele não copia login nenhum do seu usuário: uma cópia divide o refresh token com o original e a primeira renovação derruba um dos dois. Pode ser repetido sem duplicar nada.
 
 Depois, deixe os serviços permanentes (systemd do usuário; voltam depois de um reboot se `loginctl enable-linger $USER` estiver ativo):
 
@@ -271,13 +271,20 @@ A equipe de cada projeto é o combo aplicado. No combo `intermediário`, o geren
 npm run gateway -- account-add /caminho/instalacao.json claude "Claude"
 ```
 
-O comando mostra a URL e o código. Abra a URL, informe o código e conclua o login.
+Para o Claude, rode o comando num terminal do servidor (não pelo painel):
+
+1. `npm run gateway -- account-add <instalação.json> claude <nome>`.
+2. O comando abre `claude auth login --claudeai` no seu terminal, com a configuração numa pasta privada nova dentro de `accounts/`. Siga o que o CLI mostra: abra a URL, entre com a conta Claude que vai ser usada e, se ele pedir, cole o código de volta no terminal.
+3. Quando o CLI termina, o produto confere que `.credentials.json` foi gravado com refresh token. Só então a conta é registrada, o arquivo vai para a home da conta em modo `0600` e a resposta sai com `"state":"active"`.
+4. Se o CLI não gravou o login, a resposta é `CLAUDE_LOGIN_NOT_SAVED` e nenhuma conta fica registrada; rode de novo.
+
+Pelo painel, ou sem terminal, o Claude é recusado com `CLAUDE_LOGIN_TERMINAL_REQUIRED`. Para o Codex, o comando mostra a URL e o código do `codex login --device-auth`; abra a URL, informe o código e conclua o login (também pelo painel).
 
 Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" ou "sem cota até" a hora em que o provedor libera, e o aviso de login quando houver. Enquanto uma conta está sem cota, a reserva do combo assume os papéis dela. "Liberar agora" encerra a pausa na hora; se o provedor ainda estiver sem cota, a pausa volta no próximo job.
 
-Login copiado não é aceito: `account-add --auth-file` é recusado com `AUTH_FILE_COPY_REFUSED`. Duas homes com o mesmo arquivo dividem um refresh token; a primeira renovação troca o token e a outra cópia (talvez o seu próprio CLI) perde o login. Cada conta faz o seu login por código.
+Login copiado não é aceito: `account-add --auth-file` é recusado com `AUTH_FILE_COPY_REFUSED`. Duas homes com o mesmo arquivo dividem um refresh token; a primeira renovação troca o token e a outra cópia (talvez o seu próprio CLI) perde o login. Cada conta faz o seu próprio login.
 
-O arquivo do Claude fica em `.credentials.json` da home da conta. Um combo próprio que use Codex precisa de uma conta Codex (`account-add ... codex Codex`), cujo arquivo fica em `.codex/auth.json`. O painel também tem **Adicionar conta**. Esse botão executa o CLI no processo do gateway. A imagem `deploy/Dockerfile.personal` instala os CLIs; se você subir o gateway no host, o `account-add` acima já basta. Alternar contas quando a cota acaba pode violar os termos do provedor; a decisão é sua.
+O arquivo do Claude fica em `.credentials.json` da home da conta. Um combo próprio que use Codex precisa de uma conta Codex (`account-add ... codex Codex`), cujo arquivo fica em `.codex/auth.json`. O painel também tem **Adicionar conta**, que executa o CLI no processo do gateway; ele serve para o Codex, não para o Claude. A imagem `deploy/Dockerfile.personal` instala os CLIs; se você subir o gateway no host, o `account-add` acima já basta. Alternar contas quando a cota acaba pode violar os termos do provedor; a decisão é sua.
 
 Para retirar uma conta (por exemplo, a de um provedor que você deixou de assinar), use o comando do produto, nunca apague a home à mão:
 

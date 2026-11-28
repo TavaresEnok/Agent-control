@@ -26,7 +26,7 @@ export type PersonalProjectAccountsResult={
 
 const CONTAS_USAGE='Uso: npm run personal:project -- --contas <instalação.json> <id-ou-rótulo-do-projeto> <uuid>[,<uuid>...]|--todas';
 
-const accountMissing=(name:string,provider:string)=>`Falta a conta ${name} com login nesta instalação; nada foi gravado. Faça o login por código: npm run gateway -- account-add <instalação.json> ${provider} ${name}. Depois repita o --add.`;
+const accountMissing=(name:string,provider:string)=>`Falta a conta ${name} com login nesta instalação; nada foi gravado. Faça o login num terminal do servidor: npm run gateway -- account-add <instalação.json> ${provider} ${name}. Depois repita o --add.`;
 const addMessages:Record<string,string>={
  CLAUDE_ACCOUNT_REQUIRED:accountMissing('Claude','claude'),
  CODEX_ACCOUNT_REQUIRED:accountMissing('Codex','codex'),
