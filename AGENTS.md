@@ -66,7 +66,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 ## Instalação viva
 
 - Faça backup antes de qualquer mudança (`personal:backup`, que já roda o restore-check).
-- **Atualização:** `npm run personal:update -- <instalação> --para <commit>`, rodado no checkout vivo, depois da revisão e da suíte completa. Só avança por fast-forward com o checkout limpo, faz o backup, aplica as migrações (`initialize`), reinicia o gateway e grava o commit promovido; o vigia avisa quando o checkout vivo difere dele. Com migração pendente, o gateway sai com o código 78 e não reinicia em ciclo.
+- **Atualização:** `npm run personal:update -- <instalação> --para <commit>`, rodado no checkout vivo, depois da revisão e da suíte completa. Só avança por fast-forward do commit promovido com o checkout limpo, faz o backup, para os timers durante a troca, aplica as migrações (`initialize`), reinicia o gateway e grava o commit promovido; o vigia avisa quando o checkout vivo difere dele. Com migração pendente, o gateway sai com o código 78 e não reinicia em ciclo.
 - **Código não promovido:** nunca rode `initialize` nem outro comando sobre os dados vivos a partir de um worktree ou checkout que não seja o promovido.
 - **Painel:** construa só com `npm run personal:painel`. Faça primeiro numa pasta temporária, confira as páginas e guarde a cópia do `dist` anterior fora do repositório.
 

@@ -151,13 +151,13 @@ async function runClaudeLogin(staging:string,options:DeviceLoginOptions){
  await assertClaudeLoginSaved(join(staging,'.credentials.json'));
 }
 
-/** Staging folders (`.login-*`) left by a login that outlived its lifetime (a killed process never ran its cleanup). */
+/** Staging folders (`.login-*`) left by a login that outlived twice its lifetime (a killed process never ran its cleanup). */
 async function sweepStaleStaging(root:string,now=Date.now()){
  for(const name of await readdir(root)){
   if(!name.startsWith('.login-'))continue;
   const path=join(root,name);
   const info=await lstat(path).catch(()=>undefined/* gone meanwhile */);
-  if(info?.isDirectory()&&info.uid===process.geteuid?.()&&now-info.mtimeMs>loginLifetime)await rm(path,{recursive:true,force:true});
+  if(info?.isDirectory()&&info.uid===process.geteuid?.()&&now-info.mtimeMs>2*loginLifetime)await rm(path,{recursive:true,force:true});
  }
 }
 
@@ -229,7 +229,13 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   const ended=startDeviceLogin(login,home,options,reserved);
   finished=true;
   // A device login that ends in error, times out or is canceled leaves its account disabled, so it cannot shadow a good one.
-  const settled=ended.then(async()=>{if(sessions.get(accountId)?.state!=='active')await disableAccount(ledger,accountId);})
+  // A login that completed just as it was canceled or timed out left its file: that account is logged in and stays enabled.
+  const authFile=join(home,provider==='grok'?'.grok':'.codex','auth.json');
+  const settled=ended.then(async()=>{
+   if(sessions.get(accountId)?.state==='active')return;
+   if(await lstat(authFile).then(info=>info.isFile(),()=>false)){rememberTerminal(login,'active');return;}
+   await disableAccount(ledger,accountId);
+  })
    .catch(()=>{console.error('PROVIDER_LOGIN_DISABLE_FAILED');})
    .finally(()=>{deviceLogins.delete(accountId);});
   deviceLogins.set(accountId,settled);

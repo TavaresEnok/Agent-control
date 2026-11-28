@@ -83,6 +83,13 @@ export async function assertInstallationMigrations(ledger:Ledger){
  const code=await migrationRefusal(()=>ledger.pool.query<AppliedMigration>(appliedMigrationsQuery));
  if(code)throw new Refusal(code,503);
 }
+/** Refusal code when the installation's database schema does not match this checkout (pending, changed or ahead), null when it
+ * matches. An unreachable database throws. */
+export async function databaseMigrationRefusal(databaseUrl:string){
+ const pool=new pg.Pool({connectionString:databaseUrl,max:1,connectionTimeoutMillis:5000});
+ try{return await migrationRefusal(()=>pool.query<AppliedMigration>(appliedMigrationsQuery))??null;}
+ finally{await pool.end();}
+}
 /** Exit status for a refusal code: 78 (EX_CONFIG) for a schema that does not match the code, 1 otherwise. */
 export const MIGRATION_EXIT_STATUS=78;
 export function migrationExitCode(code:string){return /^MIGRATIONS?_/.test(code)?MIGRATION_EXIT_STATUS:1;}

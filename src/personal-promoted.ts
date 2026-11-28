@@ -42,7 +42,7 @@ export async function promotedCodeNotice(dataDirectory:string,root:string,git:Gi
  const promoted=await readPromoted(dataDirectory);
  if(!promoted)return null;
  const head=(await git(root,['rev-parse','HEAD'])).trim();
- const dirty=(await git(root,['status','--porcelain','--untracked-files=no','--',...PROMOTED_CODE_PATHS])).trim()!=='';
+ const dirty=(await git(root,['--no-optional-locks','status','--porcelain','--untracked-files=no','--',...PROMOTED_CODE_PATHS])).trim()!=='';
  if(head===promoted.commit&&!dirty)return null;
  const shown=`${head.slice(0,8)}${dirty?' com alterações':''}`;
  return {key:'promoted-code',repeatMs:PROMOTED_NOTICE_REPEAT_MS,

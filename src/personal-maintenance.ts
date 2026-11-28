@@ -19,9 +19,12 @@ import {composePersonalExecutionSupervisors} from './personal-runtime.ts';
 import {readCurrentVerifyDatabase,refreshVerifyDatabases,runVerifyDatabaseRetention,verifyDatabaseStampHasJava,verifyJavaDatabaseWanted} from './verify-db.ts';
 import {checkPersonalDockerDependencies} from './personal-docker-dependencies.ts';
 import {retireNativeImages} from './personal-retired-native-images.ts';
+import {databaseMigrationRefusal} from './installation-readiness.ts';
 
 
 export type MaintenanceDeps={
+ /** Refusal code when the database schema does not match the code (MIGRATIONS_PENDING and the like), null when it matches. */
+ migrations?:(config:Installation)=>Promise<string|null>;
  dockerDependencies?:typeof checkPersonalDockerDependencies;
  /** Runs a fixed docker command and returns its exit code. */
  docker?:(args:string[])=>Promise<number>;
@@ -685,6 +688,15 @@ async function runMaintenanceStages(config:Installation,file:string,deps:Mainten
  return lines;
 }
 
+/** The timers start the scheduled runs from the checkout's current files. Right after a promotion and before its migrations,
+ * those files expect a schema the database does not have yet: the run is skipped with one journal line instead of running new SQL
+ * on the old schema. An unreachable database is not a schema mismatch; the stages report it themselves. */
+async function scheduledSchemaSkip(config:Installation,file:string,deps:MaintenanceDeps,what:string):Promise<string[]|null>{
+ let code:string|null;
+ try{code=await (deps.migrations??(c=>databaseMigrationRefusal(c.databaseUrl)))(config);}catch{return null;}
+ return code?[`${what} pulada: o banco não confere com o código deste checkout (${code}). Rode npm run personal:update -- ${file} --para <commit> para aplicar as migrações.`]:null;
+}
+
 /** Weekly: the vulnerability databases, the retention of the installation and the dedicated build cache, each as its own stage.
  * Volumes, containers and images of other projects are never touched, and the shared daemon's cache is never pruned. The gateway keeps running. */
 export async function runPersonalMaintenance(argv:string[],deps:MaintenanceDeps={}){
@@ -705,6 +717,8 @@ export async function runPersonalMaintenance(argv:string[],deps:MaintenanceDeps=
  if(argv.length===2&&argv[1]==='--retencao-agendada'){
   const scheduled=await loadInstallation(resolve(argv[0]!));
   if(scheduled.activation!=='personal')throw new Refusal('MAINTENANCE_PERSONAL_REQUIRED');
+  const skip=await scheduledSchemaSkip(scheduled,resolve(argv[0]!),deps,'Retenção agendada');
+  if(skip)return skip;
   const mode=scheduled.retention?.automatic??'preview';
   if(mode!=='off')return runRetentionStages(scheduled,mode==='apply',{...deps,installationFile:resolve(argv[0]!)});
   await (deps.publishReferences??publishDaemonReferences)(scheduled);
@@ -713,7 +727,8 @@ export async function runPersonalMaintenance(argv:string[],deps:MaintenanceDeps=
  if(argv.length===2&&(argv[1]==='--manutencao-agendada'||argv[1]==='--estado-manutencao')){
   const scheduled=await loadInstallation(resolve(argv[0]!));
   if(scheduled.activation!=='personal')throw new Refusal('MAINTENANCE_PERSONAL_REQUIRED');
-  if(argv[1]==='--manutencao-agendada')return runMaintenanceStages(scheduled,resolve(argv[0]!),deps,{retention:true});
+  if(argv[1]==='--manutencao-agendada')return await scheduledSchemaSkip(scheduled,resolve(argv[0]!),deps,'Manutenção agendada')
+   ??runMaintenanceStages(scheduled,resolve(argv[0]!),deps,{retention:true});
   return describeStatus(scheduled,await readMaintenanceStatus(scheduled.dataDirectory),deps,(deps.now??(()=>new Date()))(),scheduled.retention?.automatic??'preview');
  }
  const parsed=parseMaintenanceArgs(argv);

@@ -92,10 +92,12 @@ test('account-add checks the homes root before the login, sweeps stale staging, 
  await assert.rejects(readFile(seen),/ENOENT/);
  await chmod(homes,0o700);
 
- // A staging folder older than the login lifetime leaves; a recent one (a login in progress) stays.
+ // A staging folder older than twice the login lifetime leaves; a recent one (a login in progress) stays.
  await mkdir(join(homes,'.login-old'),{mode:0o700});await mkdir(join(homes,'.login-new'),{mode:0o700});
- const old=new Date(Date.now()-11*60_000);
+ const old=new Date(Date.now()-21*60_000);
  await utimes(join(homes,'.login-old'),old,old);
+ const recent=new Date(Date.now()-11*60_000);
+ await utimes(join(homes,'.login-new'),recent,recent);
 
  // Ctrl-C during the Claude login: a CLI that ignores SIGTERM is killed, and the refusal says canceled; no account.
  await writeFile(join(bin,'claude'),`#!/bin/sh\ntrap '' TERM\ntouch "${seen}"\nwhile true; do sleep 0.1; done\n`,{mode:0o700});
@@ -114,4 +116,9 @@ test('account-add checks the homes root before the login, sweeps stale staging, 
   await deviceLoginSettled(added.accountId);
   assert.equal((await ledger.pool.query('SELECT enabled FROM ac_accounts WHERE id=$1',[added.accountId])).rows[0].enabled,enabled,`exit ${code}`);
  }
+ // A login that saved its file and still ended in error (canceled right after finishing) keeps the account enabled.
+ await writeFile(join(bin,'codex'),`#!/bin/sh\nmkdir -p "$CODEX_HOME"\nprintf '{}' > "$CODEX_HOME/auth.json"\nexit 1\n`,{mode:0o700});
+ const late=await addProviderAccount(config,ledger,{provider:'codex',label:'Codex tardio'});
+ await deviceLoginSettled(late.accountId);
+ assert.equal((await ledger.pool.query('SELECT enabled FROM ac_accounts WHERE id=$1',[late.accountId])).rows[0].enabled,true);
 });

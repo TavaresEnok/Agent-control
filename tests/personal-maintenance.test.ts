@@ -27,6 +27,23 @@ test('the restore proof picks the newest dated backup',async()=>{
 });
 
 
+test('scheduled retention and maintenance skip, with one line, while the schema does not match the checkout',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'scheduled-schema-'));
+ try{
+  const file=join(root,'installation.json');
+  const repo=join(root,'repo');await mkdir(repo);
+  await writeFile(file,JSON.stringify({schemaVersion:1,mode:'administration-only',activation:'personal',databaseUrl:'postgresql://x:x@localhost/db',dataDirectory:root,retention:{automatic:'apply'},project:{id:randomUUID(),label:'test',repo,owner:'test'},projects:[],http:{listen:'127.0.0.1',port:8765,publicOrigin:'http://localhost:8765'}}),{mode:0o600});
+  const fail=async()=>{throw new Error('ran on the old schema');};
+  const deps={migrations:async()=>'MIGRATIONS_PENDING',jobRetention:fail,verifyDatabaseRetention:fail,capacityWaitRetention:fail,artifactRetention:fail,publishReferences:fail,refreshDatabases:fail,docker:fail};
+  for(const [flag,label] of [['--retencao-agendada','Retenção agendada'],['--manutencao-agendada','Manutenção agendada']] as const){
+   const lines=await runPersonalMaintenance([file,flag],deps as never);
+   assert.equal(lines.length,1);
+   assert.ok(lines[0]!.startsWith(`${label} pulada`));
+   assert.match(lines[0]!,/MIGRATIONS_PENDING.*personal:update/);
+  }
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
 test('scheduled retention reads the current switch for each run',async()=>{
  const root=await mkdtemp(join(tmpdir(),'scheduled-retention-'));
  try{
@@ -34,7 +51,7 @@ test('scheduled retention reads the current switch for each run',async()=>{
   const repo=join(root,'repo');await mkdir(repo);
   const body:any={schemaVersion:1,mode:'administration-only',activation:'personal',databaseUrl:'postgresql://x:x@localhost/db',dataDirectory:root,project:{id:randomUUID(),label:'test',repo,owner:'test'},projects:[],http:{listen:'127.0.0.1',port:8765,publicOrigin:'http://localhost:8765'}};
   const observed:boolean[]=[];let published=0;
-  const deps={jobRetention:async(_config:any,apply:boolean)=>{observed.push(apply);return [];},verifyDatabaseRetention:async()=>[],capacityWaitRetention:async()=>[],artifactRetention:async()=>[],publishReferences:async()=>{published++;}};
+  const deps={migrations:async()=>null,jobRetention:async(_config:any,apply:boolean)=>{observed.push(apply);return [];},verifyDatabaseRetention:async()=>[],capacityWaitRetention:async()=>[],artifactRetention:async()=>[],publishReferences:async()=>{published++;}};
   for(const automatic of [undefined,'off','preview','apply']){if(automatic)body.retention={automatic};await writeFile(file,JSON.stringify(body),{mode:0o600});await runPersonalMaintenance([file,'--retencao-agendada'],deps);}
   assert.deepEqual(observed,[false,false,true]);
   assert.equal(published,1,'off still republishes the image pins for the other installations');

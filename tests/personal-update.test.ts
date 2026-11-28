@@ -3,9 +3,10 @@ import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {dirname,join,resolve} from 'node:path';
+import {basename,dirname,join,resolve} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {writePromoted} from '../src/personal-promoted.ts';
 import {runPersonalUpdate} from '../src/personal-update-cli.ts';
 
 async function fixture(t:TestContext){
@@ -115,80 +116,141 @@ async function checkout(t:TestContext){
  return {file,repo,git,data:join(dirname(file),'data')};
 }
 
-function promotionDeps(repo:string,file:string,calls:string[],overrides:Record<string,unknown>={}){
+
+type Fake={calls:string[];busy?:Set<string>;disabled?:Set<string>;fail?:string};
+/** systemctl, backup, initialize and the timer rewrite as fakes; calls records what touched the units, in order. */
+function promotionDeps(repo:string,file:string,fake:Fake,overrides:Record<string,unknown>={}){
  let elapsed=0;
+ const {calls}=fake,name=basename(dirname(file));
+ const step=(name:string)=>{calls.push(name);if(fake.fail===name)throw new Error('synthetic '+name);};
  return {
   root:repo,
-  backup:async()=>{calls.push('backup');},
-  initialize:async()=>{calls.push('initialize');},
-  timers:async()=>{calls.push('timers');},
-  systemctl:async([action,,property]:string[])=>{
-   if(property?.includes('ExecStart'))return `WorkingDirectory=${repo}\nLoadState=loaded\nExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node --import tsx ${join(repo,'src/server-main.ts')} serve ${file} ; ignore_errors=no ; pid=1 }\n`;
-   if(action==='restart'){calls.push('restart');return '';}
+  backup:async()=>step('backup'),
+  initialize:async()=>step('initialize'),
+  timers:async()=>step('timers'),
+  systemctl:async(argv:string[])=>{
+   const [action,unit,property]=argv;
+   if(action==='show'){
+    if(property?.includes('ExecStart'))return `WorkingDirectory=${repo}\nLoadState=loaded\nExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node --import tsx ${join(repo,'src/server-main.ts')} serve ${file} ; ignore_errors=no ; pid=1 }\n`;
+    if(property==='--property=ActiveState')return `ActiveState=${fake.busy?.has(unit!)?'active':'inactive'}\n`;
+    if(property==='--property=UnitFileState')return `UnitFileState=${fake.disabled?.has(unit!)?'disabled':'enabled'}\n`;
+    return active;
+   }
    if(action==='reset-failed')return '';
-   return active;
+   step(`${action} ${argv.slice(1).map(item=>item.replace(/^agent-control-/,'').replace(`-${name}.`,'.')).join(' ')}`);
+   return '';
   },
   now:()=>elapsed,wait:async(ms:number)=>{elapsed+=ms;},panel:async()=>true,
   ...overrides,
  };
 }
+const allTimers='watch.timer retention.timer backup.timer maintenance.timer restore-proof.timer';
 
-test('--para fast-forwards the clean live checkout after the backup, refreshes changed timers and records the promoted commit',async t=>{
+async function commitOn(git:(...args:string[])=>string,repo:string,branch:string,files:Record<string,string>){
+ git('checkout','-qB',branch);
+ for(const [path,text] of Object.entries(files)){await mkdir(dirname(join(repo,path)),{recursive:true});await writeFile(join(repo,path),text);}
+ git('add','.');git('commit','-qm',branch);
+ const commit=git('rev-parse','HEAD');
+ git('checkout','-q','vivo');
+ return commit;
+}
+
+test('--para stops the timers before the fast-forward, restarts what changed and only then brings the enabled timers back',async t=>{
  const {file,repo,git,data}=await checkout(t);
  const previous=git('rev-parse','HEAD');
- git('checkout','-qb','integracao');
- await writeFile(join(repo,'src/personal-timers.ts'),'novo\n');
- git('add','.');git('commit','-qm','dois');
- const target=git('rev-parse','HEAD');
- git('checkout','-q','vivo');
- const calls:string[]=[];
- const output=await runPersonalUpdate([file,'--para','integracao'],promotionDeps(repo,file,calls,{
-  backup:async()=>{assert.equal(git('rev-parse','HEAD'),previous);calls.push('backup');},
-  initialize:async()=>{assert.equal(git('rev-parse','HEAD'),target);calls.push('initialize');},
+ const target=await commitOn(git,repo,'integracao',{'src/docker-filter.ts':'novo\n','web/index.html':'x\n','upstream/cezar/docs/site/package-lock.json':'{}\n'});
+ const fake:Fake={calls:[],disabled:new Set(['agent-control-restore-proof-'+basename(dirname(file))+'.timer'])};
+ const output=await runPersonalUpdate([file,'--para','integracao'],promotionDeps(repo,file,fake,{
+  backup:async()=>{assert.equal(git('rev-parse','HEAD'),previous);fake.calls.push('backup');},
+  initialize:async()=>{assert.equal(git('rev-parse','HEAD'),target);fake.calls.push('initialize');},
  }));
- assert.deepEqual(calls,['backup','initialize','restart','timers']);
+ // First promotion (no promoted.json): the timer units are rewritten and the gateway unit hint is printed anyway.
+ assert.deepEqual(fake.calls,['backup',`stop ${allTimers}`,'initialize','restart docker-filter.service','restart gateway.service','timers',
+  'start watch.timer retention.timer backup.timer maintenance.timer']);
  assert.equal(git('rev-parse','HEAD'),target);
  assert.equal(git('rev-parse','--abbrev-ref','HEAD'),'vivo');
  assert.match(output,new RegExp(`concluída em ${target.slice(0,8)} \\(antes ${previous.slice(0,8)}\\)`));
+ assert.match(output,/primeira promoção: rode npm run personal:services/);
+ assert.match(output,/o painel mudou: construa com npm run personal:painel/);
  const promoted=JSON.parse(await readFile(join(data,'promoted.json'),'utf8')) as {commit:string;at:string};
  assert.equal(promoted.commit,target);
  assert.ok(!Number.isNaN(Date.parse(promoted.at)));
+ // Next promotion without template changes: nothing is rewritten.
+ const next=await commitOn(git,repo,'integracao',{'src/e.ts':'e\n'});
+ const again:Fake={calls:[]};
+ const second=await runPersonalUpdate([file,'--para',next],promotionDeps(repo,file,again));
+ assert.deepEqual(again.calls,['backup',`stop ${allTimers}`,'initialize','restart gateway.service',`start ${allTimers}`]);
+ assert.match(second,/timers sem mudança/);
+ assert.doesNotMatch(second,/personal:services|personal:painel/);
 });
 
-test('--para refuses a dirty checkout, a non fast-forward and a lockfile change before the backup, and never resets after a failed initialize',async t=>{
+test('after a manual advance (lockfiles) --para rewrites the timers from what changed since the promoted commit',async t=>{
  const {file,repo,git,data}=await checkout(t);
- const first=git('rev-parse','HEAD');
- const calls:string[]=[];
+ await writePromoted(data,git('rev-parse','HEAD'),new Date());
+ const target=await commitOn(git,repo,'deps',{'package-lock.json':'{}\n','src/personal-timers.ts':'novo\n'});
+ const fake:Fake={calls:[]};
+ await assert.rejects(runPersonalUpdate([file,'--para','deps'],promotionDeps(repo,file,fake)),
+  (error:Error)=>/package-lock\.json.*Nada foi movido.*systemctl --user stop .*merge --ff-only.*npm ci.*--aceitar-head/.test(error.message));
+ assert.deepEqual(fake.calls,[]);
+ // The manager moves by hand and installs; HEAD now is the target, which still has to be named explicitly.
+ git('merge','-q','--ff-only','deps');
+ await assert.rejects(runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,fake)),/não é o commit promovido/);
+ const output=await runPersonalUpdate([file,'--para',target,'--aceitar-head'],promotionDeps(repo,file,fake));
+ assert.deepEqual(fake.calls,['backup','initialize','restart gateway.service','timers',`start ${allTimers}`]);
+ assert.doesNotMatch(output,/timers sem mudança/);
+});
+
+test('--para and the plain update refuse unreviewed live code, upstream sources and a busy scheduled run before anything moves',async t=>{
+ const {file,repo,git,data}=await checkout(t);
+ const fake:Fake={calls:[]};
+ const run=(...args:string[])=>runPersonalUpdate([file,...args],promotionDeps(repo,file,fake));
  // Uncommitted edit to tracked code.
  await writeFile(join(repo,'src/a.ts'),'editado\n');
- await assert.rejects(runPersonalUpdate([file,'--para','vivo'],promotionDeps(repo,file,calls)),/alterações não commitadas/);
+ await assert.rejects(run('--para','vivo'),/alterações não commitadas/);
  git('checkout','-q','--','src/a.ts');
+ await assert.rejects(run('--para','nao-existe'),/não existe/);
+ await assert.rejects(run('--para'),/Uso:/);
+ await assert.rejects(run('--aceitar-head'),/Uso:/);
  // A sibling branch is not a fast-forward of HEAD.
- git('checkout','-qb','lado');
- await writeFile(join(repo,'src/b.ts'),'b\n');git('add','.');git('commit','-qm','lado');
- git('checkout','-q','vivo');
+ await commitOn(git,repo,'lado',{'src/b.ts':'b\n'});
  await writeFile(join(repo,'src/c.ts'),'c\n');git('add','.');git('commit','-qm','vivo');
+ await assert.rejects(run('--para','lado'),/não é avanço rápido do HEAD do checkout vivo/);
+ // Upstream sources need the build of the git-ignored dist.
+ await commitOn(git,repo,'fonte',{'upstream/cezar/packages/cezar/src/index.ts':'x\n'});
+ await assert.rejects(run('--para','fonte'),/fontes do upstream.*Nada foi movido.*build:server/);
+ // A scheduled run still going after the drain limit: the timers come back and nothing moved.
+ const busy=await commitOn(git,repo,'ocupado',{'src/f.ts':'f\n'});
+ const name=basename(dirname(file));
+ const held:Fake={calls:[],busy:new Set([`agent-control-backup-${name}.service`])};
+ await assert.rejects(runPersonalUpdate([file,'--para',busy],promotionDeps(repo,file,held)),/backup-.*ainda roda.*nada foi movido/);
+ assert.deepEqual(held.calls,['backup',`stop ${allTimers}`,`start ${allTimers}`]);
+ assert.deepEqual(fake.calls,[]);
  const live=git('rev-parse','HEAD');
- await assert.rejects(runPersonalUpdate([file,'--para','lado'],promotionDeps(repo,file,calls)),/não é avanço rápido/);
- await assert.rejects(runPersonalUpdate([file,'--para','nao-existe'],promotionDeps(repo,file,calls)),/não existe/);
- await assert.rejects(runPersonalUpdate([file,'--para'],promotionDeps(repo,file,calls)),/Uso:/);
- // Dependencies changed: nothing moves, the manager installs by hand.
- git('checkout','-qb','deps');
- await mkdir(join(repo,'upstream/cezar'),{recursive:true});
- await writeFile(join(repo,'upstream/cezar/package-lock.json'),'{}\n');git('add','.');git('commit','-qm','deps');
- git('checkout','-q','vivo');
- await assert.rejects(runPersonalUpdate([file,'--para','deps'],promotionDeps(repo,file,calls)),/upstream\/cezar\/package-lock\.json.*Nada foi movido.*npm ci/);
- assert.equal(calls.length,0);
- assert.equal(git('rev-parse','HEAD'),live);
- // initialize fails after the fast-forward: the way back is printed, not run.
- git('checkout','-qb','nova');
- await writeFile(join(repo,'src/d.ts'),'d\n');git('add','.');git('commit','-qm','nova');
- const target=git('rev-parse','HEAD');
- git('checkout','-q','vivo');
- await assert.rejects(runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,calls,{initialize:async()=>{calls.push('initialize');throw new Error('x');}})),
-  (error:Error)=>error.message.includes('Initialize falhou')&&error.message.includes(`git -C ${repo} reset --hard ${live}`));
- assert.deepEqual(calls,['backup','initialize']);
- assert.equal(git('rev-parse','HEAD'),target);
- await assert.rejects(readFile(join(data,'promoted.json')),{code:'ENOENT'});
- assert.notEqual(first,live);
+ // Once promoted, a hand-made commit in the live checkout is neither re-applied nor promoted from silently.
+ await writePromoted(data,live,new Date());
+ await writeFile(join(repo,'src/g.ts'),'g\n');git('add','.');git('commit','-qm','à mão');
+ await assert.rejects(run(),/difere do commit promovido.*--para/);
+ const onTop=await commitOn(git,repo,'depois',{'src/i.ts':'i\n'});
+ await assert.rejects(run('--para',onTop),/não é o commit promovido.*--aceitar-head/);
+ assert.deepEqual(fake.calls,[]);
+ assert.match(await run('--para',onTop,'--aceitar-head'),/Atualização concluída/);
+ // HEAD is the promoted commit again: the plain update re-applies it.
+ fake.calls.length=0;
+ assert.match(await run(),/Atualização concluída\. Gateway estável/);
+ assert.deepEqual(fake.calls,['backup','initialize','restart gateway.service']);
+});
+
+test('a failure after the fast-forward leaves the timers stopped, says how to go back and writes no promoted.json',async t=>{
+ const {file,repo,git,data}=await checkout(t);
+ const live=git('rev-parse','HEAD');
+ const target=await commitOn(git,repo,'nova',{'src/d.ts':'d\n'});
+ for(const fail of ['initialize','restart gateway.service']){
+  if(git('rev-parse','HEAD')!==live)git('reset','-q','--hard',live);
+  const fake:Fake={calls:[],fail};
+  await assert.rejects(runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,fake)),
+   (error:Error)=>error.message.includes(`git -C ${repo} reset --hard ${live}`)&&error.message.includes('promoted.json não foi gravado')&&error.message.includes('systemctl --user start agent-control-watch-'));
+  assert.ok(!fake.calls.some(call=>call.startsWith('start ')),fail);
+  assert.equal(git('rev-parse','HEAD'),target);
+  await assert.rejects(readFile(join(data,'promoted.json')),{code:'ENOENT'});
+ }
 });
