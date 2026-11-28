@@ -408,6 +408,8 @@ test('product worktrees: integrated, clean and idle leave with their branch; unm
   git(repo,'merge','-q','--ff-only','task/integrado');
   // A fresh worktree with no commit of its own sits on the base tip: integrated too.
   const fresh=add('sem-commit',false);
+  // The manager's integration worktree: integrated, clean and idle like sem-commit, but locked (git worktree lock).
+  const locked=add('travado',false);git(repo,'worktree','lock','--reason','integração do gerente',locked);
   const orphan=add('orfao',false);git(orphan,'checkout','-q','--detach');git(orphan,'commit','-q','--allow-empty','-m','fora de ramo');
   writeFileSync(join(changed,'a.txt'),'changed\n');
   writeFileSync(join(stray,'RELATORIO.md'),'trabalho sem commit');
@@ -421,7 +423,7 @@ test('product worktrees: integrated, clean and idle leave with their branch; unm
   const deps={now:()=>now,mountInfo:rootOnly,containerMounts:async()=>[],processInside:async(path:string)=>path===busy,productRoot:join(root,'running-product')};
   const preview=(await devWorktreeRetention(config,false,deps)).join('\n');
   assert.match(preview,/1 registro\(s\) de worktree sem pasta seriam podados/);
-  assert.equal(readdirSync(wt).length,9,'a preview removes nothing');
+  assert.equal(readdirSync(wt).length,10,'a preview removes nothing');
   const applied=(await devWorktreeRetention(config,true,deps)).join('\n');
   for(const name of ['integrado','build','sem-commit'])assert.match(applied,new RegExp(`${name}: removido \\(ramo task/${name} preservado\\)`));
   assert.match(applied,/nao-integrado: preservado \(ramo ainda não integrado em outro ramo\)/);
@@ -430,8 +432,10 @@ test('product worktrees: integrated, clean and idle leave with their branch; unm
   assert.match(applied,/relatorio: preservado \(1 arquivo\(s\) não rastreado\(s\) fora das regras de ignorar, por exemplo RELATORIO\.md\)/);
   assert.match(applied,/ocupado: preservado \(há processo usando o diretório\)/);
   assert.match(applied,/recente: preservado \(atividade há 0 h/);
+  assert.match(preview,/travado: preservado \(worktree travado\)/);
+  assert.match(applied,/travado: preservado \(worktree travado\)/);
   assert.match(applied,/1 registro\(s\) de worktree sem pasta podado\(s\) com git worktree prune/);
-  assert.deepEqual(readdirSync(wt).sort(),['mudanca','nao-integrado','ocupado','orfao','recente','relatorio']);
+  assert.deepEqual(readdirSync(wt).sort(),['mudanca','nao-integrado','ocupado','orfao','recente','relatorio','travado']);
   for(const name of ['integrado','nao-integrado','build','sem-commit','sumiu'])assert.equal(git(repo,'rev-parse','--verify','refs/heads/task/'+name).length,40);
   assert.doesNotMatch(git(repo,'worktree','list'),/sumiu/);
   assert.ok(existsSync(join(stray,'RELATORIO.md')));

@@ -16,6 +16,7 @@ import {containFailure} from './failure-log.ts';
 import {checkPersonalDockerDependencies} from './personal-docker-dependencies.ts';
 import {MIGRATION_EXIT_STATUS,migrationRefusal} from './installation-readiness.ts';
 import {storageSettings} from './storage-config.ts';
+import {promotedCodeNotice} from './personal-promoted.ts';
 
 const hourMs=60*60*1000;
 const imageId=/^sha256:[a-f0-9]{64}$/;
@@ -64,6 +65,8 @@ export type PersonalWatchDeps={
  space?:(config:Installation,installationFile:string,now:Date)=>Promise<HealthNotice[]>;
  /** Health notices about logins. */
  logins?:(config:Installation,installationFile:string,now:Date)=>Promise<HealthNotice[]>;
+ /** Notice when the checkout the units run from differs from <dataDirectory>/promoted.json; by default asks git in this checkout. */
+ promotedCode?:(config:Installation)=>Promise<HealthNotice|null>;
 };
 
 const emptyState=():WatchState=>({consecutiveFailures:0,downNotified:false,lastImageRebuildAt:null,lastRetentionAt:null,lastGatewayRestartAt:null,restartPending:false,sent:{}});
@@ -422,6 +425,8 @@ export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
  try{health.push(...await (deps.space??defaultSpace)(config,installationFile,now));}catch{/* a failed measurement leaves the last reading; the gate only warns once it expires */}
  if((config.retention?.automatic??'preview')!=='off')try{health.push(...await retentionNotices(config.dataDirectory,installationFile,now));}catch{/* unreadable report: nothing to say */}
  try{health.push(...await (deps.logins??defaultLogins)(config,installationFile,now));}catch{/* database or files unavailable */}
+ // Warns only: unreviewed code in the live checkout is the manager's to fix, the gateway and the timers keep running.
+ try{const code=await (deps.promotedCode??(c=>promotedCodeNotice(c.dataDirectory,fileURLToPath(new URL('..',import.meta.url)))))(config);if(code)health.push(code);}catch{/* git unavailable: nothing to compare */}
  const planned=dueNotices(health,state.sent,now);
  state.sent=planned.sent;
  const delivered:HealthNotice[]=[];

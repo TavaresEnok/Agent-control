@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 import {test,type TestContext} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {runPersonalUpdate} from '../src/personal-update-cli.ts';
@@ -99,4 +100,95 @@ test('update stops at every failure and reports the stage',async t=>{
   if(failed==='reset-failed')assert.match(await update,message);else await assert.rejects(update,message);
   assert.deepEqual(calls,expected,failed);
  }
+});
+
+/** A scratch live checkout on branch `vivo` with one commit, and an integration branch to promote. */
+async function checkout(t:TestContext){
+ const file=await fixture(t);
+ const repo=join(dirname(file),'checkout');
+ const git=(...args:string[])=>execFileSync('git',['-C',repo,'-c','user.name=t','-c','user.email=t@localhost','-c','commit.gpgsign=false',...args],{encoding:'utf8'}).trim();
+ await mkdir(join(repo,'src'),{recursive:true});
+ await mkdir(join(dirname(file),'data'),{mode:0o700});
+ execFileSync('git',['init','-q','-b','vivo',repo]);
+ await writeFile(join(repo,'src/a.ts'),'1\n');
+ git('add','.');git('commit','-qm','um');
+ return {file,repo,git,data:join(dirname(file),'data')};
+}
+
+function promotionDeps(repo:string,file:string,calls:string[],overrides:Record<string,unknown>={}){
+ let elapsed=0;
+ return {
+  root:repo,
+  backup:async()=>{calls.push('backup');},
+  initialize:async()=>{calls.push('initialize');},
+  timers:async()=>{calls.push('timers');},
+  systemctl:async([action,,property]:string[])=>{
+   if(property?.includes('ExecStart'))return `WorkingDirectory=${repo}\nLoadState=loaded\nExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node --import tsx ${join(repo,'src/server-main.ts')} serve ${file} ; ignore_errors=no ; pid=1 }\n`;
+   if(action==='restart'){calls.push('restart');return '';}
+   if(action==='reset-failed')return '';
+   return active;
+  },
+  now:()=>elapsed,wait:async(ms:number)=>{elapsed+=ms;},panel:async()=>true,
+  ...overrides,
+ };
+}
+
+test('--para fast-forwards the clean live checkout after the backup, refreshes changed timers and records the promoted commit',async t=>{
+ const {file,repo,git,data}=await checkout(t);
+ const previous=git('rev-parse','HEAD');
+ git('checkout','-qb','integracao');
+ await writeFile(join(repo,'src/personal-timers.ts'),'novo\n');
+ git('add','.');git('commit','-qm','dois');
+ const target=git('rev-parse','HEAD');
+ git('checkout','-q','vivo');
+ const calls:string[]=[];
+ const output=await runPersonalUpdate([file,'--para','integracao'],promotionDeps(repo,file,calls,{
+  backup:async()=>{assert.equal(git('rev-parse','HEAD'),previous);calls.push('backup');},
+  initialize:async()=>{assert.equal(git('rev-parse','HEAD'),target);calls.push('initialize');},
+ }));
+ assert.deepEqual(calls,['backup','initialize','restart','timers']);
+ assert.equal(git('rev-parse','HEAD'),target);
+ assert.equal(git('rev-parse','--abbrev-ref','HEAD'),'vivo');
+ assert.match(output,new RegExp(`concluída em ${target.slice(0,8)} \\(antes ${previous.slice(0,8)}\\)`));
+ const promoted=JSON.parse(await readFile(join(data,'promoted.json'),'utf8')) as {commit:string;at:string};
+ assert.equal(promoted.commit,target);
+ assert.ok(!Number.isNaN(Date.parse(promoted.at)));
+});
+
+test('--para refuses a dirty checkout, a non fast-forward and a lockfile change before the backup, and never resets after a failed initialize',async t=>{
+ const {file,repo,git,data}=await checkout(t);
+ const first=git('rev-parse','HEAD');
+ const calls:string[]=[];
+ // Uncommitted edit to tracked code.
+ await writeFile(join(repo,'src/a.ts'),'editado\n');
+ await assert.rejects(runPersonalUpdate([file,'--para','vivo'],promotionDeps(repo,file,calls)),/alterações não commitadas/);
+ git('checkout','-q','--','src/a.ts');
+ // A sibling branch is not a fast-forward of HEAD.
+ git('checkout','-qb','lado');
+ await writeFile(join(repo,'src/b.ts'),'b\n');git('add','.');git('commit','-qm','lado');
+ git('checkout','-q','vivo');
+ await writeFile(join(repo,'src/c.ts'),'c\n');git('add','.');git('commit','-qm','vivo');
+ const live=git('rev-parse','HEAD');
+ await assert.rejects(runPersonalUpdate([file,'--para','lado'],promotionDeps(repo,file,calls)),/não é avanço rápido/);
+ await assert.rejects(runPersonalUpdate([file,'--para','nao-existe'],promotionDeps(repo,file,calls)),/não existe/);
+ await assert.rejects(runPersonalUpdate([file,'--para'],promotionDeps(repo,file,calls)),/Uso:/);
+ // Dependencies changed: nothing moves, the manager installs by hand.
+ git('checkout','-qb','deps');
+ await mkdir(join(repo,'upstream/cezar'),{recursive:true});
+ await writeFile(join(repo,'upstream/cezar/package-lock.json'),'{}\n');git('add','.');git('commit','-qm','deps');
+ git('checkout','-q','vivo');
+ await assert.rejects(runPersonalUpdate([file,'--para','deps'],promotionDeps(repo,file,calls)),/upstream\/cezar\/package-lock\.json.*Nada foi movido.*npm ci/);
+ assert.equal(calls.length,0);
+ assert.equal(git('rev-parse','HEAD'),live);
+ // initialize fails after the fast-forward: the way back is printed, not run.
+ git('checkout','-qb','nova');
+ await writeFile(join(repo,'src/d.ts'),'d\n');git('add','.');git('commit','-qm','nova');
+ const target=git('rev-parse','HEAD');
+ git('checkout','-q','vivo');
+ await assert.rejects(runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,calls,{initialize:async()=>{calls.push('initialize');throw new Error('x');}})),
+  (error:Error)=>error.message.includes('Initialize falhou')&&error.message.includes(`git -C ${repo} reset --hard ${live}`));
+ assert.deepEqual(calls,['backup','initialize']);
+ assert.equal(git('rev-parse','HEAD'),target);
+ await assert.rejects(readFile(join(data,'promoted.json')),{code:'ENOENT'});
+ assert.notEqual(first,live);
 });

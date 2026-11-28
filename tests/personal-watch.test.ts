@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {chmod,mkdir,mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -7,6 +8,7 @@ import {test} from 'node:test';
 import {Refusal} from '../src/contracts.ts';
 import {loadInstallation, type Installation} from '../src/installation.ts';
 import {readSpaceVerdict,SPACE_RECORD_MAX_AGE_MS,SPACE_REFRESH_MS} from '../src/personal-disk.ts';
+import {promotedCodeNotice,writePromoted} from '../src/personal-promoted.ts';
 import {defaultSpace,GATEWAY_RESTART_EVERY_MS,retentionNotices,RETENTION_STALE_MS,gatewayDownNotice,gatewayUpNotice,imagesRebuiltNotice,migrationsNotice,personalWatchImages,runPersonalWatch,spaceOverBudget,staleGrokLogin,staleLoginNotices} from '../src/personal-watch.ts';
 
 const digest=(char:string)=>'sha256:'+char.repeat(64);
@@ -565,5 +567,43 @@ test('o vigia avisa quando a última retenção falhou ou não termina há mais 
   const status=await runPersonalWatch([env.file],{...quiet,now:()=>now,probe:async()=>true,images:()=>[],notify:async(_dir,body)=>{sent.push(body);}});
   assert.match(status,/notice=retention/);
   assert.equal(sent.length,1);
+ }finally{await rm(env.root,{recursive:true,force:true});}
+});
+
+test('the watch warns once every 6 h when the live checkout differs from the promoted commit, and never without promoted.json',async()=>{
+ const env=await fixture();
+ const repo=join(env.root,'checkout');
+ const git=(...args:string[])=>execFileSync('git',['-C',repo,'-c','user.name=t','-c','user.email=t@localhost','-c','commit.gpgsign=false',...args],{encoding:'utf8'}).trim();
+ try{
+  await mkdir(join(repo,'src'),{recursive:true});
+  execFileSync('git',['init','-q',repo]);
+  await writeFile(join(repo,'src/a.ts'),'1\n');
+  git('add','.');git('commit','-qm','um');
+  const first=git('rev-parse','HEAD');
+  // An old installation without promoted.json: nothing to compare.
+  assert.equal(await promotedCodeNotice(env.data,repo),null);
+  await writePromoted(env.data,first,new Date());
+  assert.equal(await promotedCodeNotice(env.data,repo),null);
+  // An untracked file does not count; an edit to tracked code does.
+  await writeFile(join(repo,'src/b.ts'),'novo\n');
+  assert.equal(await promotedCodeNotice(env.data,repo),null);
+  await writeFile(join(repo,'src/a.ts'),'2\n');
+  assert.ok((await promotedCodeNotice(env.data,repo))!.text.includes(`difere do promovido (${first.slice(0,8)} com alterações ≠ ${first.slice(0,8)})`));
+  git('commit','-qam','dois');
+  const second=git('rev-parse','HEAD');
+  assert.ok((await promotedCodeNotice(env.data,repo))!.text.includes(`(${second.slice(0,8)} ≠ ${first.slice(0,8)})`));
+  const sent:string[]=[];
+  let now=new Date('2026-11-28T10:00:00Z');
+  const run=()=>runPersonalWatch([env.file],{...quiet,now:()=>now,probe:async()=>true,images:()=>[],notify:async(_dir,body)=>{sent.push(body);},
+   promotedCode:async config=>promotedCodeNotice(config.dataDirectory,repo)});
+  assert.equal(await run(),'watch gateway=up failures=0 images=ok notice=promoted-code');
+  now=new Date('2026-11-28T15:59:00Z');
+  assert.equal(await run(),'watch gateway=up failures=0 images=ok');
+  now=new Date('2026-11-28T16:01:00Z');
+  assert.equal(await run(),'watch gateway=up failures=0 images=ok notice=promoted-code');
+  assert.equal(sent.length,2);
+  // A git failure only skips the comparison.
+  assert.equal(await runPersonalWatch([env.file],{...quiet,probe:async()=>true,images:()=>[],notify:async()=>{assert.fail('no notice');},
+   promotedCode:async()=>{throw new Error('git');}}),'watch gateway=up failures=0 images=ok');
  }finally{await rm(env.root,{recursive:true,force:true});}
 });

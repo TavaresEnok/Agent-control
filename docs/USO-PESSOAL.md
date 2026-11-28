@@ -498,13 +498,25 @@ O registro e a retenção de worktrees de trabalhadores, imagens candidatas de m
 
 Logs do gateway: `docker compose -f deploy/compose.personal.yml logs -f gateway`.
 
-Para atualizar uma instalação em systemd, obtenha a versão desejada e instale as dependências no checkout usado pela unidade. Com o painel já compilado, rode:
+Para reaplicar a versão que já está no checkout usado pela unidade (com as dependências instaladas e o painel já compilado), rode:
 
 ```sh
 npm run personal:update -- <instalação.json>
 ```
 
 Se você passou um nome a `personal:services`, acrescente o mesmo nome ao comando. A atualização confere se a unidade aponta para esse checkout e arquivo de instalação. Em seguida usa `personal:backup` no destino padrão, com `restore-check`, executa `initialize` para migrar o banco e reinicia a unidade do gateway. Ela espera o serviço ficar ativo e estável por 15 segundos sem reinício automático e confirma que a porta local serve o HTML do painel. Em caso de falha, o comando para e indica a etapa e o que conferir. Se a falha ocorrer após a migração, preserve o backup conferido enquanto corrige a causa.
+
+### Promover um commit revisado
+
+O gateway e os timers (vigia a cada 2 minutos, retenção de hora em hora, backup e manutenção) rodam o TypeScript direto do checkout vivo. Por isso ninguém integra nele: os ramos são juntados num worktree de integração (`git worktree add <pasta> <ramo>` e `git worktree lock <pasta>`, que a retenção de worktrees nunca remove), revisados e testados com a suíte completa. Depois, no checkout vivo:
+
+```sh
+npm run personal:update -- <instalação.json> --para <commit-ou-ramo>
+```
+
+O comando recusa um checkout vivo com alteração rastreada não commitada e um alvo que não seja fast-forward do HEAD atual. Se `package-lock.json` ou um lockfile de `upstream/` mudou entre os dois commits, ele para antes de mover qualquer coisa e diz como seguir: avançar à mão com `git merge --ff-only`, rodar `npm ci` (e o build do upstream) e repetir o comando. Fora isso, faz o backup, avança o checkout com `git merge --ff-only` (ele continua no mesmo ramo), roda `initialize`, reinicia o gateway, regrava os timers quando o modelo deles mudou e grava `<dataDirectory>/promoted.json` com o commit e a hora. Quando o modelo da unidade do gateway mudou, ele lembra de rodar `personal:services` de novo. Se `initialize` falhar depois do avanço, o comando sai com erro e mostra o `git reset --hard <anterior>` que volta o código; voltar ou corrigir é decisão do gerente, nada é desfeito sozinho.
+
+A cada passagem o vigia compara o HEAD do checkout vivo com `promoted.json` e procura alterações rastreadas não commitadas em `src/`, `scripts/`, `deploy/` e `db/`. Havendo diferença, manda um aviso ("o código da instalação viva difere do promovido"), repetido no máximo a cada 6 horas. Ele só avisa: não para o gateway nem os timers. Uma instalação antiga sem `promoted.json` não recebe aviso até a primeira promoção. Nunca rode `initialize` nem outro comando sobre os dados vivos a partir de um worktree que não seja o promovido.
 
 Em uma instalação em Compose, depois do backup, aplique as migrações com `docker compose -f deploy/compose.personal.yml run --rm gateway node --import tsx src/server-main.ts initialize /data/installation.json` para acessar o banco pela rede interna. Em seguida, suba o Compose de novo. Não use `git push --force`.
 
