@@ -221,6 +221,7 @@ async function remeasureOnce(dataDirectory: string, timeoutMs: number): Promise<
   if (!remeasure || timeoutMs <= 0) return;
   let running = inFlight.get(dataDirectory);
   if (!running) {
+    // Sem remedição o portão só avisa, como antes: a falha aqui não pode barrar nem derrubar o lançamento.
     running = remeasure(dataDirectory, timeoutMs).catch(() => undefined).finally(() => inFlight.delete(dataDirectory));
     inFlight.set(dataDirectory, running);
   }
