@@ -10,6 +10,8 @@ import {loadInstallation} from './installation.ts';
 import {personalBackupRoot} from './personal-backup-paths.ts';
 import {SPACE_RECORD_FILE, spaceBudgetState} from './personal-disk.ts';
 import {storageSettings} from './storage-config.ts';
+import {processStartedAt} from './personal-status-cli.ts';
+import {processAlive} from './verify-modules-status.ts';
 
 /**
  * Medição do espaço do próprio Agent Control (`npm run personal:espaco`). O total do AC não conta os projetos:
@@ -312,11 +314,36 @@ async function runningRoundTemps(data: string, tmp: string, paths: readonly stri
   }
   const candidates = paths.flatMap(path => { const owner = byPath.get(join(root, path.slice(path.lastIndexOf('/') + 1))); return owner ? [[path, owner] as const] : []; });
   if (!candidates.length) return claimed;
-  let live: Set<string>;
-  try { live = await running(candidates.map(([, owner]) => owner)); }
-  catch (error) { problems.push(`banco indisponível (${(error as {code?: string}).code ?? 'erro'}): temporários de exame contam no AC`); return claimed; }
-  for (const [path, owner] of candidates) if (live.has(`${owner.projectId}:${owner.roundId}`)) claimed.set(path, owner.projectId);
+  // The module 1 tools phase has no run row yet (insertRun comes after the tools): its live claim on the vulnerability base is the proof.
+  const claimedRounds = new Set(candidates.filter(([, owner]) => liveBaseClaim(data, owner.roundId)).map(([, owner]) => `${owner.projectId}:${owner.roundId}`));
+  let live = new Set<string>();
+  const unproved = candidates.filter(([, owner]) => !claimedRounds.has(`${owner.projectId}:${owner.roundId}`)).map(([, owner]) => owner);
+  if (unproved.length) {
+    try { live = await running(unproved); }
+    catch (error) { problems.push(`banco indisponível (${(error as {code?: string}).code ?? 'erro'}): temporários de exame sem reivindicação viva contam no AC`); }
+  }
+  for (const [path, owner] of candidates) {
+    const key = `${owner.projectId}:${owner.roundId}`;
+    if (claimedRounds.has(key) || live.has(key)) claimed.set(path, owner.projectId);
+  }
   return claimed;
+}
+
+/** A live PID that started this much after the claim belongs to another process (PID reused). Same slack as personal:status. */
+const CLAIM_PID_REUSE_SLACK_MS = 10_000;
+/** Whether `<dataDirectory>/verify-db/in-use/<roundId>.json` (written by claimExamDatabase before the snapshot and the expansion,
+ * released after the tools) names a live process that started before the claim. */
+function liveBaseClaim(data: string, roundId: string): boolean {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(roundId)) return false;
+  try {
+    const path = join(data, 'verify-db', 'in-use', roundId + '.json');
+    const info = lstatSync(path);
+    if (!info.isFile() || info.size > 8192) return false;
+    const claim = JSON.parse(readFileSync(path, 'utf8')) as {pid?: unknown; claimedAt?: unknown};
+    if (typeof claim.pid !== 'number' || !Number.isInteger(claim.pid) || claim.pid <= 0 || !processAlive(claim.pid)) return false;
+    const started = processStartedAt(claim.pid), at = typeof claim.claimedAt === 'string' ? Date.parse(claim.claimedAt) : NaN;
+    return !(started !== null && Number.isFinite(at) && started > at + CLAIM_PID_REUSE_SLACK_MS);
+  } catch { return false; }
 }
 
 const codeRoot = resolve(import.meta.dirname, '..');

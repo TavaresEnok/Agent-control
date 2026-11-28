@@ -4,6 +4,9 @@ import {chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile}
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {test} from 'node:test';
+import {spawnSync} from 'node:child_process';
+import {trackRoundTemp} from '../src/personal-artifact-hooks.ts';
+import {measureSpace} from '../src/personal-space.ts';
 import {
   PACK_MIN_BYTES, claimVerifyDatabaseStamp, compactVerifyDatabaseStamps, expandVerifyDatabaseStamp, readStampPack,
   releaseVerifyDatabaseStamp, runVerifyDatabaseRetention, verifyDatabaseStampHasJava,
@@ -196,6 +199,45 @@ test('a broken pack with every original still on the stamp: the exam mounts the 
     assert.equal(await present(join(l.stamp, 'grype/6/vulnerability.db')), false);
     const expanded = await expandVerifyDatabaseStamp(l.stamp, {tmpRoot: l.temp});
     for (const [path, bytes] of Object.entries(contents)) assert.ok((await readFile(join(expanded.directory, path))).equals(bytes), path);
+    await expanded.release();
+  } finally { await l.close(); }
+});
+
+test('the expansion of a module 1 exam in its tools phase (claim live, no run row yet) counts in the project; a dead or reused claim pid counts in the AC', async () => {
+  const l = await lab();
+  try {
+    await compactVerifyDatabaseStamps(l.data, true, {spawn: noSpawn});
+    const projectId = randomUUID(), run = randomUUID(), repo = join(l.base, 'repo'), product = join(l.base, 'produto');
+    await mkdir(join(product, '.git'), {recursive: true});
+    await mkdir(repo, {recursive: true});
+    // The launch order of verify-command: the claim first, then the expansion registered as a round temporary.
+    await claimVerifyDatabaseStamp(l.data, l.stamp, run);
+    const expanded = await expandVerifyDatabaseStamp(l.stamp, {tmpRoot: l.temp,
+      track: async path => { assert.equal(await trackRoundTemp({dataDirectory: l.data, projectId, roundId: run}, path, {tmpRoot: l.temp}), true); }});
+    const asked: string[] = [];
+    const measure = () => measureSpace({dataDirectory: l.data, storage: {productRepo: product, budgetGB: 1}, project: {id: projectId, label: 'P', repo}}, {
+      docker: async () => ({ok: false, stdout: ''}), jobProjects: async () => new Map(), tmpRoot: l.temp, backupRoot: join(l.base, 'backups'), home: join(l.base, 'home'),
+      // No ac_verify_runs row exists during the tools phase.
+      runningRounds: async rounds => { asked.push(...rounds.map(round => round.roundId)); return new Set(); },
+    });
+    const part = (report: Awaited<ReturnType<typeof measure>>) => report.projects[0]!.parts.find(item => item.key === 'temporarios')?.bytes ?? 0;
+    const acTemps = (report: Awaited<ReturnType<typeof measure>>) => report.categories.find(item => item.key === 'temporarios')!.bytes;
+    const live = await measure();
+    assert.ok(part(live) >= 2 * PACK_MIN_BYTES, String(part(live)));
+    assert.ok(acTemps(live) < PACK_MIN_BYTES, String(acTemps(live)));
+    assert.deepEqual(asked, [], 'a live claim needs no database');
+    const claimFile = join(l.data, 'verify-db', 'in-use', run + '.json');
+    const claim = JSON.parse(await readFile(claimFile, 'utf8')) as {stamp: string; pid: number; claimedAt: string};
+    // A pid that has exited.
+    const dead = spawnSync(process.execPath, ['-e', '0']).pid!;
+    await writeFile(claimFile, JSON.stringify({...claim, pid: dead}), {mode: 0o600});
+    const gone = await measure();
+    assert.equal(part(gone), 0);
+    assert.ok(acTemps(gone) >= 2 * PACK_MIN_BYTES);
+    assert.deepEqual(asked, [run], 'without a live claim the database is asked');
+    // A live pid that started long after the claim was written is another process.
+    await writeFile(claimFile, JSON.stringify({...claim, claimedAt: '2001-01-01T00:00:00.000Z'}), {mode: 0o600});
+    assert.equal(part(await measure()), 0);
     await expanded.release();
   } finally { await l.close(); }
 });

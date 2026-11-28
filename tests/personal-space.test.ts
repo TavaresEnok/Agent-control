@@ -238,7 +238,7 @@ test('temporário de exame em andamento conta no projeto; órfão, de rodada enc
     // Banco indisponível: nada é atribuído ao projeto, e o problema aparece.
     const down = await measure(async () => { throw Object.assign(new Error('x'), {code: 'ECONNREFUSED'}); });
     assert.equal(down.projects[0]!.parts.find(item => item.key === 'temporarios'), undefined);
-    assert.ok(down.problems.some(problem => /temporários de exame contam no AC/.test(problem)));
+    assert.ok(down.problems.some(problem => /temporários de exame sem reivindicação viva contam no AC/.test(problem)));
   } finally { await rm(root, {recursive: true, force: true}); }
 });
 
