@@ -1,5 +1,6 @@
 import {z} from 'zod';
 import type {AgentRunner,AgentRunSpec,AgentSession} from '../upstream/cezar/packages/cezar/dist/core/agent-runner.js';
+import {CLAUDE_NO_AUTO_MEMORY_ENV} from './claude-hardening.ts';
 import {collectSecretValues,redactSecrets} from '../upstream/cezar/packages/cezar/dist/core/secret-redaction.js';
 import {Refusal} from './contracts.ts';
 import {providerFailureCode} from './exam-login.ts';
@@ -77,7 +78,7 @@ export class ClaudePlanningAdapter{
   const input=Input.parse(raw);if(signal?.aborted)throw new Refusal('PLANNING_CANCELED');
   await assertAuthorized();if(signal?.aborted)throw new Refusal('PLANNING_CANCELED');
   let usage:UsageWindowsObservation|null=null,usageObserved=false,failedTurn=false,completedTurn=false,observedTokens:number|null=null,providerText='';
-  const spec:AgentRunSpec={sessionId:input.sessionId,cwd:'/planning',model:input.model,reasoningEffort:runnerEffort('claude',input.effort),
+  const spec:AgentRunSpec={sessionId:input.sessionId,env:{...CLAUDE_NO_AUTO_MEMORY_ENV},cwd:'/planning',model:input.model,reasoningEffort:runnerEffort('claude',input.effort),
    onUsageWindows:value=>{const parsed=usageWindowsObservationSchema.safeParse(value);if(parsed.success)usage=parsed.data;},
    readOnlyPlanning:true,structuredOutputSchema:input.outputSchema,allowedTools:[],additionalDirectories:[],mcpServers:[],timeoutMs:input.timeoutMs,
    systemPrompt:'Reply with ONLY one JSON object, no prose and no code fences, matching this JSON Schema: '+JSON.stringify(input.outputSchema)+

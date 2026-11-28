@@ -8,7 +8,7 @@ import {AccountHomes} from '../src/account-homes.ts';
 import {Capacity} from '../src/capacity.ts';
 import {Refusal} from '../src/contracts.ts';
 import {Ledger} from '../src/ledger.ts';
-import {applyPersonalCombo,assertPersonalComboAccounts,builtinCombos,findPersonalCombo,readOwnerCombos,setPersonalEvaluators,writeOwnerCombo} from '../src/personal-combos.ts';
+import {applyPersonalCombo,assertPersonalComboAccounts,describeAppliedCombo,builtinCombos,findPersonalCombo,readOwnerCombos,setPersonalEvaluators,writeOwnerCombo} from '../src/personal-combos.ts';
 import {personalComboRefusal} from '../src/personal-conversation.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
@@ -221,11 +221,16 @@ test('a Codex account without login left first in the list does not hide a logge
   const skipped=await applyPersonalCombo(db,principal,project,'complexo',dir);
   const policy=async(revision:number)=>(await db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[project,revision])).rows[0].snapshot;
   assert.deepEqual((await policy(skipped.revision)).roles.reviewer.emergency,[]);
+  // A Codex account without login is said, not hidden.
+  assert.deepEqual(skipped.skippedReserves,[{role:'reviewer',provider:'codex'}]);
+  assert.match(describeAppliedCombo(skipped),/Reserva do revisor \(Codex\) sem login, pulada\./);
   await mkdir(join(accounts,good,'.codex'),{mode:0o700});
   await writeFile(join(accounts,good,'.codex','auth.json'),'{}',{mode:0o600});
   await assertPersonalComboAccounts(db.pool,principal,project,'revisor-codex',dir);
   const accountOf=async(profile:string)=>(await db.pool.query('SELECT account_id FROM ac_profiles WHERE id=$1',[profile])).rows[0].account_id;
   const applied=await applyPersonalCombo(db,principal,project,'complexo',dir);
+  assert.deepEqual(applied.skippedReserves,[]);
+  assert.doesNotMatch(describeAppliedCombo(applied),/pulada/);
   const reserve=await accountOf((await policy(applied.revision)).roles.reviewer.emergency[0]);
   assert.equal(reserve,good);
   assert.notEqual(reserve,stale);

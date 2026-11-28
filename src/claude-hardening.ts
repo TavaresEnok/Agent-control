@@ -40,3 +40,25 @@ child.on('exit', (code, signal) => {
 child.on('error', () => process.exit(127));
 `;
 }
+
+/** Turns off Claude Code auto-memory, which lives in the account home per working directory: without it a programmer's note
+ * would be loaded into the next reviewer of the same account and directory. Confirmed in Claude Code 2.1.330 (a truthy
+ * value makes the memory state "off"). */
+export const CLAUDE_NO_AUTO_MEMORY_ENV = {CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1'} as const;
+
+/**
+ * Permission rules for a read-only evaluator (reviewer, judge, QA by model) working in `cwd`. A bare `Read`, `Grep` or `Glob`
+ * would allow reading anywhere, the account home with its transcripts included; `Read(//<cwd>/**)` covers every reading tool
+ * and only below `cwd`, and in `dontAsk` mode anything else is denied.
+ */
+export function evaluatorReadRules(cwd: string): string[] {
+  const rules = [`Read(/${cwd}/**)`];
+  assertEvaluatorReadRules(rules, cwd);
+  return rules;
+}
+
+/** Refuses any evaluator rule that is not a read below `cwd`. */
+export function assertEvaluatorReadRules(rules: readonly string[], cwd: string): void {
+  if (!/^\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(cwd) || cwd.split('/').some(part => part === '..' || part === '.')) throw new Error('EVALUATOR_TOOLS_NOT_SCOPED');
+  if (!rules.length || rules.some(rule => rule !== `Read(/${cwd}/**)`)) throw new Error('EVALUATOR_TOOLS_NOT_SCOPED');
+}

@@ -4,7 +4,11 @@ import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {assertFreshReviewLaunch} from '../src/native-execution-shared.ts';
 import {nativeReviewRequest} from '../src/native-verification.ts';
-import {assertFreshCliSession, simpleCliArgs} from '../src/simple-execution-worker.ts';
+import {assertFreshCliSession, simpleCliArgs, simpleCliEnv} from '../src/simple-execution-worker.ts';
+import {ClaudeExecutionAdapter} from '../src/claude-execution-adapter.ts';
+import {assertEvaluatorReadRules, evaluatorReadRules} from '../src/claude-hardening.ts';
+import {personalFailureText} from '../src/personal-conversation.ts';
+import type {AgentRunSpec} from '../upstream/cezar/packages/cezar/dist/core/agent-runner.js';
 import {changedFilesSummary, reviewDiffDocument} from '../src/review-diff.ts';
 
 const fresh = () => {
@@ -61,6 +65,42 @@ test('the native adapters start a new session and the launch gates call the fres
     assert.match(await readFile(new URL('../src/' + file, import.meta.url), 'utf8'), /const spec:AgentRunSpec=\{sessionId:input\.sessionId,resume:false,/);
   assert.match(await readFile(new URL('../src/native-execution-core.ts', import.meta.url), 'utf8'), /assertFreshReviewLaunch\(input,\{jobId:artifact\.writer_job,grantId:artifact\.implementation_grant_id,sessionIds:\[artifact\.implementation_session_id,artifact\.writer_session\]\}\);/);
   assert.match(await readFile(new URL('../src/native-verification.ts', import.meta.url), 'utf8'), /assertFreshReviewLaunch\(request,[^\n]*\);\n  let status=await supervisor\.start\(principal,authority,request\);/);
+});
+
+test('every Claude role runs with auto-memory off, so no note of the programmer reaches a reviewer of the same account', async () => {
+  const specs: AgentRunSpec[] = [];
+  const runner = {backend: 'claude', run: async () => { throw Error('UNUSED'); }, interrupt: async () => {}, startSession(spec: AgentRunSpec, onEvent?: (event: any) => void) {
+    specs.push(spec);
+    const result = Promise.resolve().then(() => { onEvent?.({type: 'turn-end'}); return {text: '{"ok":true}', tokensUsed: 1, toolCalls: []}; });
+    return {result, open: false, sendMessage: () => false, end: () => {}, interrupt: () => {}, hardStop: () => {}};
+  }} as any;
+  const base = {sessionId: randomUUID(), model: 'fixture-model', effort: 'medium' as const, task: 'synthetic', timeoutMs: 1000,
+    environment: {id: 'job_tools', url: 'ws://127.0.0.1:8765', authBearerToken: 'a'.repeat(48), cwd: '/work' as const}};
+  const adapter = new ClaudeExecutionAdapter(runner);
+  await adapter.run({...base, role: 'programmer', writePaths: ['src/a.ts']}, async () => {});
+  for (const role of ['reviewer', 'judge', 'qa', 'specialist'] as const)
+    await adapter.run({...base, role, writePaths: [], artifactCommit: 'a'.repeat(40), outputSchema: {type: 'object'}}, async () => {});
+  assert.equal(specs.length, 5);
+  for (const spec of specs) { assert.equal(spec.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1'); assert.equal(spec.resume, false); }
+  assert.equal(simpleCliEnv('/h', '/t').CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  assert.match(await readFile(new URL('../src/claude-planning-adapter.ts', import.meta.url), 'utf8'), /const spec:AgentRunSpec=\{sessionId:input\.sessionId,env:\{\.\.\.CLAUDE_NO_AUTO_MEMORY_ENV\},/);
+});
+
+test('a native evaluator may read only below its working directory, never the account home with the transcripts', async () => {
+  assert.deepEqual(evaluatorReadRules('/work'), ['Read(//work/**)']);
+  const refused = /EVALUATOR_TOOLS_NOT_SCOPED/;
+  for (const rules of [['Read'], ['Read', 'Grep', 'Glob'], ['Read(//account/**)'], ['Read(//**)'], ['Read(//work/**)', 'Grep'], []])
+    assert.throws(() => assertEvaluatorReadRules(rules, '/work'), refused);
+  for (const cwd of ['/', '/work/../account', 'work', '/work/./x'])
+    assert.throws(() => evaluatorReadRules(cwd), refused);
+  const source = await readFile(new URL('../src/claude-execution-adapter.ts', import.meta.url), 'utf8');
+  assert.match(source, /\{allowedTools:evaluatorReadRules\('\/work'\)\}/);
+  assert.doesNotMatch(source, /allowedTools:\['Read'/);
+});
+
+test('the owner reads why a review was refused for reusing the programmer session', () => {
+  assert.match(personalFailureText('REVIEW_SESSION_NOT_FRESH')!, /citava o job, a sessão ou a vaga do programador/);
+  assert.equal(personalFailureText('OTHER'), null);
 });
 
 test('a cut diff carries the whole file list, the size and the incomplete-review rule', () => {

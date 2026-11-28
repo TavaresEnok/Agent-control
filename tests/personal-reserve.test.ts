@@ -183,6 +183,8 @@ test('a project with only a Claude account applies the built-in intermediário a
   const applied=await applyPersonalCombo(db,principal,project,'intermediário',dir);
   const snapshot=(await db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[project,applied.revision])).rows[0].snapshot;
   assert.deepEqual(snapshot.roles.reviewer.emergency,[]);
+  // No Codex account at all: skipped silently.
+  assert.deepEqual(applied.skippedReserves,[]);
   assert.equal((await db.pool.query("SELECT count(*)::int n FROM ac_model_catalog WHERE provider='codex'")).rows[0].n,0);
   const authority=await db.acquire(principal,context,randomUUID(),'claude-only',60);
   const command:Command={schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:applied.revision,action:'plan.start',payload:{workflow:'baseline-synthetic-v1',messageRef:'encrypted:claude-only'}};

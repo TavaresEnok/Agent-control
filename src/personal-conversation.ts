@@ -11,6 +11,9 @@ export function personalComboRequest(text:string):string|null{
  const name=match?.[1]?.trim()??'';
  return name.length>0&&name.length<=80?name:null;
 }
+/** Owner-facing text for a review the product refused before launch. */
+export const REVIEW_SESSION_NOT_FRESH_TEXT='Revisão recusada antes de começar: o pedido do revisor citava o job, a sessão ou a vaga do programador, e o revisor precisa começar numa sessão nova, sem nada de quem escreveu. Nada foi revisado; a etapa precisa ser refeita.';
+export function personalFailureText(code:string|null|undefined){return code==='REVIEW_SESSION_NOT_FRESH'?REVIEW_SESSION_NOT_FRESH_TEXT:null;}
 export function personalComboRefusal(code:string){
  if(code==='CODEX_ACCOUNT_REQUIRED')return 'Falta uma conta Codex ativa. Nada foi alterado.';
  if(code==='CODEX_LOGIN_REQUIRED')return 'Nenhuma conta Codex ativa tem login (.codex/auth.json). Nada foi alterado. Faça o login com npm run gateway -- account-add <instalação> codex <nome>; a conta que ficou sem login sai com npm run gateway -- account-remove <instalação> <conta> --sim.';

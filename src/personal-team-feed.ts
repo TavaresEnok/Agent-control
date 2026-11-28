@@ -3,6 +3,7 @@
 // said and changed, the QA log line and the reviewer's verdict and findings. Read-only over the ledger
 // and the private execution-host directory; every message has a stable id, so restarts never repeat one.
 import {containFailure} from './failure-log.ts';
+import {personalFailureText} from './personal-conversation.ts';
 import type pg from 'pg';
 import {CapacityPolicy} from './capacity.ts';
 import {reserveYieldReason} from './capacity-exclusions.ts';
@@ -134,7 +135,7 @@ export async function teamMessage(job:Job,options:TeamFeedOptions):Promise<TeamM
  }
  let verdict:{verdict?:string;findings?:{severity:string;summary:string}[]}|null=null;
  try{verdict=result?.output?JSON.parse(result.output):null;}catch{/* unparsable output reads as no verdict, reported below */}
- if(!ok||!verdict?.verdict)return {id,text:`${name} não concluiu a revisão${result?.failureCode?' ('+result.failureCode+')':''}.`};
+ if(!ok||!verdict?.verdict){const why=personalFailureText(result?.failureCode);return {id,text:`${name} não concluiu a revisão${result?.failureCode?' ('+result.failureCode+')':''}.${why?' '+why:''}`};}
  const findings=(verdict.findings??[]).slice(0,10).map(f=>`• [${f.severity}] ${clip(f.summary,300)}`).join('\n');
  return {id,text:`${name} ${verdict.verdict==='pass'?'aprovou':'rejeitou'}${findings?':\n'+findings:' sem apontamentos'}.`};
 }

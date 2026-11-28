@@ -148,6 +148,8 @@ function modelsOf(spec:ComboSlot):Array<[string,string]>{
 export type AppliedCombo={
  name:string;revision:number;maxProgrammersPerContext:number;qaModel:boolean;
  manager:string[];reviewer:string[];programmerStandard:string[];programmerBasic:string[];qa:string[];
+ /** Reserves left out because their provider has an account without login (no account at all is skipped silently). */
+ skippedReserves:Array<{role:Role;provider:string}>;
  combo:PersonalCombo;
 };
 
@@ -155,6 +157,8 @@ function slotText(slot:ComboSlot){
  const base=`${slot.count} × ${slot.provider} · ${slot.model} · ${slot.effort}`;
  return slot.reserve?`${base}; reserva: ${slot.reserve.provider} · ${slot.reserve.model} · ${slot.reserve.effort}`:base;
 }
+const ROLE_TEXT:Partial<Record<Role,string>>={manager:'gerente',reviewer:'revisor',programmer:'programador',qa:'QA'};
+const PROVIDER_TEXT:Record<string,string>={codex:'Codex',claude:'Claude',grok:'Grok'};
 /** Portuguese summary shown after "use o combo". */
 export function describeAppliedCombo(applied:AppliedCombo){
  const combo=applied.combo;
@@ -167,6 +171,7 @@ export function describeAppliedCombo(applied:AppliedCombo){
  if(combo.roles.programmer.basic?.length)lines.push(`Programadores básicos: ${combo.roles.programmer.basic.map(slotText).join('; ')}`);
  lines.push(combo.roles.qa?`QA: ${slotText(combo.roles.qa)}`:'QA: script automático do projeto (sem modelo)');
  lines.push(`Programadores por contexto: ${applied.maxProgrammersPerContext}`);
+ for(const item of applied.skippedReserves??[])lines.push(`Reserva do ${ROLE_TEXT[item.role]??item.role} (${PROVIDER_TEXT[item.provider]??item.provider}) sem login, pulada.`);
  return lines.join('\n');
 }
 
@@ -206,7 +211,7 @@ async function codexLoggedIn(c:Queryable,row:Record<string,unknown>){
 async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:readonly SlotUse[]){
  const accountRows=(await c.query(`SELECT a.id,a.provider,a.mode FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
   WHERE x.project_id=$1 AND a.owner_id=$2 AND a.enabled ORDER BY a.id`,[projectId,owner])).rows;
- const accounts=new Map<string,string>();
+ const accounts=new Map<string,string>(),unlogged=new Set<string>();
  for(const row of accountRows)if(!accounts.has(String(row.provider)))accounts.set(String(row.provider),String(row.id));
  const titular=(provider:string)=>uses.some(use=>use.slot.provider===provider);
  for(const provider of ['claude','grok','codex'] as const)if(titular(provider)&&!accounts.has(provider))throw new Refusal(accountRequired(provider));
@@ -215,9 +220,9 @@ async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:read
   for(const row of accountRows)if(String(row.provider)==='codex'&&await codexLoggedIn(c,row)){chosen=String(row.id);break;}
   if(chosen)accounts.set('codex',chosen);
   else if(titular('codex'))throw new Refusal('CODEX_LOGIN_REQUIRED');
-  else accounts.delete('codex');
+  else{accounts.delete('codex');unlogged.add('codex');}
  }
- return accounts;
+ return {accounts,unlogged};
 }
 
 /** Read-only check that `name` could be applied with the accounts of `projectId`. Same refusals as applyPersonalCombo; writes nothing. */
@@ -247,7 +252,12 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   await c.query('SELECT id FROM ac_projects WHERE id=$1 FOR UPDATE',[projectId]);
   const membership=await c.query("SELECT 1 FROM ac_memberships WHERE project_id=$1 AND principal_id=$2 AND role='owner'",[projectId,owner]);
   if(!membership.rowCount)throw new Refusal('PROJECT_OWNER_REQUIRED',403);
-  const accounts=await comboAccounts(c,owner,projectId,uses);
+  const {accounts,unlogged}=await comboAccounts(c,owner,projectId,uses);
+  const skippedReserves:AppliedCombo['skippedReserves']=[];
+  for(const use of uses){
+   const provider=use.slot.reserve?.provider;
+   if(provider&&unlogged.has(provider)&&!skippedReserves.some(item=>item.role===use.role&&item.provider===provider))skippedReserves.push({role:use.role,provider});
+  }
   const seenModels=new Set<string>();
   for(const use of uses)for(const [provider,model] of modelsOf(use.slot)){
    if(!accounts.has(provider))continue;
@@ -325,7 +335,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   const revision=await capacity.publish(owner,projectId,expected,policy);
   const contexts=(await c.query('SELECT id FROM ac_contexts WHERE project_id=$1 AND NOT archived ORDER BY id',[projectId])).rows;
   for(const row of contexts)await capacity.assignPolicy(owner,String(row.id),revision);
-  return {name:combo.name,revision,maxProgrammersPerContext:programmerCount,qaModel:Boolean(combo.roles.qa),manager,reviewer,programmerStandard,programmerBasic,qa,combo};
+  return {name:combo.name,revision,maxProgrammersPerContext:programmerCount,qaModel:Boolean(combo.roles.qa),manager,reviewer,programmerStandard,programmerBasic,qa,skippedReserves,combo};
  });
 }
 

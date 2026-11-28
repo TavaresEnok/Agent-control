@@ -68,7 +68,7 @@ test('equipe and status ask for the team panel',()=>{
  assert.equal(personalComboRequest('Use o combo  Megapoderoso'),'Megapoderoso');
  assert.equal(personalComboRequest('equipe'),null);
  const combo=builtinCombos.find(item=>item.name==='complexo')!;
- const text=describeAppliedCombo({name:combo.name,revision:3,maxProgrammersPerContext:4,qaModel:true,manager:[],reviewer:[],programmerStandard:[],programmerBasic:[],qa:[],combo});
+ const text=describeAppliedCombo({name:combo.name,revision:3,maxProgrammersPerContext:4,qaModel:true,manager:[],reviewer:[],programmerStandard:[],programmerBasic:[],qa:[],skippedReserves:[],combo});
  assert.match(text,/Combo complexo em uso/);
  assert.match(text,/Gerente: 1 × claude · claude-opus-5-5 · high; reserva: claude · claude-sonnet-5-5 · high/);
  assert.match(text,/Programadores padrão: 3 × claude · claude-sonnet-5-5 · high; reserva: claude · claude-opus-5-5 · medium/);
