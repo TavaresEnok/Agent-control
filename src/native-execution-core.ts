@@ -16,7 +16,7 @@ import {QualityPolicy} from './quality-policy.ts';
 import {diskGuardFromEnvironment,type DiskGuard} from './disk-admission.ts';
 import {readPrivateWorkerFile} from './native-worker-security.ts';
 import {nativeExecutionExecutorDigest} from './native-execution-contract.ts';
-import {Id,Hash,terminalWorkLockKey,readonlyDesignExam,NativeExecutionRequest,type Input,type NativeExecutionSupervisorConfig,Result,readonlySecurityExam} from './native-execution-shared.ts';
+import {Id,Hash,terminalWorkLockKey,readonlyDesignExam,NativeExecutionRequest,type Input,type NativeExecutionSupervisorConfig,Result,readonlySecurityExam,assertFreshReviewLaunch} from './native-execution-shared.ts';
 export abstract class NativeExecutionSupervisorCore{
  readonly executorDigest:string;
  readonly scopeId:string;
@@ -107,10 +107,11 @@ export abstract class NativeExecutionSupervisorCore{
    const synthetic=(await c.query(`SELECT 1 FROM ac_managed_executions e JOIN ac_intents i ON i.parent_intent_id=e.parent_intent_id WHERE i.id=$1 AND e.recipe->>'mode'='synthetic-only'`,[input.intentId])).rowCount;
    if(synthetic&&!this.config.syntheticFixture)throw new Refusal('NATIVE_EXECUTION_RECIPE_NOT_ACTIVATED');
   }else{
-   const artifact=(await c.query(`SELECT a.*,o.native_session_id writer_session FROM ac_artifacts a JOIN ac_operations o ON o.intent_id=a.intent_id WHERE a.id=$1 AND a.intent_id=$2`,[input.artifactId,input.intentId])).rows[0];
+   const artifact=(await c.query(`SELECT a.*,o.native_session_id writer_session,o.id writer_job FROM ac_artifacts a JOIN ac_operations o ON o.intent_id=a.intent_id WHERE a.id=$1 AND a.intent_id=$2`,[input.artifactId,input.intentId])).rows[0];
    const stage=(await c.query('SELECT * FROM ac_stage_operations WHERE id=$1 AND intent_id=$2 FOR UPDATE',[input.jobId,input.intentId])).rows[0];
    const phase=input.role==='reviewer'?'review':input.role;
    if(!artifact||artifact.commit_id!==input.base||artifact.implementation_session_id===input.sessionId||artifact.writer_session===input.sessionId||!stage||stage.state!=='registered'||stage.node_id!==phase||stage.session_id!==input.sessionId||stage.grant_id!==input.grantId||stage.attempt_id!==g.attempt_id||Number(stage.manager_epoch)!==authority.epoch)throw new Refusal('NATIVE_EXECUTION_ARTIFACT_MISMATCH');
+   assertFreshReviewLaunch(input,{jobId:artifact.writer_job,grantId:artifact.implementation_grant_id,sessionIds:[artifact.implementation_session_id,artifact.writer_session]});
   }
   return g;
  }

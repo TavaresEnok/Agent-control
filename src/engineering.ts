@@ -687,7 +687,6 @@ export class EngineeringStages{
      }
     }
     if(Number(grant.manager_epoch)!==authority.epoch||grant.state!=='reserved')throw new Refusal('GRANT_RECONCILIATION_REQUIRED');
-    if((node==='review'||node==='judge')&&grant.account_id)await assertReviewerIndependent((sql,params)=>this.ledger.pool.query(sql,params),intent.id,String(grant.account_id));
     if(nativeStage){
      let verified;
      if(node==='qa')verified=await this.runNativeQa(principal,intent,authority,stage,grant.id,artifact,()=>canceled||!this.running);
@@ -887,12 +886,3 @@ export class EngineeringStages{
  close(){this.running=false;for(const child of this.children)stop(child);this.options.isolatedVerification?.close();}
 }
 
-/** Review and judge grants only. Real subscription accounts only: one synthetic fixture account legitimately plays every role.
- * The same account and the same provider are refused, so a reserve reviewer cannot be the writer. */
-export async function assertReviewerIndependent(query:(sql:string,params:unknown[])=>Promise<{rows:any[]}>,intentId:string,reviewerAccountId:string){
- const programmer=(await query("SELECT g.account_id,a.provider FROM ac_capacity_grants g JOIN ac_accounts a ON a.id=g.account_id WHERE g.intent_id=$1 AND g.role='programmer' AND a.mode<>'synthetic' ORDER BY g.created_at DESC LIMIT 1",[intentId])).rows[0];
- if(!programmer)return;
- if(programmer.account_id===reviewerAccountId)throw new Refusal('REVIEWER_SAME_AS_PROGRAMMER');
- const reviewer=(await query('SELECT provider FROM ac_accounts WHERE id=$1',[reviewerAccountId])).rows[0];
- if(reviewer&&reviewer.provider===programmer.provider)throw new Refusal('REVIEWER_SAME_AS_PROGRAMMER');
-}

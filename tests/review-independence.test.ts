@@ -1,30 +1,66 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assertReviewerIndependent} from '../src/engineering.ts';
+import {randomUUID} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {assertFreshReviewLaunch} from '../src/native-execution-shared.ts';
+import {nativeReviewRequest} from '../src/native-verification.ts';
+import {assertFreshCliSession, simpleCliArgs} from '../src/simple-execution-worker.ts';
 import {changedFilesSummary, reviewDiffDocument} from '../src/review-diff.ts';
 
-function fakeQuery(programmer: {account_id: string; provider: string} | undefined, providers: Record<string, string>) {
-  return async (sql: string, params: unknown[]) => {
-    if (sql.includes("g.role='programmer'")) {
-      assert.match(sql, /a\.mode<>'synthetic'/);
-      return {rows: programmer ? [programmer] : []};
-    }
-    const provider = providers[String(params[0])];
-    return {rows: provider ? [{provider}] : []};
-  };
-}
+const fresh = () => {
+  const writer = {jobId: randomUUID(), grantId: randomUUID(), sessionIds: [randomUUID()]};
+  const artifact = {id: randomUUID(), policy_revision: 1, commit_id: 'a'.repeat(40), tree_id: 'b'.repeat(40), base_id: 'c'.repeat(40),
+    implementation_grant_id: writer.grantId, implementation_session_id: writer.sessionIds[0]} as any;
+  const request = nativeReviewRequest({id: randomUUID(), session_id: randomUUID()}, randomUUID(), randomUUID(), artifact, 'review', 'faça X', undefined, true);
+  return {writer, request};
+};
 
-test('a reviewer on the programmer account is refused', async () => {
-  await assert.rejects(assertReviewerIndependent(fakeQuery({account_id: 'a1', provider: 'codex'}, {a1: 'codex'}), 'i', 'a1'), {code: 'REVIEWER_SAME_AS_PROGRAMMER'});
+test('the reviewer launch input carries none of the programmer session, conversation, grant or job identifiers', () => {
+  const {writer, request} = fresh();
+  const launched = JSON.stringify(request);
+  for (const id of [writer.jobId, writer.grantId, ...writer.sessionIds]) assert.ok(!launched.includes(id));
+  assert.deepEqual(request.writePaths, []);
+  assertFreshReviewLaunch(request, writer);
+  // Same provider and same account are fine: only a reused session is refused.
+  assertFreshReviewLaunch({...request, role: 'judge'}, writer);
 });
 
-test('a reviewer on another account of the same provider is refused', async () => {
-  await assert.rejects(assertReviewerIndependent(fakeQuery({account_id: 'a1', provider: 'claude'}, {a2: 'claude'}), 'i', 'a2'), {code: 'REVIEWER_SAME_AS_PROGRAMMER'});
+test('a reviewer request that reuses the programmer session, grant or job, or quotes them, is refused before launch', () => {
+  const {writer, request} = fresh();
+  const refused = {code: 'REVIEW_SESSION_NOT_FRESH'};
+  assert.throws(() => assertFreshReviewLaunch({...request, sessionId: writer.sessionIds[0]!}, writer), refused);
+  assert.throws(() => assertFreshReviewLaunch({...request, grantId: writer.grantId}, writer), refused);
+  assert.throws(() => assertFreshReviewLaunch({...request, jobId: writer.jobId}, writer), refused);
+  assert.throws(() => assertFreshReviewLaunch({...request, task: request.task + ' resume ' + writer.sessionIds[0]!.toUpperCase()}, writer), refused);
+  // Fails closed when the writer session or grant is unknown.
+  assert.throws(() => assertFreshReviewLaunch(request, {...writer, sessionIds: [null]}), refused);
+  assert.throws(() => assertFreshReviewLaunch(request, {...writer, grantId: null}), refused);
 });
 
-test('a reviewer of another provider passes, and so does a plan with no real programmer', async () => {
-  await assertReviewerIndependent(fakeQuery({account_id: 'a1', provider: 'claude'}, {a2: 'codex'}), 'i', 'a2');
-  await assertReviewerIndependent(fakeQuery(undefined, {a2: 'codex'}), 'i', 'a2');
+test('every reviewer CLI run is a new unsaved conversation, never a resumed one', () => {
+  const {request} = fresh();
+  const job = (provider: 'claude' | 'codex' | 'grok') => ({input: request, repo: '/r', dataDirectory: '/d', home: '/h', provider, model: 'm', effort: 'high'});
+  const claude = simpleCliArgs(job('claude'), '/w', 'task');
+  assert.ok(claude.includes('--no-session-persistence'));
+  const codex = simpleCliArgs(job('codex'), '/w', 'task');
+  assert.deepEqual(codex.slice(0, 2), ['exec', '--ephemeral']);
+  for (const args of [claude, codex, simpleCliArgs(job('grok'), '/w', 'task')])
+    for (const flag of ['--resume', '--continue', '--session-id', 'resume']) assert.ok(!args.includes(flag));
+  const refused = {code: 'REVIEW_SESSION_NOT_FRESH'};
+  assert.throws(() => assertFreshCliSession('claude', [...claude, '--resume', 'x']), refused);
+  assert.throws(() => assertFreshCliSession('claude', [...claude, '-c']), refused);
+  assert.throws(() => assertFreshCliSession('claude', claude.filter(arg => arg !== '--no-session-persistence')), refused);
+  assert.throws(() => assertFreshCliSession('codex', ['exec', 'resume', '--last']), refused);
+  assert.throws(() => assertFreshCliSession('codex', codex.filter(arg => arg !== '--ephemeral')), refused);
+  // The task text of a grok run is its last argument and is never read as a flag.
+  assertFreshCliSession('grok', ['--model', 'm', '-p', '--resume']);
+});
+
+test('the native adapters start a new session and the launch gates call the fresh-session check', async () => {
+  for (const file of ['claude-execution-adapter.ts', 'codex-execution-adapter.ts'])
+    assert.match(await readFile(new URL('../src/' + file, import.meta.url), 'utf8'), /const spec:AgentRunSpec=\{sessionId:input\.sessionId,resume:false,/);
+  assert.match(await readFile(new URL('../src/native-execution-core.ts', import.meta.url), 'utf8'), /assertFreshReviewLaunch\(input,\{jobId:artifact\.writer_job,grantId:artifact\.implementation_grant_id,sessionIds:\[artifact\.implementation_session_id,artifact\.writer_session\]\}\);/);
+  assert.match(await readFile(new URL('../src/native-verification.ts', import.meta.url), 'utf8'), /assertFreshReviewLaunch\(request,[^\n]*\);\n  let status=await supervisor\.start\(principal,authority,request\);/);
 });
 
 test('a cut diff carries the whole file list, the size and the incomplete-review rule', () => {

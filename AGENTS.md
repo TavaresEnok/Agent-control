@@ -6,7 +6,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 
 - **Gerente:** uma sessão só. Escreve as ordens, distribui o trabalho e junta os ramos num worktree de integração (`git worktree add` + `git worktree lock`), nunca no checkout vivo. Roda a suíte completa (`node scripts/test-ci.mjs`) e as provas Docker localmente, promove para a instalação viva e mantém o progresso do projeto. Não cria outros gerentes.
 - **Trabalhadores:** escrevem código, cada um no seu worktree, com itens que não tocam os mesmos arquivos. Por padrão, um trabalhador por vez, com esforço `medium`. Mais trabalhadores ou esforço `high` só a pedido do titular.
-- **Revisor:** só leitura. Recebe a ordem e o diff, nunca a conclusão do autor, e roda só os testes do diff. No máximo 2 rodadas de revisão por item. Depois disso, o gerente julga e registra o que sobrar como ressalva.
+- **Revisor:** só leitura, em sessão nova, qualquer provedor. Recebe a ordem e o diff, nunca a conclusão do autor, e roda só os testes do diff. No máximo 2 rodadas de revisão por item. Depois disso, o gerente julga e registra o que sobrar como ressalva.
 - **Examinador dos módulos:** sempre pelo caminho do produto (`personal:verify`, `personal:design`).
   - Esforço `high` nos módulos 1 (segurança), 5 (banco) e 9 (LGPD e licenças); `medium` nos demais.
   - Achado alto ganha segunda opinião do Opus 5.5 `medium`, em outra sessão.
@@ -18,7 +18,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 - A fila padrão é Claude Code no login dedicado da conta Max (`CLAUDE_CONFIG_DIR=/home/app/.claude-trabalhadores/enok`):
   - correções comuns: Sonnet 5.5 `high`;
   - correções graves (segurança, banco, arquitetura): Opus 5.5 `medium`.
-- Os modelos do Antigravity (`agy`) entram antes do Claude quando a conta tiver cota. Nos combos prontos o Codex só faz a revisão, porque o revisor precisa ser de um provedor diferente do dos programadores; fora disso fica desligado até o titular reativar. O Grok foi retirado e não volta para a fila.
+- Os modelos do Antigravity (`agy`) entram antes do Claude quando a conta tiver cota. Nos combos prontos o Codex aparece só como reserva do revisor; fora disso fica desligado até o titular reativar. O Grok foi retirado e não volta para a fila.
 - **Front-end:** qualquer `web/`, `upstream/cezar/packages/web` e telas são escritos só por Claude Opus 5.5 ou Fable 5.2.
   - Antes de integrar um ramo, confira `git diff --name-only` nessas pastas.
   - Front-end escrito por outro modelo é desfeito e refeito.

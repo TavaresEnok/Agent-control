@@ -17,10 +17,18 @@ import {providerFailureCode} from './exam-login.ts';
 
 export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok';model:string;effort:string};
 
-async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
- const {input,provider,model,home}=job;
+/** Every CLI run is a new conversation that is never saved: no resume, continue or fixed session id, so a reviewer on the
+ * programmer's provider and account still cannot read or extend the programmer's conversation. Refuses otherwise. */
+export function assertFreshCliSession(provider:HostJob['provider'],args:readonly string[]){
+ const flags=provider==='grok'?args.slice(0,-1):args;
+ const reused=['--resume','-r','--continue','--session-id','--fork-session','--last','resume',...(provider==='claude'?['-c']:[])].some(flag=>flags.includes(flag));
+ const fresh=provider==='claude'?args.includes('--no-session-persistence'):provider==='codex'?args[0]==='exec'&&args.includes('--ephemeral'):true;
+ if(reused||!fresh)throw new Refusal('REVIEW_SESSION_NOT_FRESH');
+}
+
+export function simpleCliArgs(job:HostJob,cwd:string,task:string){
+ const {input,provider,model}=job;
  const effort=cliEffort(provider,Effort.parse(job.effort)),writer=input.role==='programmer';
- const env={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',CLAUDE_CONFIG_DIR:home,CODEX_HOME:join(home,'.codex'),TMPDIR:scratch};
  let args:string[];
  if(provider==='claude'){
   args=['--print','--model',model,'--effort',effort,'--output-format','json','--no-session-persistence',
@@ -33,6 +41,15 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
   args=['--model',model,'--reasoning-effort',effort,'--cwd',cwd,'--no-subagents','--disable-web-search',
    ...(writer?['--no-plan','--always-approve']:['--permission-mode','plan',...(input.moduleExam?['--tools','']:[])]),'--output-format','plain','-p',task];
  }
+ assertFreshCliSession(provider,args);
+ return args;
+}
+
+async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
+ const {input,provider,home}=job;
+ const writer=input.role==='programmer';
+ const env={HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',CLAUDE_CONFIG_DIR:home,CODEX_HOME:join(home,'.codex'),TMPDIR:scratch};
+ const args=simpleCliArgs(job,cwd,task);
  const stdout=await new Promise<string>((done,fail)=>{
   const wrapper=fileURLToPath(new URL('../scripts/personal-readonly-cli.py',import.meta.url));
   const child=execFile(writer?provider:'/usr/bin/python3',writer?args:['-I','-S',wrapper,provider,...args],{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{

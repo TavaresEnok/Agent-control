@@ -7,6 +7,7 @@ import {Ledger,type Intent} from './ledger.ts';
 import {Quality,VerificationReceipt,type ArtifactRow} from './quality.ts';
 import {QualityPolicy} from './quality-policy.ts';
 import {NativeExecutionSupervisor,NativeExecutionRequest} from './native-execution-supervisor.ts';
+import {assertFreshReviewLaunch} from './native-execution-shared.ts';
 import {NativeReviewVerdict,nativeReviewOutputSchema,nativeReviewVerifierDigest} from './native-review-contract.ts';
 import {Capacity} from './capacity.ts';
 import {readManagedUnit} from './managed-plan.ts';
@@ -55,6 +56,8 @@ export class NativeVerification{
   });
   // A job that already exists replays the exact request it was launched with; only a new job gets the current wording.
   const request=previous?await supervisor.storedRequest(principal,authority,stage.id):nativeReviewRequest(stage,intent.id,grantId,artifact,kind,await ownerRequest(authority.contextId,intent.id),await nativeReviewScope(this.ledger,intent.id),true);
+  // Fails closed before any launch: the reviewer runs in a new session, never the programmer's (any provider, any account).
+  assertFreshReviewLaunch(request,{jobId:intent.operation_id,grantId:artifact.implementation_grant_id,sessionIds:[artifact.implementation_session_id]});
   let status=await supervisor.start(principal,authority,request);
   while(status.state!=='completed'&&status.state!=='failed'){
    if(isCanceled()){await supervisor.stop(principal,authority,request);throw new Refusal('STAGE_CANCELED');}

@@ -14,7 +14,6 @@ export function personalComboRequest(text:string):string|null{
 export function personalComboRefusal(code:string){
  if(code==='CODEX_ACCOUNT_REQUIRED')return 'Falta uma conta Codex ativa. Nada foi alterado.';
  if(code==='CODEX_LOGIN_REQUIRED')return 'Nenhuma conta Codex ativa tem login (.codex/auth.json). Nada foi alterado. Faça o login com npm run gateway -- account-add <instalação> codex <nome>; a conta que ficou sem login sai com npm run gateway -- account-remove <instalação> <conta> --sim.';
- if(code==='COMBO_REVIEWER_NOT_INDEPENDENT'||code==='REVIEWER_INDEPENDENCE_IMPOSSIBLE')return 'O revisor precisa ser de um provedor diferente do dos programadores. Nada foi alterado. Aplique um combo cujo revisor esteja em outro provedor, como os combos prontos (revisor no Codex).';
  if(code==='CLAUDE_ACCOUNT_REQUIRED')return 'Falta uma conta Claude ativa. Nada foi alterado.';
  if(code==='GROK_ACCOUNT_REQUIRED')return 'Falta uma conta Grok ativa. Nada foi alterado.';
  if(code==='COMBO_NOT_FOUND')return 'Combo não encontrado. Nada foi alterado.';

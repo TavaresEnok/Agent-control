@@ -379,18 +379,8 @@ export class Capacity {
       // A new attempt only: the replay above returns before this gate, so reconciliation never waits on disk.
       // Inside the transaction that holds the global capacity row: never the bounded re-measure (the launchers run it outside).
       if(personal)await assertDiskSpaceForLaunch(this.ledger.launchVolumes??['/'],undefined,launchDataDirectory(this.ledger),{remeasure:false});
-      // Personal mode keeps the reviewer off the provider that wrote the change, including the reserve.
-      let writerProvider:string|null=null;
-      if(personal&&(request.role==='reviewer'||request.role==='judge')){
-        const writer=(await c.query(`SELECT a.provider FROM ac_capacity_grants g JOIN ac_accounts a ON a.id=g.account_id
-          WHERE g.intent_id=$1 AND g.context_id=$2 AND g.role='programmer' AND g.resource_kind='model'
-          ORDER BY g.created_at DESC LIMIT 1`,[request.intentId,request.contextId])).rows[0];
-        writerProvider=writer?String(writer.provider):null;
-      }
-      // No profile of the chain could ever review this writer: a structural refusal, not a capacity wait.
-      if(writerProvider&&loaded.length&&loaded.every(row=>row.provider===writerProvider))throw new Refusal('REVIEWER_INDEPENDENCE_IMPOSSIBLE');
-      const matchesRequest = (row: LoadedProfile) => !(writerProvider&&row.provider===writerProvider)
-        && !(request.provider&&row.provider!==request.provider)
+      // Reviewer and judge may share the writer's provider and account: independence is a fresh session (assertFreshReviewLaunch).
+      const matchesRequest = (row: LoadedProfile) => !(request.provider&&row.provider!==request.provider)
         && (!request.requiredProfileId || request.requiredProfileId === row.profileId)
         && !request.avoidProfiles?.includes(row.profileId)
         && (!request.allowedAccounts || (row.accountId !== null && request.allowedAccounts.includes(row.accountId)));

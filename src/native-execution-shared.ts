@@ -122,6 +122,21 @@ export const NativeExecutionRequest=z.object({jobId:Id,intentId:Id,grantId:Id,se
  if(v.role!=='programmer'&&(!v.artifactId||!v.outputSchema||v.writePaths.length))c.addIssue({code:'custom',message:'READONLY_ARTIFACT_REQUIRED'});
 });
 export type Input=z.infer<typeof NativeExecutionRequest>;
+/** Who wrote the reviewed artifact: its operation (the programmer job), grant and every session id recorded for it. */
+export type ReviewWriter={jobId:string|null|undefined;grantId:string|null|undefined;sessionIds:ReadonlyArray<string|null|undefined>};
+/**
+ * Review independence is a fresh session, on any provider or account (owner decision). A reviewer or judge request is refused
+ * unless it is read-only and its job, grant and session differ from the writer's, and none of the writer's identifiers appears
+ * anywhere in it (task text included), so no transcript, conversation id or resume token can reach the reviewer.
+ * Fails closed: a writer without a recorded session or grant refuses too.
+ */
+export function assertFreshReviewLaunch(input:Input,writer:ReviewWriter){
+ if(input.role!=='reviewer'&&input.role!=='judge')return;
+ const ids=[writer.jobId,writer.grantId,...writer.sessionIds].filter((id):id is string=>typeof id==='string'&&id.length>0);
+ if(!writer.grantId||!writer.sessionIds.some(id=>typeof id==='string'&&id.length>0)||input.writePaths.length)throw new Refusal('REVIEW_SESSION_NOT_FRESH');
+ const launched=JSON.stringify(input).toLowerCase();
+ if(ids.some(id=>launched.includes(id.toLowerCase())))throw new Refusal('REVIEW_SESSION_NOT_FRESH');
+}
 export type PersonalExamRecoveryScope={projectId:string;repository:string;explicitDesignWithdrawal:boolean};
 export type ModuleExamRecoveryScope={projectId:string;repository:string};
 export type NativeExecutionSupervisorConfig={simple?:boolean;id:string;workerImage:string;toolsImage:string;hostRoot:string;accountRoot:string;repository?:string;
