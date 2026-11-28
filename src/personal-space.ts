@@ -14,7 +14,8 @@ import {storageSettings} from './storage-config.ts';
 /**
  * Medição do espaço do próprio Agent Control (`npm run personal:espaco`). O total do AC não conta os projetos:
  * o que pertence a um projeto configurado (qa-cache/<id>, verificacoes/<id>, pastas de job dele, worktrees
- * compartilhados do repositório dele, imagens e volumes com o rótulo com.agent-control.project) sai à parte.
+ * compartilhados do repositório dele, temporários /tmp/ac-* de um exame dele em andamento, imagens e volumes com o rótulo
+ * com.agent-control.project) sai à parte.
  * Arquivo com o mesmo inode conta uma vez só, na primeira categoria que o encontra: projeto antes do AC,
  * worktrees antes do repositório e dos temporários. GB aqui é 10^9 bytes, como o Docker.
  */
@@ -241,8 +242,58 @@ export type SpaceDeps = {
   docker?: DockerRun;
   /** Pasta de job (id) → projeto, pelo banco. Ausente ou com erro: as pastas contam no AC e o problema é relatado. */
   jobProjects?: () => Promise<Map<string, string>>;
+  /** Of these rounds (`projeto:rodada`), the ones whose run is still `running` in the database. Default: `ac_verify_runs`. */
+  runningRounds?: (rounds: {projectId: string; roundId: string}[]) => Promise<Set<string>>;
   tmpRoot?: string; backupRoot?: string; home?: string; codeRoot?: string; now?: () => Date;
 };
+
+/** A round temporary counts in the project only this long after it was registered: longer than any exam (6 h). A stuck round
+ * that the database still calls running goes back into the AC count, where the retention sees it. */
+export const ROUND_TEMP_CLAIM_MS = 24 * 60 * 60 * 1000;
+
+async function databaseRunningRounds(databaseUrl: string, rounds: {projectId: string; roundId: string}[]): Promise<Set<string>> {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const ids = [...new Set(rounds.map(round => round.roundId).filter(id => uuid.test(id)))];
+  if (!ids.length) return new Set();
+  const pool = new pg.Pool({connectionString: databaseUrl, max: 1, connectionTimeoutMillis: 5000});
+  try {
+    const rows = (await pool.query(`SELECT id::text id, project_id::text project FROM ac_verify_runs WHERE id = ANY($1::uuid[]) AND status = 'running'`, [ids])).rows;
+    return new Set(rows.map(row => `${row.project}:${row.id}`));
+  } finally { await pool.end(); }
+}
+
+/** Temporaries `/tmp/ac-*` of an exam still running, by project. The proof is the artifact registry (`registerRoundTemp`: project,
+ * round, same directory identity), a round not closed there, registered less than {@link ROUND_TEMP_CLAIM_MS} ago, and a run the
+ * database calls `running`. Anything else (no entry, closed round, unreadable registry, database down) stays in the AC count. */
+async function runningRoundTemps(data: string, tmp: string, paths: readonly string[], projectIds: Set<string>, now: number,
+  running: (rounds: {projectId: string; roundId: string}[]) => Promise<Set<string>>, problems: string[]): Promise<Map<string, string>> {
+  const claimed = new Map<string, string>();
+  if (!paths.length) return claimed;
+  let registry: {temps?: unknown; rounds?: unknown};
+  try { registry = JSON.parse(readFileSync(join(data, 'artifact-retention', 'registry.json'), 'utf8')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') problems.push('não li o registro de artefatos: temporários de exame contam no AC'); return claimed; }
+  let root: string;
+  try { root = realpathSync(tmp); } catch { return claimed; }
+  const closed = new Set((Array.isArray(registry.rounds) ? registry.rounds : []).map((round: {projectId?: unknown; roundId?: unknown}) => `${round?.projectId}:${round?.roundId}`));
+  const byPath = new Map<string, {projectId: string; roundId: string}>();
+  for (const entry of Array.isArray(registry.temps) ? registry.temps as Record<string, unknown>[] : []) {
+    const {projectId, roundId, path, dev, ino, registeredAt} = entry ?? {};
+    if (typeof projectId !== 'string' || typeof roundId !== 'string' || typeof path !== 'string' || typeof registeredAt !== 'number') continue;
+    if (!projectIds.has(projectId) || closed.has(`${projectId}:${roundId}`) || !(now - registeredAt < ROUND_TEMP_CLAIM_MS)) continue;
+    try {
+      const info = lstatSync(path);
+      if (!info.isDirectory() || String(info.dev) !== String(dev) || String(info.ino) !== String(ino)) continue;
+    } catch { continue; }
+    byPath.set(path, {projectId, roundId});
+  }
+  const candidates = paths.flatMap(path => { const owner = byPath.get(join(root, path.slice(path.lastIndexOf('/') + 1))); return owner ? [[path, owner] as const] : []; });
+  if (!candidates.length) return claimed;
+  let live: Set<string>;
+  try { live = await running(candidates.map(([, owner]) => owner)); }
+  catch (error) { problems.push(`banco indisponível (${(error as {code?: string}).code ?? 'erro'}): temporários de exame contam no AC`); return claimed; }
+  for (const [path, owner] of candidates) if (live.has(`${owner.projectId}:${owner.roundId}`)) claimed.set(path, owner.projectId);
+  return claimed;
+}
 
 const codeRoot = resolve(import.meta.dirname, '..');
 
@@ -300,7 +351,12 @@ export async function measureSpace(config: SpaceSource, deps: SpaceDeps = {}): P
     if (owner && projectIds.has(owner)) jobDirs.set(owner, [...(jobDirs.get(owner) ?? []), path]);
   }
   const shared = join(data, 'native', 'shared-worktrees');
+  const tmp = deps.tmpRoot ?? tmpdir();
+  const temporaries = children(tmp).filter(path => path.slice(tmp.length + 1).startsWith('ac-'));
+  const running = deps.runningRounds ?? (config.databaseUrl ? (rounds: {projectId: string; roundId: string}[]) => databaseRunningRounds(config.databaseUrl!, rounds) : async () => new Set<string>());
+  const examTemps = await runningRoundTemps(data, tmp, temporaries, projectIds, (deps.now?.() ?? new Date()).getTime(), running, problems);
   for (const project of projects) {
+    add(project.id, 'temporarios', diskUsage(temporaries.filter(path => examTemps.get(path) === project.id), seen, problems));
     add(project.id, 'qa-cache', diskUsage([join(data, 'qa-cache', project.id)], seen, problems));
     add(project.id, 'verificacoes', diskUsage([join(data, 'verificacoes', project.id)], seen, problems));
     add(project.id, 'jobs', diskUsage(jobDirs.get(project.id) ?? [], seen, problems));
@@ -319,8 +375,8 @@ export async function measureSpace(config: SpaceSource, deps: SpaceDeps = {}): P
   const extra = [config.accountHomesDirectory, boot?.planning?.hostRoot, boot?.planning?.accountRoot, boot?.execution?.hostRoot, boot?.execution?.accountRoot]
     .filter((path): path is string => typeof path === 'string');
   category('dados', 'Dados da instalação (sem os projetos)', measureChildren([data, ...extra], seen, problems));
-  const tmp = deps.tmpRoot ?? tmpdir();
-  category('temporarios', 'Temporários /tmp/ac-*', measureEach(children(tmp).filter(path => path.slice(tmp.length + 1).startsWith('ac-')), seen, problems));
+  // Temporaries of a running exam went to its project above; the orphans count here, so the retention still collects them.
+  category('temporarios', 'Temporários /tmp/ac-*', measureEach(temporaries.filter(path => !examTemps.has(path)), seen, problems));
   category('backups', 'Backups', measureChildren([deps.backupRoot ?? personalBackupRoot], seen, problems));
   const home = deps.home ?? homedir();
   category('logins', 'Logins dos trabalhadores', measureEach([join(home, '.claude-trabalhadores'), ...children(home).filter(path => path.slice(home.length + 1).startsWith('.agy-'))], seen, problems, home));

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {link, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {link, lstat, mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -195,4 +195,48 @@ test('medição vencida, ausente, do futuro ou ilegível não bloqueia, só avis
     await assertDiskSpaceForLaunch([data], async () => 50, data);
     assert.equal(spaceNotice({state: 'ok', acBytes: 1, budgetGB: 20, measuredAt: new Date().toISOString()}), null);
   } finally { await rm(data, {recursive: true, force: true}); }
+});
+
+test('temporário de exame em andamento conta no projeto; órfão, de rodada encerrada ou sem banco conta no AC', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'personal-space-temps-'));
+  try {
+    const data = join(root, 'data'), tmp = join(root, 'tmp'), repo = join(root, 'repo'), product = join(root, 'produto');
+    const id = randomUUID(), running = randomUUID(), done = randomUUID(), closed = randomUUID();
+    await mkdir(join(product, '.git'), {recursive: true});
+    await mkdir(repo, {recursive: true});
+    await mkdir(join(data, 'artifact-retention'), {recursive: true});
+    const mb = Buffer.alloc(1024 * 1024, 1);
+    const dirs = {db: join(tmp, 'ac-verify-db-x1'), snap: join(tmp, 'ac-module-snapshot-x2'), done: join(tmp, 'ac-verify-snapshot-x3'),
+      closed: join(tmp, 'ac-verify-db-x4'), loose: join(tmp, 'ac-verify-db-x5'), old: join(tmp, 'ac-verify-db-x6')};
+    for (const dir of Object.values(dirs)) { await mkdir(dir, {recursive: true}); await writeFile(join(dir, 'f.bin'), mb); }
+    const now = new Date();
+    const entry = async (path: string, roundId: string, registeredAt = now.getTime() - 60_000) => {
+      const info = await lstat(path);
+      return {id: randomUUID(), projectId: id, roundId, path, dev: String(info.dev), ino: String(info.ino), nonceDigest: 'a'.repeat(64), registeredAt};
+    };
+    const registry = {schemaVersion: 1, worktrees: [], images: [], history: [],
+      temps: [await entry(dirs.db, running), await entry(dirs.snap, running), await entry(dirs.done, done), await entry(dirs.closed, closed),
+        await entry(dirs.old, running, now.getTime() - 25 * 60 * 60 * 1000)],
+      rounds: [{projectId: id, roundId: closed, endedAt: now.getTime()}]};
+    await writeFile(join(data, 'artifact-retention', 'registry.json'), JSON.stringify(registry), {mode: 0o600});
+    const asked: string[] = [];
+    const measure = (runningRounds: (rounds: {projectId: string; roundId: string}[]) => Promise<Set<string>>) => measureSpace({dataDirectory: data,
+      storage: {productRepo: product, budgetGB: 1}, project: {id, label: 'Projeto', repo}}, {
+      docker: async () => ({ok: false, stdout: ''}), jobProjects: async () => new Map(), runningRounds, now: () => now,
+      tmpRoot: tmp, backupRoot: join(root, 'backups'), home: join(root, 'home'),
+    });
+    const report = await measure(async rounds => { asked.push(...rounds.map(round => round.roundId)); return new Set([`${id}:${running}`]); });
+    // A rodada encerrada no registro e a registrada há mais de 24 h nem chegam a ser perguntadas ao banco.
+    assert.deepEqual([...new Set(asked)].sort(), [running, done].sort());
+    const temporarios = report.categories.find(item => item.key === 'temporarios')!;
+    const part = report.projects[0]!.parts.find(item => item.key === 'temporarios');
+    assert.ok(part && part.bytes >= 2 * 1024 * 1024 && part.bytes < 2.5 * 1024 * 1024, JSON.stringify(report.projects));
+    // Ficam no AC: a rodada terminada, a encerrada, a sem registro e a antiga.
+    assert.ok(temporarios.bytes >= 4 * 1024 * 1024 && temporarios.bytes < 4.5 * 1024 * 1024, String(temporarios.bytes));
+    assert.deepEqual(temporarios.detail!.map(item => item.name).sort(), [dirs.done, dirs.closed, dirs.loose, dirs.old].sort());
+    // Banco indisponível: nada é atribuído ao projeto, e o problema aparece.
+    const down = await measure(async () => { throw Object.assign(new Error('x'), {code: 'ECONNREFUSED'}); });
+    assert.equal(down.projects[0]!.parts.find(item => item.key === 'temporarios'), undefined);
+    assert.ok(down.problems.some(problem => /temporários de exame contam no AC/.test(problem)));
+  } finally { await rm(root, {recursive: true, force: true}); }
 });
