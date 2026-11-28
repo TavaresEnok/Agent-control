@@ -8,18 +8,18 @@ import {Refusal} from '../src/contracts.ts';
 import {assertDiskSpaceForLaunch, assertSpaceBudgetForLaunch, launchDataDirectory, readSpaceVerdict, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useSpaceRemeasureForTests} from '../src/personal-disk.ts';
 import {moduleCliFailureText} from '../src/personal-module-cli.ts';
 import {spaceNotice} from '../src/personal-health.ts';
-import {alignLayers, GB, layerUnion, measureDocker, measureSpace, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
+import {alignLayers, dedicatedBuilder, GB, layerUnion, measureDocker, measureSpace, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
 
 const L = (n: number) => 'sha256:' + String(n).padStart(64, '0');
 
 type FakeContainer = {name: string; image: string; labels?: Record<string, string>};
 /** Fake daemon: images by id with layers and history sizes, containers (name, image id) and `docker system df -v`. */
-function fakeDocker(images: {id: string; tags?: string[]; labels?: Record<string, string>; layers: [string, number][]}[], df: object, containers: FakeContainer[] = []): DockerRun {
+function fakeDocker(images: {id: string; tags?: string[]; labels?: Record<string, string>; layers: [string, number][]}[], df: object, containers: (FakeContainer & {volumes?: string[]})[] = []): DockerRun {
   return async args => {
     if (args[0] === 'container' && args[1] === 'ls') return {ok: true, stdout: containers.map((_, i) => 'c' + i).join('\n')};
     if (args[0] === 'container' && args[1] === 'inspect') return {ok: true, stdout: JSON.stringify(args.slice(2).map(id => {
       const c = containers[Number(id.slice(1))]!;
-      return {Name: '/' + c.name, Image: c.image, Config: {Labels: c.labels ?? null}};
+      return {Name: '/' + c.name, Image: c.image, Config: {Labels: c.labels ?? null}, Mounts: (c.volumes ?? []).map(name => ({Type: 'volume', Name: name}))};
     }))};
     if (args[0] === 'image' && args[1] === 'ls') return {ok: true, stdout: images.map(image => image.id).join('\n') + '\n'};
     if (args[0] === 'image' && args[1] === 'inspect') return {ok: true, stdout: JSON.stringify(args.slice(2).map(id => {
@@ -285,4 +285,26 @@ test('sem medição válida o portão mede uma vez, com limite de tempo, antes d
     assert.ok(Date.now() - start < 5000);
     assert.match(warned.join('|'), /ilegível/);
   } finally { hang(); await rm(data, {recursive: true, force: true}); }
+});
+
+test('dependências Docker da instalação e o builder dedicado contam no AC, com seus volumes anônimos e o moby/buildkit', async () => {
+  const builder = dedicatedBuilder('/home/x/.agent-control/ispagent');
+  assert.deepEqual(builder, {container: 'buildx_buildkit_agent-control-ispagent0', volume: 'buildx_buildkit_agent-control-ispagent0_state'});
+  const buildkit = 'sha256:' + '7'.repeat(64), postgres = 'sha256:' + '6'.repeat(64);
+  const docker = fakeDocker([
+    {id: buildkit, tags: ['moby/buildkit:buildx-stable-1'], layers: [[L(1), 300]]},
+    {id: postgres, tags: ['postgres:16'], layers: [[L(2), 400]]},
+  ], {
+    Containers: [{Names: 'ac-personal-pg', Labels: '', Size: '1kB', Mounts: 'pgdata…'}, {Names: builder.container, Labels: '', Size: '2kB', Mounts: ''},
+      {Names: 'ac-qualquer', Labels: '', Size: '0B', Mounts: 'solto'}, {Names: 'buildx_buildkit_outro0', Labels: '', Size: '9MB', Mounts: ''}],
+    Volumes: [{Name: 'pgdata0123456789', Labels: 'com.docker.volume.anonymous=', Size: '5MB'}, {Name: builder.volume, Labels: '', Size: '7MB'},
+      {Name: 'solto', Labels: 'com.docker.volume.anonymous=', Size: '1MB'}, {Name: 'buildx_buildkit_outro0_state', Labels: '', Size: '9MB'}],
+  }, [{name: 'ac-personal-pg', image: postgres, volumes: ['pgdata0123456789']}, {name: builder.container, image: buildkit}, {name: 'ac-qualquer', image: postgres, volumes: ['solto']}]);
+  const problems: string[] = [];
+  const space = await measureDocker(docker, new Set(), new Set(), problems, {containers: new Set(['ac-personal-pg', builder.container]), volumes: new Set([builder.volume])});
+  // moby/buildkit do builder e a imagem da dependência ac-personal-pg.
+  assert.equal(space.images, 700, problems.join('; '));
+  assert.equal(space.containers, 3000);
+  assert.equal(space.volumes, 12e6);
+  assert.ok(problems.some(problem => /1 volume\(s\) sem nome nem rótulo do AC/.test(problem)), problems.join('; '));
 });

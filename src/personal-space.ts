@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import {lstatSync, readdirSync, readFileSync, realpathSync} from 'node:fs';
 import {chmod, rename, writeFile} from 'node:fs/promises';
 import {homedir, tmpdir} from 'node:os';
-import {dirname, join, resolve} from 'node:path';
+import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import pg from 'pg';
 import {loadInstallation} from './installation.ts';
@@ -151,15 +151,29 @@ type DockerSpace = {images: number; containers: number; volumes: number; project
   complete: boolean};
 const gbText = (bytes: number) => (bytes / GB).toFixed(2).replace('.', ',') + ' GB';
 
-/** Imagens (união de camadas), contêineres e volumes do AC. Volume é do AC só pelo nome ac-* ou pelo rótulo com.agent-control.*:
- * um anônimo sem rótulo não é atribuído, nem montado num contêiner ac-*, e só aparece nos problemas. */
-export async function measureDocker(docker: DockerRun, pins: Set<string>, projectIds: Set<string>, problems: string[]): Promise<DockerSpace> {
+/** The installation's own containers besides the ac-* and labelled ones: its Docker dependencies (`dockerDependencies.containers`)
+ * and the BuildKit container of its dedicated builder, plus that builder's state volume. Neither carries an AC label. */
+export type OwnDocker = {containers?: ReadonlySet<string>; volumes?: ReadonlySet<string>};
+
+/** BuildKit container and state volume of the dedicated builder (`agent-control-<pasta de dados>`, see personal-tools-image). */
+export function dedicatedBuilder(dataDirectory: string): {container: string; volume: string} {
+  const container = `buildx_buildkit_agent-control-${basename(resolve(dataDirectory)).replace(/[^A-Za-z0-9_-]/g, '-') || 'installation'}0`;
+  return {container, volume: container + '_state'};
+}
+
+/** Imagens (união de camadas), contêineres e volumes do AC. Volume é do AC pelo nome ac-*, pelo rótulo com.agent-control.*, por
+ * ser o estado do builder dedicado ou por estar montado num contêiner próprio da instalação (`own`: dependências e builder).
+ * Um anônimo sem rótulo montado só num contêiner ac-* qualquer não é atribuído e só aparece nos problemas. */
+export async function measureDocker(docker: DockerRun, pins: Set<string>, projectIds: Set<string>, problems: string[], own: OwnDocker = {}): Promise<DockerSpace> {
+  const ownContainers = own.containers ?? new Set<string>();
+  const ownVolumes = new Set(own.volumes ?? []);
   const result: DockerSpace = {images: 0, containers: 0, volumes: 0, projects: new Map(), complete: true};
   const project = (id: string) => { let entry = result.projects.get(id); if (!entry) result.projects.set(id, entry = {images: 0, containers: 0, volumes: 0}); return entry; };
   const ids = await docker(['image', 'ls', '-q', '--no-trunc']);
   if (!ids.ok) { problems.push('Docker indisponível: imagens, contêineres e volumes não foram medidos'); result.complete = false; return result; }
-  // Imagens em uso por contêiner do AC (nome ac-* ou rótulo com.agent-control.*), para as imagens de terceiros.
-  const acInUse = new Set<string>();
+  // Imagens em uso por contêiner do AC (nome ac-*, rótulo com.agent-control.* ou próprio da instalação), para as imagens de terceiros;
+  // a de um contêiner próprio (dependência ou builder dedicado) é do AC mesmo sem nome nem rótulo.
+  const acInUse = new Set<string>(), ownInUse = new Set<string>();
   const containerIds = await docker(['container', 'ls', '-a', '-q', '--no-trunc']);
   const cids = containerIds.ok ? [...new Set(containerIds.stdout.split('\n').map(line => line.trim()).filter(Boolean))] : [];
   let containersRead = containerIds.ok;
@@ -167,7 +181,10 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
     const inspected = await docker(['container', 'inspect', ...cids]);
     try {
       for (const info of inspected.ok ? JSON.parse(inspected.stdout) : []) {
-        if (String(info?.Name ?? '').replace(/^\//, '').startsWith('ac-') || acLabel(Object.keys(info?.Config?.Labels ?? {}))) acInUse.add(String(info.Image));
+        const name = String(info?.Name ?? '').replace(/^\//, '');
+        if (ownContainers.has(name)) for (const mount of info?.Mounts ?? []) if (mount?.Type === 'volume' && typeof mount.Name === 'string') ownVolumes.add(mount.Name);
+        if (ownContainers.has(name)) ownInUse.add(String(info.Image));
+        if (name.startsWith('ac-') || ownContainers.has(name) || acLabel(Object.keys(info?.Config?.Labels ?? {}))) acInUse.add(String(info.Image));
       }
     } catch { containersRead = false; }
     containersRead &&= inspected.ok;
@@ -188,7 +205,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
       const pinned = pins.has(info.Id) || (info.RepoDigests ?? []).some((digest: string) => pins.has(digest.slice(digest.indexOf('@') + 1)));
       const shared = tags.some(tag => sharedImageName.test(tag)) || (info.RepoDigests ?? []).some((digest: string) => sharedImageName.test(digest));
       const owner = label && projectIds.has(label) ? label
-        : tags.some(tag => acImageName.test(tag)) || acLabel(Object.keys(labels)) || pinned || (shared && acInUse.has(info.Id)) ? 'ac' : undefined;
+        : tags.some(tag => acImageName.test(tag)) || acLabel(Object.keys(labels)) || pinned || ownInUse.has(info.Id) || (shared && acInUse.has(info.Id)) ? 'ac' : undefined;
       if (!owner) {
         if (shared) problems.push(`imagem de terceiros ${tags[0] ?? info.Id.slice(7, 19)} fora da conta: sem pin e sem contêiner do AC usando`);
         continue;
@@ -223,7 +240,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
     const names = String(container.Names ?? ''), labels = String(container.Labels ?? '');
     const owner = projectLabel(labels);
     if (owner && projectIds.has(owner)) { project(owner).containers += parseDockerSize(container.Size); continue; }
-    if (!names.split(',').some(name => name.startsWith('ac-')) && !labels.includes('com.agent-control.')) continue;
+    if (!names.split(',').some(name => name.startsWith('ac-') || ownContainers.has(name)) && !labels.includes('com.agent-control.')) continue;
     result.containers += parseDockerSize(container.Size);
     for (const mount of String(container.Mounts ?? '').split(',')) if (mount && !mount.startsWith('/')) acMounts.add(mount);
   }
@@ -233,7 +250,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
     const label = projectLabel(labels);
     const bytes = parseDockerSize(volume.Size);
     if (label && projectIds.has(label)) project(label).volumes += bytes;
-    else if (name.startsWith('ac-') || labels.includes('com.agent-control.')) result.volumes += bytes;
+    else if (name.startsWith('ac-') || labels.includes('com.agent-control.') || ownVolumes.has(name)) result.volumes += bytes;
     // Sem rótulo do AC não se atribui, nem montado num contêiner ac-*: pode ser de um projeto examinado.
     else if (acMounts.has(name)) { anonymous += 1; anonymousBytes += bytes; }
   }
@@ -242,7 +259,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
 }
 
 type SpaceSource = {
-  dataDirectory: string; accountHomesDirectory?: string | undefined; storage?: unknown; databaseUrl?: string;
+  dataDirectory: string; accountHomesDirectory?: string | undefined; storage?: unknown; databaseUrl?: string; dockerDependencies?: {containers: readonly string[]} | undefined;
   nativeBootstrap?: unknown; project: {id: string; label: string; repo: string}; projects?: readonly {id: string; label: string; repo: string}[];
 };
 export type SpaceDeps = {
@@ -392,7 +409,9 @@ export async function measureSpace(config: SpaceSource, deps: SpaceDeps = {}): P
   for (const file of [...children(join(repo, 'deploy', 'modules')).map(dir => join(dir, 'digest.txt')), join(repo, 'deploy', 'design-image-digest.txt')]) {
     try { sha256Strings(readFileSync(file, 'utf8'), pins); } catch { /* módulo sem pin */ }
   }
-  const docker = await measureDocker(deps.docker ?? realDocker, pins, projectIds, problems);
+  const builder = dedicatedBuilder(data);
+  const docker = await measureDocker(deps.docker ?? realDocker, pins, projectIds, problems, {
+    containers: new Set([...(config.dockerDependencies?.containers ?? []), builder.container]), volumes: new Set([builder.volume])});
   category('imagens', 'Imagens Docker do AC (união das camadas)', {bytes: docker.images});
   category('conteineres', 'Contêineres do AC (camada gravável)', {bytes: docker.containers});
   category('volumes', 'Volumes Docker do AC', {bytes: docker.volumes});
