@@ -26,6 +26,11 @@ export type SpaceProject = {id: string; label: string; bytes: number; parts: {ke
 export type SpaceReport = {
   schemaVersion: 1; measuredAt: string; budgetGB: number; alertRatio: number; acBytes: number; state: SpaceState;
   categories: SpaceCategory[]; projects: SpaceProject[]; problems: string[];
+  /** Docker could not be measured (images, containers or volumes): the total is missing part of the AC. {@link writeSpaceRecord}
+   * then carries the Docker figures of the previous reading, or records the reading as incomplete, never as a lower valid total. */
+  incomplete?: true;
+  /** When the Docker figures were carried, the time of the reading they came from. */
+  dockerFrom?: string;
 };
 
 export const spaceState: (acBytes: number, budgetGB: number, alertRatio: number) => SpaceState = spaceBudgetState;
@@ -141,16 +146,18 @@ export function alignLayers(rootLayers: readonly string[], history: readonly {si
     ?? pair(rootLayers, valid.filter(entry => entry.size > 0 || layerInstruction.test(entry.createdBy)).map(entry => entry.size));
 }
 
-type DockerSpace = {images: number; containers: number; volumes: number; projects: Map<string, {images: number; containers: number; volumes: number}>};
+type DockerSpace = {images: number; containers: number; volumes: number; projects: Map<string, {images: number; containers: number; volumes: number}>;
+  /** False when a Docker listing failed and the figures above are short. */
+  complete: boolean};
 const gbText = (bytes: number) => (bytes / GB).toFixed(2).replace('.', ',') + ' GB';
 
 /** Imagens (união de camadas), contêineres e volumes do AC. Volume é do AC só pelo nome ac-* ou pelo rótulo com.agent-control.*:
  * um anônimo sem rótulo não é atribuído, nem montado num contêiner ac-*, e só aparece nos problemas. */
 export async function measureDocker(docker: DockerRun, pins: Set<string>, projectIds: Set<string>, problems: string[]): Promise<DockerSpace> {
-  const result: DockerSpace = {images: 0, containers: 0, volumes: 0, projects: new Map()};
+  const result: DockerSpace = {images: 0, containers: 0, volumes: 0, projects: new Map(), complete: true};
   const project = (id: string) => { let entry = result.projects.get(id); if (!entry) result.projects.set(id, entry = {images: 0, containers: 0, volumes: 0}); return entry; };
   const ids = await docker(['image', 'ls', '-q', '--no-trunc']);
-  if (!ids.ok) { problems.push('Docker indisponível: imagens, contêineres e volumes não foram medidos'); return result; }
+  if (!ids.ok) { problems.push('Docker indisponível: imagens, contêineres e volumes não foram medidos'); result.complete = false; return result; }
   // Imagens em uso por contêiner do AC (nome ac-* ou rótulo com.agent-control.*), para as imagens de terceiros.
   const acInUse = new Set<string>();
   const containerIds = await docker(['container', 'ls', '-a', '-q', '--no-trunc']);
@@ -165,7 +172,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
     } catch { containersRead = false; }
     containersRead &&= inspected.ok;
   }
-  if (!containersRead) problems.push('não li os contêineres do Docker (docker container inspect): imagens de terceiros sem pin ficaram fora da conta');
+  if (!containersRead) { problems.push('não li os contêineres do Docker (docker container inspect): imagens de terceiros sem pin ficaram fora da conta'); result.complete = false; }
   const unique = [...new Set(ids.stdout.split('\n').map(line => line.trim()).filter(Boolean))];
   const images: ImageLayers[] = [];
   const unaligned: {id: string; owner: string; layers: string[]; size: number}[] = [];
@@ -173,7 +180,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
     const inspected = await docker(['image', 'inspect', ...unique]);
     let list: any[] = [];
     try { list = inspected.ok ? JSON.parse(inspected.stdout) : []; } catch { /* abaixo */ }
-    if (!inspected.ok || !Array.isArray(list)) problems.push('não li as imagens do Docker (docker image inspect)');
+    if (!inspected.ok || !Array.isArray(list)) { problems.push('não li as imagens do Docker (docker image inspect)'); result.complete = false; }
     for (const info of list) {
       const labels: Record<string, string> = info?.Config?.Labels ?? {};
       const label = labels['com.agent-control.project'];
@@ -209,7 +216,7 @@ export async function measureDocker(docker: DockerRun, pins: Set<string>, projec
   const df = await docker(['system', 'df', '-v', '--format', '{{json .}}']);
   let usage: {Containers?: any[]; Volumes?: any[]} = {};
   try { usage = df.ok ? JSON.parse(df.stdout) : {}; } catch { /* abaixo */ }
-  if (!df.ok || !usage.Volumes) { problems.push('não li contêineres e volumes do Docker (docker system df -v)'); return result; }
+  if (!df.ok || !usage.Volumes) { problems.push('não li contêineres e volumes do Docker (docker system df -v)'); result.complete = false; return result; }
   const projectLabel = (labels: string) => /(?:^|,)com\.agent-control\.project=([^,]+)/.exec(labels)?.[1];
   const acMounts = new Set<string>();
   for (const container of usage.Containers ?? []) {
@@ -400,13 +407,40 @@ export async function measureSpace(config: SpaceSource, deps: SpaceDeps = {}): P
       return {id: project.id, label: project.label, bytes: parts.reduce((sum, part) => sum + part.bytes, 0), parts};
     }),
     problems,
+    ...(docker.complete ? {} : {incomplete: true as const}),
   };
 }
 
-/** Grava o último resultado em <dataDirectory>/space-last.json (0600, troca atômica), lido pelo portão de admissão. */
+const DOCKER_CATEGORIES = ['imagens', 'conteineres', 'volumes'];
+
+/** A reading whose Docker part failed takes, category by category, the larger of its own figure and the previous reading's:
+ * a Docker that did not answer never lowers the total. Without a previous complete Docker figure it stays incomplete. */
+export function carryDockerFigures(report: SpaceReport, previous: unknown): SpaceReport {
+  if (!report.incomplete) return report;
+  const before = previous as {categories?: unknown; incomplete?: unknown; dockerFrom?: unknown; measuredAt?: unknown} | null;
+  const old = new Map<string, number>();
+  for (const item of Array.isArray(before?.categories) ? before.categories as {key?: unknown; bytes?: unknown}[] : [])
+    if (typeof item?.key === 'string' && DOCKER_CATEGORIES.includes(item.key) && typeof item.bytes === 'number' && Number.isFinite(item.bytes) && item.bytes >= 0) old.set(item.key, item.bytes);
+  // A previous reading counts only when its own Docker part was measured, or was itself carried from one that was.
+  const from = !before || old.size !== DOCKER_CATEGORIES.length ? undefined
+    : before.incomplete === true ? (typeof before.dockerFrom === 'string' ? before.dockerFrom : undefined)
+    : typeof before.measuredAt === 'string' ? before.measuredAt : undefined;
+  if (!from) return report;
+  const categories = report.categories.map(item => DOCKER_CATEGORIES.includes(item.key) ? {...item, bytes: Math.max(item.bytes, old.get(item.key)!)} : item);
+  const acBytes = categories.reduce((sum, item) => sum + item.bytes, 0);
+  return {...report, categories, acBytes, state: spaceState(acBytes, report.budgetGB, report.alertRatio), dockerFrom: from,
+    problems: [...report.problems, `Docker sem medição: mantidos os números de imagens, contêineres e volumes da medição de ${from}`]};
+}
+
+/** Grava o último resultado em <dataDirectory>/space-last.json (0600, troca atômica), lido pelo portão de admissão.
+ * Leitura com o Docker sem medição herda os números do Docker da anterior ({@link carryDockerFigures}); sem anterior, fica
+ * gravada como incompleta e o portão não a trata como válida. */
 export async function writeSpaceRecord(dataDirectory: string, report: SpaceReport): Promise<string> {
   const path = join(dataDirectory, SPACE_RECORD_FILE), temporary = path + '.' + process.pid + '.tmp';
-  await writeFile(temporary, JSON.stringify(report, null, 1) + '\n', {mode: 0o600});
+  let previous: unknown = null;
+  if (report.incomplete) try { previous = JSON.parse(readFileSync(path, 'utf8')); } catch { /* sem anterior: fica incompleta */ }
+  const recorded = carryDockerFigures(report, previous);
+  await writeFile(temporary, JSON.stringify(recorded, null, 1) + '\n', {mode: 0o600});
   await chmod(temporary, 0o600);
   await rename(temporary, path);
   return path;

@@ -114,7 +114,7 @@ const GB = 1e9;
 
 export type SpaceVerdict =
   | {state: 'ok' | 'alerta' | 'acima'; acBytes: number; budgetGB: number; measuredAt: string}
-  | {state: 'ausente' | 'vencida' | 'ilegivel'; measuredAt?: string};
+  | {state: 'ausente' | 'vencida' | 'ilegivel' | 'incompleta'; measuredAt?: string};
 
 /** What the recorded reading says now. The state is recomputed from the bytes and the budget written with it. */
 export async function readSpaceVerdict(dataDirectory: string, now = Date.now()): Promise<SpaceVerdict> {
@@ -127,7 +127,7 @@ export async function readSpaceVerdict(dataDirectory: string, now = Date.now()):
   } catch (error) {
     return {state: (error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR' ? 'ausente' : 'ilegivel'};
   }
-  let record: {measuredAt?: unknown; acBytes?: unknown; budgetGB?: unknown; alertRatio?: unknown};
+  let record: {measuredAt?: unknown; acBytes?: unknown; budgetGB?: unknown; alertRatio?: unknown; incomplete?: unknown; dockerFrom?: unknown};
   try { record = JSON.parse(raw); } catch { return {state: 'ilegivel'}; }
   const at = typeof record.measuredAt === 'string' ? Date.parse(record.measuredAt) : NaN;
   const {acBytes, budgetGB} = record;
@@ -136,6 +136,8 @@ export async function readSpaceVerdict(dataDirectory: string, now = Date.now()):
   const measuredAt = record.measuredAt as string;
   // A reading from the future is not trusted either: it would never expire.
   if (now - at > SPACE_RECORD_MAX_AGE_MS || at - now > 60_000) return {state: 'vencida', measuredAt};
+  // Docker not measured and nothing to carry from: the total is short, so it is no verdict at all.
+  if (record.incomplete === true && typeof record.dockerFrom !== 'string') return {state: 'incompleta', measuredAt};
   return {state: spaceBudgetState(acBytes, budgetGB, alertRatio), acBytes, budgetGB, measuredAt};
 }
 
@@ -166,10 +168,46 @@ function warnOncePerHour(key: string, text: string, now = Date.now()) {
   console.warn(text);
 }
 
-const unchecked: Record<string, string> = {ausente: 'ausente', vencida: 'vencida', ilegivel: 'ilegível'};
-/** Gate for a new worker or exam: a recent reading above the budget refuses. A missing, stale or unreadable reading only warns. */
-export async function assertSpaceBudgetForLaunch(dataDirectory: string, now = Date.now()): Promise<SpaceVerdict> {
-  const verdict = await readSpaceVerdict(dataDirectory, now);
+/** How long a launch waits for the measurement it runs itself when the recorded one is not usable. */
+export const SPACE_REMEASURE_TIMEOUT_MS = 60_000;
+type Remeasure = (dataDirectory: string) => Promise<void>;
+/** The installation lives at <dataDirectory>/installation.json (personal mode). Another layout is not guessed: nothing is measured. */
+const defaultRemeasure: Remeasure = async dataDirectory => {
+  const file = join(dataDirectory, 'installation.json');
+  const [{loadInstallation}, {measureSpace, writeSpaceRecord}] = await Promise.all([import('./installation.ts'), import('./personal-space.ts')]);
+  const config = await loadInstallation(file);
+  if (resolve(config.dataDirectory) !== resolve(dataDirectory)) return;
+  await writeSpaceRecord(dataDirectory, await measureSpace(config));
+};
+let remeasure: Remeasure = defaultRemeasure;
+/** Tests only: replaces the measurement the gate runs when the reading is missing, stale, unreadable or incomplete. */
+export function useSpaceRemeasureForTests(fn: Remeasure): () => void {
+  const previous = remeasure;
+  remeasure = fn;
+  return () => { remeasure = previous; };
+}
+const inFlight = new Map<string, Promise<void>>();
+/** One measurement at a time per data directory, bounded by {@link SPACE_REMEASURE_TIMEOUT_MS}; any failure is swallowed. */
+async function remeasureOnce(dataDirectory: string, timeoutMs: number): Promise<void> {
+  let running = inFlight.get(dataDirectory);
+  if (!running) {
+    running = remeasure(dataDirectory).catch(() => undefined).finally(() => inFlight.delete(dataDirectory));
+    inFlight.set(dataDirectory, running);
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([running, new Promise<void>(done => { timer = setTimeout(done, timeoutMs); timer.unref?.(); })]);
+  clearTimeout(timer);
+}
+
+const unchecked: Record<string, string> = {ausente: 'ausente', vencida: 'vencida', ilegivel: 'ilegível', incompleta: 'incompleta'};
+/** Gate for a new worker or exam: a recent reading above the budget refuses. A missing, stale, unreadable or incomplete reading
+ * makes the gate measure once itself (bounded by a timeout); only when that also gives no verdict does it warn and let the launch go. */
+export async function assertSpaceBudgetForLaunch(dataDirectory: string, now = Date.now(), timeoutMs = SPACE_REMEASURE_TIMEOUT_MS): Promise<SpaceVerdict> {
+  let verdict = await readSpaceVerdict(dataDirectory, now);
+  if (verdict.state in unchecked) {
+    await remeasureOnce(dataDirectory, timeoutMs);
+    verdict = await readSpaceVerdict(dataDirectory, Math.max(now, Date.now()));
+  }
   if (verdict.state === 'acima') {
     const refusal = new SpaceBudgetRefusal(spaceBudgetText(verdict.acBytes, verdict.budgetGB));
     console.error(refusal.detail);
