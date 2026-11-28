@@ -34,7 +34,7 @@ function rememberTerminal(login:ProviderLogin,state:'active'|'error'){
  terminalTimers.set(accountId,setTimeout(()=>forget(accountId),loginLifetime).unref());
  if(terminalTimers.size>128)forget(terminalTimers.keys().next().value!);
 }
-/** Test team only. The permanent roster in AGENTS.md stays Codex for manager and programmer. */
+/** Roles each model registered by account-add may serve. The team itself comes from the project's combo. */
 export const ACCOUNT_ADD_MODEL_ROLES=['manager','programmer','reviewer','qa','specialist','judge'] as const;
 /** Profiles each new account gets, and the roles its models are registered for (specialist is the module exam reviewer). */
 export const ACCOUNT_ADD_ROLES={

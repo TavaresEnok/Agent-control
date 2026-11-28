@@ -167,13 +167,13 @@ Referências em crases fora dessas formas ficam no contexto da linha e deixam a 
 
 ### Combos de equipe
 
-Cada projeto usa um combo. O combo diz, para cada papel, o provedor, o modelo, o esforço, a quantidade e a reserva. A reserva assume quando a conta titular está esgotada ou sem login. Três já vêm prontos, só com Claude e Codex.
+Cada projeto usa um combo. O combo diz, para cada papel, o provedor, o modelo, o esforço, a quantidade e a reserva. A reserva assume quando a conta titular está esgotada ou sem login. Três já vêm prontos, só com Claude (o Codex está desligado e o Grok foi retirado): trabalho comum em Claude Sonnet 5.5, trabalho grave em Claude Opus 5.5, e a reserva de cada papel é o outro modelo Claude.
 
-`complexo`: gerente Claude Opus 5.5 alto, reserva GPT 6.1 Sol alto; 3 programadores normais GPT 6.1 Sol alto, reserva Claude Sonnet 5.5 alto; 1 programador básico Claude Sonnet 5.5 alto, reserva GPT 6.1 Sol alto; revisor Claude Opus 5.5 alto, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio.
+`complexo`: gerente Claude Opus 5.5 alto, reserva Claude Sonnet 5.5 alto; 3 programadores normais Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; 1 programador básico Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor Claude Opus 5.5 alto, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio.
 
-`intermediário`: gerente Claude Sonnet 5.5 alto, reserva GPT 6.1 Sol médio; programadores normais 2 × Claude Sonnet 5.5 médio e 1 × GPT 6.1 Sol médio, um é a reserva do outro; revisor GPT 6.1 Sol alto, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio.
+`intermediário`: gerente Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; 3 programadores normais Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor Claude Opus 5.5 médio, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio.
 
-`economia`: gerente Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; programadores normais 2 × Claude Sonnet 5.5 médio e 1 × GPT 6.1 Terra médio, um é a reserva do outro; revisor GPT 6.1 Terra alto, reserva Claude Sonnet 5.5 baixo; QA só pelos testes do projeto, sem modelo.
+`economia`: gerente Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; 3 programadores normais Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; QA só pelos testes do projeto, sem modelo.
 
 Todo combo pronto tem pelo menos 3 programadores e reserva no gerente, no revisor e nos programadores. Um combo do titular com menos de 3 programadores ou sem essas reservas é recusado. O arquivo fica em `<dataDirectory>/combos.json` com modo 600 e substitui o pronto de mesmo nome. Aplicar cria os perfis que faltam e publica a política de capacidade do projeto. A escolha usa só os ids dessa política. Um perfil só é desativado se nenhuma política vigente de nenhum projeto o usar: a revisão mais recente de cada projeto, ou a revisão atribuída a um contexto que não está arquivado. Se faltar a conta ativa do provedor, nada muda.
 
@@ -265,11 +265,10 @@ O histórico que estava no Happier foi copiado para essa tabela em 13/11/2026, c
 
 Só contas que você possui.
 
-A equipe de cada projeto é o combo aplicado. No combo `intermediário`, o gerente usa Claude Sonnet 5.5 alto com reserva GPT 6.1 Sol médio, os programadores normais são 2 × Claude Sonnet 5.5 médio e 1 × GPT 6.1 Sol médio (um é a reserva do outro), o revisor usa GPT 6.1 Sol alto com reserva Claude Sonnet 5.5 alto, e o QA usa Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio. `complexo` e `economia` trocam modelos e esforço; em `economia` o QA fica no script do projeto. A equipe permanente do `AGENTS.md` não muda.
+A equipe de cada projeto é o combo aplicado. No combo `intermediário`, o gerente usa Claude Sonnet 5.5 alto com reserva Claude Opus 5.5 médio, os programadores normais são 3 × Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio, o revisor usa Claude Opus 5.5 médio com reserva Claude Sonnet 5.5 alto, e o QA usa Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio. `complexo` e `economia` trocam modelos e esforço; em `economia` o QA fica no script do projeto. Os combos prontos só pedem a conta Claude. A equipe permanente do `AGENTS.md` não muda.
 
 ```bash
 npm run gateway -- account-add /caminho/instalacao.json claude "Claude"
-npm run gateway -- account-add /caminho/instalacao.json codex "Codex"
 ```
 
 O comando mostra a URL e o código. Abra a URL, informe o código e conclua o login.
@@ -278,7 +277,7 @@ Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" o
 
 Login copiado não é aceito: `account-add --auth-file` é recusado com `AUTH_FILE_COPY_REFUSED`. Duas homes com o mesmo arquivo dividem um refresh token; a primeira renovação troca o token e a outra cópia (talvez o seu próprio CLI) perde o login. Cada conta faz o seu login por código.
 
-O arquivo do Claude fica em `.credentials.json` da home da conta. O do Codex fica em `.codex/auth.json`. O painel também tem **Adicionar conta**. Esse botão executa o CLI no processo do gateway. A imagem `deploy/Dockerfile.personal` instala os CLIs; se você subir o gateway no host, o `account-add` acima já basta. Alternar contas quando a cota acaba pode violar os termos do provedor; a decisão é sua.
+O arquivo do Claude fica em `.credentials.json` da home da conta. Um combo próprio que use Codex precisa de uma conta Codex (`account-add ... codex Codex`), cujo arquivo fica em `.codex/auth.json`. O painel também tem **Adicionar conta**. Esse botão executa o CLI no processo do gateway. A imagem `deploy/Dockerfile.personal` instala os CLIs; se você subir o gateway no host, o `account-add` acima já basta. Alternar contas quando a cota acaba pode violar os termos do provedor; a decisão é sua.
 
 Para retirar uma conta (por exemplo, a de um provedor que você deixou de assinar), use o comando do produto, nunca apague a home à mão:
 
@@ -291,7 +290,7 @@ A prévia lista o que muda. Com `--sim`, numa transação, o comando recusa se a
 
 ## Cadastrar o projeto e o primeiro pedido
 
-O projeto do arquivo de instalação já entra no ledger. Um projeto novo nasce com o combo `intermediário`, quando as contas Claude e Codex estão ativas. Sem uma delas, a política de capacidade não é publicada. Na conversa, publique o fluxo "Gerente planeja a solicitação" e uma política de revisão. Escreva o pedido, por exemplo "crie CONTRIBUTING.md e referencie no README". Antes de planejar, o gerente decide se a mensagem é pergunta (responde na conversa) ou pedido de mudança (devolve a proposta). Se uma tarefa falhar, o gerente recebe o pedido original e propõe um plano corrigido uma vez. Responda `aprovar` ou `descartar`. A aprovação automática, desligada por padrão, é `POST /api/v1/ac/personal/auto-approve` com `{"enabled":true}`.
+O projeto do arquivo de instalação já entra no ledger. Um projeto novo nasce com o combo `intermediário`, que só precisa da conta Claude ativa e com login. Sem ela, `personal:project` para com código de saída 1 e `--add` recusa antes de gravar qualquer coisa. Na conversa, publique o fluxo "Gerente planeja a solicitação" e uma política de revisão. Escreva o pedido, por exemplo "crie CONTRIBUTING.md e referencie no README". Antes de planejar, o gerente decide se a mensagem é pergunta (responde na conversa) ou pedido de mudança (devolve a proposta). Se uma tarefa falhar, o gerente recebe o pedido original e propõe um plano corrigido uma vez. Responda `aprovar` ou `descartar`. A aprovação automática, desligada por padrão, é `POST /api/v1/ac/personal/auto-approve` com `{"enabled":true}`.
 
 ## Verificar a segurança
 

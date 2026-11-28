@@ -29,36 +29,31 @@ const ComboFile=z.object({schemaVersion:z.literal(1),combos:z.array(PersonalComb
 const slot=(provider:ComboSlot['provider'],model:string,effort:ComboSlot['effort'],count=1,reserve?:ComboReserve):ComboSlot=>
  ({provider,model,effort,count,...(reserve?{reserve}:{})});
 
-const sol=(effort:ComboSlot['effort']):ComboReserve=>({provider:'codex',model:'gpt-6.1-sol',effort});
 const sonnet=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-sonnet-5-5',effort});
 const opus=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-opus-5-5',effort});
-/** The three teams the owner asked for, with Claude and Codex only. Counts are explicit so the JSON stays stable. */
+/** The three teams the owner asked for, Claude only (AGENTS.md: Codex is off, Grok was retired).
+ * Common work runs on Sonnet, grave work on Opus; each reserve is the other Claude model, never the slot itself.
+ * 'codex' and 'grok' stay in the provider enum so custom combos and stored data still load. Counts are explicit so the JSON stays stable. */
 export const builtinCombos:PersonalCombo[]=[
  {name:'complexo',roles:{
-  manager:slot('claude','claude-opus-5-5','high',1,sol('high')),
+  manager:slot('claude','claude-opus-5-5','high',1,sonnet('high')),
   reviewer:slot('claude','claude-opus-5-5','high',1,sonnet('high')),
   programmer:{
-   standard:[slot('codex','gpt-6.1-sol','high',3,sonnet('high'))],
-   basic:[slot('claude','claude-sonnet-5-5','high',1,sol('high'))],
+   standard:[slot('claude','claude-sonnet-5-5','high',3,opus('medium'))],
+   basic:[slot('claude','claude-sonnet-5-5','medium',1,opus('medium'))],
   },
   qa:slot('claude','claude-sonnet-5-5','high',1,opus('medium')),
  }},
  {name:'intermediário',roles:{
-  manager:slot('claude','claude-sonnet-5-5','high',1,sol('medium')),
-  reviewer:slot('codex','gpt-6.1-sol','high',1,sonnet('high')),
-  programmer:{standard:[
-   slot('claude','claude-sonnet-5-5','medium',2,sol('medium')),
-   slot('codex','gpt-6.1-sol','medium',1,sonnet('medium')),
-  ]},
+  manager:slot('claude','claude-sonnet-5-5','high',1,opus('medium')),
+  reviewer:slot('claude','claude-opus-5-5','medium',1,sonnet('high')),
+  programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,opus('medium'))]},
   qa:slot('claude','claude-sonnet-5-5','medium',1,opus('medium')),
  }},
  {name:'economia',roles:{
   manager:slot('claude','claude-sonnet-5-5','medium',1,opus('medium')),
-  reviewer:slot('codex','gpt-6.1-terra','high',1,sonnet('low')),
-  programmer:{standard:[
-   slot('claude','claude-sonnet-5-5','medium',2,{provider:'codex',model:'gpt-6.1-terra',effort:'medium'}),
-   slot('codex','gpt-6.1-terra','medium',1,sonnet('medium')),
-  ]},
+  reviewer:slot('claude','claude-sonnet-5-5','high',1,opus('medium')),
+  programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,opus('medium'))]},
  }},
 ].map(combo=>PersonalCombo.parse(combo));
 
