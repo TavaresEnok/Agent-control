@@ -372,7 +372,7 @@ export async function openDesignBrowser(targetUrl: string): Promise<{driver: Des
     let page = await context.newPage();
     let guard = await installDesignBrowserGuard(context, page, targetUrl);
     let closed = false;
-    let designLogin: Omit<DesignLogin, 'username' | 'password'> & {path?: string} | undefined;
+    let designLogin: Omit<DesignLogin, 'username' | 'password'> & {path?: string; shared?: boolean} | undefined;
     let navigation = watchNavigationFailure(page);
     const driver: DesignCaptureDriver = {
       async resetSession() {
@@ -415,6 +415,9 @@ export async function openDesignBrowser(targetUrl: string): Promise<{driver: Des
       },
       async submitLogin(login, loginUrl) {
         ({designLogin} = await submitLogin(page, context, login, origin, loginUrl));
+      },
+      loginPage() {
+        return designLogin?.path === undefined ? undefined : {path: designLogin.path, ...(designLogin.shared === undefined ? {} : {shared: designLogin.shared})};
       },
       async verifyAuthenticated(url) {
         assertDesignDestination(url, page.url());

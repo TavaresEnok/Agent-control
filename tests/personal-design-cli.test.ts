@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {Refusal} from '../src/contracts.ts';
+import {ExamStop} from '../src/exam-breaker.ts';
 import {parseDesignArgs, readDesignLoginFile, readDesignRepository} from '../src/design-command.ts';
 import {keepPersonalDesignLease, servedDesignTarget, trackedDesignCreate} from '../src/personal-design-cli.ts';
 import {readVerificationProgress} from '../src/verify-command.ts';
@@ -217,5 +218,9 @@ test('criar grava o andamento do design com PID e fecha a linha no fim ou na fal
     assert.deepEqual(await rows(), [[done, 'design', 'done', 'done', process.pid, undefined]]);
     await assert.rejects(trackedDesignCreate(root, projectId, failed, async () => { throw new Refusal('DESIGN_VISUAL_UNJUDGED'); }), /DESIGN_VISUAL_UNJUDGED/);
     assert.deepEqual((await rows()).find(row => row[0] === failed), [failed, 'design', 'failed', 'failed', process.pid, 'DESIGN_VISUAL_UNJUDGED']);
+    // O disjuntor parou a criação: a linha fica parada, como no exame, não falha.
+    const stopped = randomUUID();
+    await assert.rejects(trackedDesignCreate(root, projectId, stopped, async () => { throw new ExamStop('EXECUTION_TIMEOUT'); }), /EXECUTION_TIMEOUT/);
+    assert.deepEqual((await rows()).find(row => row[0] === stopped), [stopped, 'design', 'stopped', 'stopped', process.pid, 'EXECUTION_TIMEOUT']);
   } finally { console.error = original; await rm(root, {recursive: true, force: true}); }
 });

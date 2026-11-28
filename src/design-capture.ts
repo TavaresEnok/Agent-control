@@ -5,6 +5,8 @@ import {Refusal} from './contracts.ts';
 import {publicLoginRecord, type DesignLogin, type PublicLoginRecord} from './design-discover.ts';
 import {isDesignStatePath, parseDesignActionStep, type DesignActionStep} from './design-project-config.ts';
 import {DESIGN_VIEWPORTS, type DesignViewport} from './design-types.ts';
+// @ts-expect-error módulo da imagem, em JavaScript puro
+import {publicRoute} from '../deploy/design-tools/login-decision.mjs';
 
 export type {DesignLogin, PublicLoginRecord};
 
@@ -66,6 +68,8 @@ export type DesignCaptureDriver = {
   click?(selector: string): Promise<void>;
   resetSession?(): Promise<void>;
   submitLogin?(login: DesignLogin, url: string): Promise<void>;
+  /** Página de login que abriu no último submitLogin (caminho comparável com loginRoute) e se a entrada ficou nela. */
+  loginPage?(): {path: string; shared?: boolean} | undefined;
   verifyAuthenticated?(url: string, login: DesignLogin, allowNavigation: boolean): Promise<void>;
   /** Opcional. Sem este método, `esperar` não vira captura. */
   waitForSelector?(selector: string): Promise<void>;
@@ -179,8 +183,7 @@ export async function captureScreens(
   const captures: DesignCaptureRecord[] = [];
   const skipped: DesignCaptureSkip[] = [];
   const files: {fileName: string; bytes: Buffer}[] = [];
-  for (const plan of plans) {
-    const prepared = preparePlan(driver, baseUrl, plan);
+  const runPlan = async (plan: DesignCapturePlan, prepared: PreparedPlan, withoutSession: boolean) => {
     if (!prepared.ok) {
       skipped.push({
         screenId: plan.screenId,
@@ -190,22 +193,23 @@ export async function captureScreens(
         reason: prepared.reason,
         body: '',
       });
-      continue;
+      return;
     }
+    const verify = withoutSession ? undefined : login;
     const capture = async () => {
       await driver.setViewport(plan.viewport, DESIGN_CAPTURE_HEIGHT[plan.viewport]);
       await driver.emulateMedia(plan.theme);
       await driver.goto(prepared.url);
-      if (login !== undefined) await driver.verifyAuthenticated?.(prepared.url, login, false);
+      if (verify !== undefined) await driver.verifyAuthenticated?.(prepared.url, verify, false);
       const allowNavigation = (prepared.steps?.length ?? 0) > 0;
       try {
         await runSteps(driver, prepared.steps);
       } finally {
-        if (login !== undefined && allowNavigation) await driver.verifyAuthenticated?.(prepared.url, login, true);
+        if (verify !== undefined && allowNavigation) await driver.verifyAuthenticated?.(prepared.url, verify, true);
       }
       const body = await driver.content();
       if (!isHtmlScreen(body)) {
-        if (login !== undefined) await driver.verifyAuthenticated?.(prepared.url, login, allowNavigation);
+        if (verify !== undefined) await driver.verifyAuthenticated?.(prepared.url, verify, allowNavigation);
         skipped.push({
           screenId: plan.screenId,
           route: plan.route,
@@ -217,7 +221,7 @@ export async function captureScreens(
         return;
       }
       const bytes = await driver.screenshot(true);
-      if (login !== undefined) await driver.verifyAuthenticated?.(prepared.url, login, allowNavigation);
+      if (verify !== undefined) await driver.verifyAuthenticated?.(prepared.url, verify, allowNavigation);
       captures.push({
         screenId: plan.screenId,
         route: plan.route,
@@ -233,12 +237,32 @@ export async function captureScreens(
     try {
       await capture();
     } catch (error) {
-      if (!login || !(error instanceof Refusal) || error.code !== 'DESIGN_CAPTURE_LOGIN_FAILED') throw error;
+      if (verify === undefined || !(error instanceof Refusal) || error.code !== 'DESIGN_CAPTURE_LOGIN_FAILED') throw error;
       await driver.resetSession?.();
       await authenticate();
       await capture();
     }
+  };
+  const entries = plans.map(plan => ({plan, prepared: preparePlan(driver, baseUrl, plan)}));
+  // Logada, a tela de login pode redirecionar para o painel e ser salva como login. Ela sai antes,
+  // num contexto novo sem sessão; depois a sessão é aberta de novo para as outras rotas.
+  const loginPage = login === undefined || driver.resetSession === undefined ? undefined : driver.loginPage?.();
+  const anonymous = loginPage === undefined
+    ? []
+    : entries.filter(entry => entry.prepared.ok && publicRoute(entry.prepared.url, loginPage) === true);
+  if (anonymous.length > 0 && driver.resetSession !== undefined) {
+    await driver.resetSession();
+    for (const entry of anonymous) await runPlan(entry.plan, entry.prepared, true);
+    await driver.resetSession();
+    await authenticate();
   }
+  for (const entry of entries) {
+    if (!anonymous.includes(entry)) await runPlan(entry.plan, entry.prepared, false);
+  }
+  const order = new Map(plans.map((plan, index) => [plan.fileName, index]));
+  const byPlan = (a: {fileName: string}, b: {fileName: string}) => (order.get(a.fileName) ?? 0) - (order.get(b.fileName) ?? 0);
+  captures.sort(byPlan);
+  files.sort(byPlan);
   const emptyStates = emptyStateRecords(plans, captures);
   const metadata: DesignCaptureMetadata = revealed === undefined
     ? {captures, emptyStates}

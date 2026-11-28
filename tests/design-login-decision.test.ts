@@ -4,7 +4,7 @@ import {Refusal} from '../src/contracts.ts';
 import {assertInternalDesignNetwork} from '../src/design-trust.ts';
 import {claimDesignContainer, closeDesignContainers, releaseDesignContainer, resetDesignContainersForTest, setDesignContainerRemoverForTest} from '../src/design-containers.ts';
 // @ts-expect-error módulo da imagem, em JavaScript puro
-import {bodyLeaksPassword, cookieChanged, cookieMap, loginOpened, pageShowsLogin, publicRoute, samePage} from '../deploy/design-tools/login-decision.mjs';
+import {bodyLeaksPassword, cookieChanged, cookieMap, landedLoginPage, loginOpened, pageShowsLogin, publicPageShowsLogin, publicRoute, samePage, submitLogin} from '../deploy/design-tools/login-decision.mjs';
 import {existsSync} from 'node:fs';
 
 const base = {hiddenReads: 0, left: false, changed: false, secondStep: false, successRequired: false, successVisible: false};
@@ -88,6 +88,68 @@ test('a tela de login fora da raiz e as rotas declaradas públicas abrem sem ses
   assert.equal(publicRoute('https://a.local/', {path: '/'}, true), true, 'a raiz só abre sem sessão se for declarada');
   assert.equal(publicRoute('https://a.local/sobre', login, true), true);
   assert.equal(publicRoute('https://a.local/sobre', {}), false, 'sem login.path nada é público por omissão');
+});
+
+test('a raiz só abre sem sessão quando o login gravou que a entrada saiu dela', () => {
+  assert.equal(publicRoute('https://a.local/', {path: '/', shared: false}), true);
+  assert.equal(publicRoute('https://a.local/?volta=1', {path: '/', shared: false}), true);
+  assert.equal(publicRoute('https://a.local/', {path: '/', shared: true}), false);
+  assert.equal(publicRoute('https://a.local/painel', {path: '/', shared: false}), false);
+  assert.equal(landedLoginPage('https://a.local/auth/entrar?volta=%2F', 'https://a.local/', 'https://a.local').pathname, '/auth/entrar');
+  assert.equal(landedLoginPage('https://outro.local/entrar', 'https://a.local/', 'https://a.local').href, 'https://a.local/');
+  assert.equal(landedLoginPage('about:blank', 'https://a.local/entrar', 'https://a.local').href, 'https://a.local/entrar');
+});
+
+/** Página falsa: o formulário some depois do clique, um cookie aparece e a URL vai para `after`. */
+function loginFixture(start: string, after: string) {
+  let clicked = false;
+  let url = start;
+  const frame = {
+    locator: () => ({filter: () => ({count: async () => (clicked ? 0 : 1), nth: () => ({evaluate: async () => true})})}),
+    childFrames: () => [],
+  };
+  const page = {
+    ...frame,
+    url: () => url,
+    mainFrame: () => frame,
+    evaluate: async () => [],
+    on() {},
+    off() {},
+    click: async () => { clicked = true; url = after; },
+    waitForTimeout: async () => {},
+  };
+  const context = {storageState: async () => ({cookies: clicked ? [{domain: 'a.local', path: '/', name: 's', value: '1'}] : [], origins: []})};
+  return {page, context};
+}
+
+test('o login grava o caminho da página que abriu, não o da URL pedida, e se a entrada ficou nela', async () => {
+  const login = {usernameSelector: '#u', passwordSelector: '#p', submitSelector: '#s', successRoutes: []};
+  const redirected = loginFixture('https://a.local/auth/entrar?volta=%2F', 'https://a.local/painel');
+  const state = await submitLogin(redirected.page, redirected.context, login, 'https://a.local', 'https://a.local/');
+  assert.equal(state.designLogin.path, '/auth/entrar');
+  assert.equal(state.designLogin.shared, false);
+  const spa = loginFixture('https://a.local/', 'https://a.local/');
+  const same = await submitLogin(spa.page, spa.context, login, 'https://a.local', 'https://a.local/');
+  assert.equal(same.designLogin.path, '/');
+  assert.equal(same.designLogin.shared, true);
+  assert.equal(publicRoute('https://a.local/', same.designLogin), false, 'login e painel no mesmo "/"');
+});
+
+test('rota pública que mostra o formulário ou cai no login não conta como capturada; a tela de login conta', async () => {
+  const login = {path: '/entrar', usernameSelector: '#u', passwordSelector: '#p', submitSelector: '#s'};
+  const shown = new Set<string>();
+  const frame = {
+    locator: (selector: string) => ({filter: () => ({count: async () => Number(shown.has(selector)), nth: () => ({evaluate: async () => true})})}),
+    childFrames: () => [],
+  };
+  const check = (requested: string, final: string) => publicPageShowsLogin(
+    {...frame, mainFrame: () => frame, url: () => final}, requested, login);
+  assert.equal(await check('https://a.local/sobre', 'https://a.local/sobre'), false);
+  assert.equal(await check('https://a.local/sobre', 'https://a.local/entrar?volta=%2Fsobre'), true);
+  assert.equal(await check('https://a.local/sobre', 'https://sso.local/login'), true);
+  for (const selector of ['#u', '#p', '#s']) shown.add(selector);
+  assert.equal(await check('https://a.local/sobre', 'https://a.local/sobre'), true);
+  assert.equal(await check('https://a.local/entrar', 'https://a.local/entrar'), false, 'a própria tela de login');
 });
 
 test('login.path com barra final ainda reconhece a perda de sessão; a própria tela de login não conta', async () => {

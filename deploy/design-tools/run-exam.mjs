@@ -9,7 +9,7 @@ import {existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, 
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {prepareTrust} from './trust.mjs';
-import {pageShowsLogin, publicRoute, watchNavigationFailure} from './login-decision.mjs';
+import {loginPath, loginRoute, pageShowsLogin, publicPageShowsLogin, publicRoute, watchNavigationFailure} from './login-decision.mjs';
 
 const HOST = /^(?:127\.0\.0\.1|localhost|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+local)$/;
 const AXE_TAGS = ['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa', 'best-practice'];
@@ -557,6 +557,45 @@ export function redirectedTo(requested, landed) {
   const to = plainPath(landed);
   if (from === '' || to === '' || from === to) return null;
   return to.slice(0, 120);
+}
+
+/**
+ * Com login configurado, a célula que abriu outra página não é a rota pedida (403, onboarding,
+ * escolha de conta). Só vale a raiz que leva ao destino declarado do login (successRoutes).
+ */
+export function landedElsewhere(requested, landed, designLogin) {
+  const moved = redirectedTo(requested, landed);
+  if (moved === null) return null;
+  const targets = Array.isArray(designLogin?.successRoutes) ? designLogin.successRoutes : [];
+  try {
+    if (plainPath(requested) === '/' && targets.includes(loginRoute(new URL(landed)))) return null;
+  } catch {
+    /* URL inválida: fica fora */
+  }
+  return moved;
+}
+
+/**
+ * A tela de login que o host abriu entra no plano como pública, mesmo sem a descoberta no código
+ * (página do servidor, outro app). A raiz só entra quando publicRoute a aceita.
+ */
+export function withLoginRoute(routes, designLogin, origin) {
+  const path = loginPath(designLogin, origin);
+  if (path === undefined || !publicRoute(new URL(path, origin).href, designLogin)) return routes;
+  const same = route => {
+    try {
+      return loginRoute(new URL(route.route, origin)) === path;
+    } catch {
+      return false;
+    }
+  };
+  if (routes.some(same)) return routes;
+  return [...routes, {
+    route: path,
+    themes: routes[0]?.themes ?? ['claro'],
+    states: normalizeRouteStates(origin, ['padrao']).states,
+    public: true,
+  }];
 }
 
 function writtenHost(value) {
@@ -1158,6 +1197,7 @@ async function main() {
     axeFailures.push(`DESIGN_AXE_FAILED ${shortError(error)}`);
   }
 
+  if (login !== null) plan.routes = withLoginRoute(plan.routes, login.designLogin, target.origin);
   const loginRequested = plan.routes.some(route => route.states.some(state => state.auth));
   if (loginRequested && login === null) note('logado não capturado');
 
@@ -1306,7 +1346,7 @@ async function main() {
     if (await passLoginFailed(tool, route, failures, label, unauthorized)) return false;
     const landed = new URL(page.url());
     if (status >= 400 || status === 0 || landed.origin !== target.origin) return false;
-    if (login === null && redirectedTo(url, landed.href) !== null) return false;
+    if ((login === null ? redirectedTo(url, landed.href) : landedElsewhere(url, landed.href, login.designLogin)) !== null) return false;
     return await probe(page, overlayProbe, [], DEV_OVERLAY, renderFailures, route) !== true;
   };
 
@@ -1356,7 +1396,7 @@ async function main() {
     });
   };
 
-  const runCell = async (page, cell, unauthorized) => {
+  const runCell = async (page, cell, unauthorized, isPublic) => {
     const fileName = routeShotName(cell.route, cell.viewport, cell.theme, cell.state);
     const label = cellLabel(cell);
     const url = cell.href ?? routeUrl(target.origin, cell.route);
@@ -1381,6 +1421,16 @@ async function main() {
       }
       const moved = redirectedTo(url, landed.href);
       if (moved !== null) note(`rota ${cell.route} redirecionou para ${moved}`);
+      // Com login, a página de outro caminho não é medida nem salva com o nome da rota pedida.
+      const elsewhere = login === null ? null : landedElsewhere(url, landed.href, login.designLogin);
+      if (elsewhere !== null) {
+        markUnavailable(cell, 0, `redirecionou para ${elsewhere}`);
+        return;
+      }
+      if (login !== null && isPublic && await publicPageShowsLogin(page, url, login.designLogin)) {
+        markUnavailable(cell, 401, 'rota pública pediu login');
+        return;
+      }
       const overlay = () => probe(page, overlayProbe, [], DEV_OVERLAY, renderFailures, label);
       if (await overlay() === true) {
         markUnavailable(cell, 0, 'tela de erro do servidor de desenvolvimento');
@@ -1474,7 +1524,8 @@ async function main() {
         const withPage = (run, requested = url, isPublic = group.public) => publicPage
           ? run(publicPage) : authenticated.withPage(requested, run, false, isPublic);
         for (const cell of group.cells) {
-          const capture = () => withPage((page, unauthorized) => runCell(page, cell, unauthorized), cell.href ?? url, group.public && !cell.auth);
+          const isPublic = group.public && !cell.auth;
+          const capture = () => withPage((page, unauthorized) => runCell(page, cell, unauthorized, isPublic), cell.href ?? url, isPublic);
           if (await capture() !== 'login') continue;
           if (await authenticated.renew() && await capture() !== 'login') continue;
           markUnavailable(cell, 401, 'sessão não confirmada na rota', 'DESIGN_CAPTURE_LOGIN_FAILED');

@@ -25,7 +25,7 @@ import {assertInstallationMigrations,migrationsPendingText} from './installation
 import {Ledger} from './ledger.ts';
 import {containFailure} from './failure-log.ts';
 import {assertInternalDesignNetwork, readDesignTrustCa, stageDesignTrustCa} from './design-trust.ts';
-import {examStopText} from './exam-breaker.ts';
+import {ExamStop, examStopText} from './exam-breaker.ts';
 import {examDependencyText} from './exam-preflight.ts';
 import {trackExamProgress} from './verify-command.ts';
 
@@ -515,7 +515,8 @@ async function main() {
 
 /**
  * `criar` writes andamento/<runId>.json like the examine mode, with this node's PID: `personal:status` follows the
- * creation without pgrep, and a refusal or a crash ends the row as failed instead of leaving it running.
+ * creation without pgrep, and a refusal or a crash ends the row as failed instead of leaving it running. A breaker stop
+ * (ExamStop) ends it as stopped, like the examine mode.
  */
 export async function trackedDesignCreate<T>(dataDirectory: string, projectId: string, runId: string,
   body: (tracked: ReturnType<typeof trackExamProgress>) => Promise<T>): Promise<T> {
@@ -527,7 +528,9 @@ export async function trackedDesignCreate<T>(dataDirectory: string, projectId: s
     await tracked.finish('done');
     return result;
   } catch (error) {
-    await tracked.finish('failed', error instanceof Refusal ? {lastFailureCode: error.code} : {});
+    // O disjuntor parou a criação: a linha fica parada, como no exame, e não falha.
+    if (error instanceof ExamStop) await tracked.finish('stopped', {note: examStopText(error.stopCode), lastFailureCode: error.stopCode});
+    else await tracked.finish('failed', error instanceof Refusal ? {lastFailureCode: error.code} : {});
     throw error;
   }
 }

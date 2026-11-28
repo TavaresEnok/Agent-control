@@ -153,7 +153,7 @@ test('--esperar sem nenhum arquivo de andamento desiste em 10 min, sem esperar a
   const outcome = await runPersonalStatus(['inst.json', 'chatisp', '--esperar'], {load, startedAt, now: () => clock, sleep: async ms => { clock += ms; }});
   assert.equal(outcome.code, 3);
   assert.equal(clock - now(), 10 * 60_000);
-  assert.match(outcome.lines[0]!, /Nenhum exame apareceu para esperar em 10 min\. O exame provavelmente foi recusado antes de começar/);
+  assert.match(outcome.lines[0]!, /Nenhum exame apareceu para esperar em 10 min\. Ele pode ainda estar começando ou ter sido recusado/);
   // An exam that appears inside the 10 minutes is followed until `--ate`, past the 10 minutes.
   const {root} = await setup(t);
   const local = {load: async () => ({dataDirectory: root, projects: [{id: projectId, label: 'chatisp'}]}), startedAt};

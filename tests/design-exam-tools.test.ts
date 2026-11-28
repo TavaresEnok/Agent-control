@@ -16,6 +16,9 @@ const {classifyPa11yRun, coverageRows, failureText} = await import(new URL('../d
 
 const tools = await import(new URL('../deploy/design-tools/run-exam.mjs', import.meta.url).href) as {
   redirectedTo: (requested: string, landed: string) => string | null;
+  landedElsewhere: (requested: string, landed: string, designLogin: unknown) => string | null;
+  withLoginRoute: (routes: {route: string; themes: string[]; public?: boolean}[], designLogin: unknown, origin: string) =>
+    {route: string; themes: string[]; states: {name: string}[]; public?: boolean}[];
   plainPath: (value: string) => string;
   contrastRatio: (a: {r: number; g: number; b: number}, b: {r: number; g: number; b: number}) => number;
   parseColor: (value: string) => {r: number; g: number; b: number; a: number} | null;
@@ -76,6 +79,32 @@ test('redirecionamento é outro caminho no mesmo origin; barra do fim e query n�
   assert.equal(tools.redirectedTo('http://lab.local/', 'http://lab.local/'), null);
   assert.equal(tools.redirectedTo('nada', 'http://lab.local/'), null);
   assert.equal(tools.plainPath('http://lab.local'), '/');
+});
+
+test('com login, a célula que abriu outro caminho fica indisponível; só a raiz que vai ao destino declarado vale', () => {
+  const designLogin = {path: '/entrar', successRoutes: ['/painel']};
+  assert.equal(tools.landedElsewhere('http://lab.local/relatorios', 'http://lab.local/sem-permissao', designLogin), '/sem-permissao');
+  assert.equal(tools.landedElsewhere('http://lab.local/relatorios', 'http://lab.local/painel', designLogin), '/painel',
+    'uma rota interna que cai no painel (403, escolha de conta) não é a rota pedida');
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/painel', designLogin), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/boas-vindas', designLogin), '/boas-vindas');
+  assert.equal(tools.landedElsewhere('http://lab.local/relatorios', 'http://lab.local/relatorios/?aba=1', designLogin), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/painel', {}), '/painel');
+});
+
+test('a tela de login que abriu entra no plano como pública, sem repetir rota nem tomar a raiz compartilhada', () => {
+  const origin = 'http://lab.local';
+  const routes = [{route: '/', themes: ['claro', 'escuro']}, {route: '/painel', themes: ['claro', 'escuro']}];
+  const added = tools.withLoginRoute(routes, {path: '/auth/entrar', shared: false}, origin);
+  assert.equal(added.length, 3);
+  assert.deepEqual({...added[2], states: added[2]!.states.map(state => state.name)},
+    {route: '/auth/entrar', themes: ['claro', 'escuro'], states: ['padrao'], public: true});
+  assert.equal(tools.withLoginRoute([...routes, {route: '/auth/entrar/', themes: ['claro']}], {path: '/auth/entrar'}, origin).length, 3,
+    'a rota já planejada não se repete');
+  assert.equal(tools.withLoginRoute(routes, {path: '/', shared: true}, origin), routes, 'raiz que é login e painel fica como estava');
+  assert.equal(tools.withLoginRoute(routes, {}, origin), routes);
+  const root = tools.withLoginRoute([{route: '/painel', themes: ['claro']}], {path: '/', shared: false}, origin);
+  assert.deepEqual(root.map(route => [route.route, route.public]), [['/painel', undefined], ['/', true]]);
 });
 
 test('contraste e cor seguem o WCAG', () => {

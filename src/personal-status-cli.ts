@@ -174,7 +174,7 @@ const keyOf = (row: ExamStatusRow) => `${row.projectId}/${row.runId}`;
  * wait and no pgrep, until every exam it follows ends: 0 when at least one was followed and all finished, 2 when one stopped,
  * failed, came out incomplete or was abandoned, 3 when `--ate` ran out first. With nothing running yet (an exam just launched
  * in the background, whose progress file comes after the lease) it waits for one to appear in the scope, never exiting 0;
- * when none appears within 10 minutes (the exam was refused before it began) it exits 3.
+ * when none appears within 10 minutes (it may have been refused, or still be starting) it exits 3.
  */
 export async function runPersonalStatus(argv: readonly string[], deps: StatusDeps = {}): Promise<StatusOutcome> {
   const args = parseStatusArgs(argv);
@@ -222,7 +222,7 @@ export async function runPersonalStatus(argv: readonly string[], deps: StatusDep
     : watched.some(row => row.state !== 'concluido') ? 2 : 0;
   const appearMinutes = Math.min(args.untilMinutes, APPEAR_WAIT_MS / 60_000);
   const lines = watched.length ? watched.map(formatStatusRow) : [`Nenhum exame apareceu para esperar em ${appearMinutes} min.`
-    + (args.untilMinutes > appearMinutes ? ' O exame provavelmente foi recusado antes de começar: confira a saída do comando que o lançou.' : '')];
+    + (args.untilMinutes > appearMinutes ? ' Ele pode ainda estar começando ou ter sido recusado: confira a saída do comando que o lançou.' : '')];
   if (code === 3 && watched.length) lines.push(`Tempo de espera esgotado (${args.untilMinutes} min); o exame segue rodando.`);
   return {code, rows: watched, lines, ...(args.json ? {json: JSON.stringify({code, exames: watched})} : {})};
 }

@@ -32,13 +32,25 @@ export function loginPath(login, origin) {
 
 /**
  * A tela de login e as rotas declaradas públicas abrem sem sessão. A raiz fica de fora,
- * porque muitos sistemas mostram o login e o painel no mesmo "/".
+ * porque muitos sistemas mostram o login e o painel no mesmo "/". Ela só entra quando o login
+ * gravou que a página aberta era "/" e que a entrada saiu dela (`shared: false`).
  */
 export function publicRoute(requestedUrl, login, declared = false) {
   if (declared === true) return true;
   const requested = new URL(requestedUrl);
   const path = loginPath(login, requested.origin);
-  return path !== undefined && path !== '/' && loginRoute(requested) === path;
+  return path !== undefined && (path !== '/' || login.shared === false) && loginRoute(requested) === path;
+}
+
+/** A página de login é a que abriu, não a pedida: `--url /` que redireciona para /auth/entrar grava /auth/entrar. */
+export function landedLoginPage(pageUrl, loginUrl, origin) {
+  try {
+    const landed = new URL(pageUrl);
+    if (landed.origin === origin) return landed;
+  } catch {
+    /* página sem URL utilizável: fica a pedida */
+  }
+  return new URL(loginUrl);
 }
 
 /**
@@ -104,6 +116,21 @@ export async function pageShowsLogin(page, requestedUrl, login, sessionRequired 
     && !await visible(page, login.successSelector));
 }
 
+/**
+ * Célula pública (aberta sem sessão) que caiu no login: a rota declarada pública pede sessão.
+ * A própria tela de login fica de fora. Outro origin também conta como login.
+ */
+export async function publicPageShowsLogin(page, requestedUrl, login) {
+  const final = new URL(page.url());
+  const requested = new URL(requestedUrl);
+  if (final.origin !== requested.origin) return true;
+  const path = loginPath(login, final.origin);
+  if (path !== undefined && loginRoute(requested) === path) return false;
+  if (path !== undefined && loginRoute(final) === path) return true;
+  const selectors = [login.usernameSelector, login.passwordSelector, login.submitSelector].filter(Boolean);
+  return selectors.length > 0 && await formVisible(page.mainFrame(), selectors);
+}
+
 /** A resposta pode chegar durante ações ou auditorias, depois de goto. */
 export function watchNavigationFailure(page, matchesStatus = status => status === 401) {
   let rejected = false;
@@ -129,7 +156,8 @@ async function sessionEntries(page) {
 
 /** Usado nos dois lugares que submetem credenciais, antes de qualquer captura. */
 export async function submitLogin(page, context, login, origin, loginUrl) {
-  const loginPage = new URL(loginUrl);
+  // O formulário já está preenchido na página que abriu: o caminho gravado é o dela.
+  const loginPage = landedLoginPage(page.url(), loginUrl, origin);
   const selectors = {
     usernameSelector: login.usernameSelector,
     passwordSelector: login.passwordSelector,
@@ -173,7 +201,8 @@ export async function submitLogin(page, context, login, origin, loginUrl) {
           successRequired,
           successVisible,
         })) return {...state, designLogin: {
-          ...selectors, path: loginRoute(loginPage), sessionStorage,
+          // shared: a entrada ficou na mesma rota do login, que então também é a tela logada.
+          ...selectors, path: loginRoute(loginPage), shared: !left, sessionStorage,
         }};
       }
       await page.waitForTimeout(250);

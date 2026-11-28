@@ -15,7 +15,7 @@ import {
 } from './exam-provider.ts';
 import type {Ledger, VerificationModule} from './ledger.ts';
 import {safeFailureCode} from './exam-login.ts';
-import {preLaunchFailureCode} from './exam-breaker.ts';
+import {isInfrastructureFailure, preLaunchFailureCode} from './exam-breaker.ts';
 import {readPrivateFile, type Installation} from './installation.ts';
 import {type ModuleExamProvider, moduleExamProviders} from './module-exam-egress.ts';
 import type {ModuleExamCollectorContext} from './module-exam-collector-proof.ts';
@@ -308,8 +308,9 @@ export function createPersonalModuleRecheck(input: Pick<WorkerInput, 'ledger' | 
         }
         const code = error instanceof Refusal ? error.code : '';
         if (code === 'PROVIDER_USAGE_LIMIT') blocked = code;
+        // Infraestrutura passa com o próprio código, para o disjuntor contar a falha certa.
         const reason = code === 'PROVIDER_USAGE_LIMIT' || code === 'EXAM_LOGIN_STALE' || code === 'MODULE_EXAM_PROVIDER_UNAVAILABLE'
-          ? code : 'MODULE_EXAM_PROVIDER_FAILED';
+          || isInfrastructureFailure(code) ? code : 'MODULE_EXAM_PROVIDER_FAILED';
         return {reason, reviewer};
       }
     } finally {

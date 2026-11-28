@@ -240,6 +240,7 @@ test('CLI pessoal usa reservas e recibos do supervisor e preserva pendências na
     let exhaust = false;
     let examineFunctionalFinding = false;
     let recheckAnswer: ((task: ReviewTaskFixture) => string) | undefined;
+    let recheckFailure: string | undefined;
     let fixture: Awaited<ReturnType<typeof createModuleExamFixture>> | undefined;
     try {
       await ledger.migrate();
@@ -276,6 +277,7 @@ test('CLI pessoal usa reservas e recibos do supervisor e preserva pendências na
       fixture = await createModuleExamFixture({root, repo, ledger, owner, project, answer(launch) {
         const task = JSON.parse(launch.task);
         if (recheckAnswer && (task.originalCommit || task.criterion === 'test-skip-modifier')) {
+          if (recheckFailure) return {failureCode: recheckFailure, output: ''};
           return {failureCode: null, output: recheckAnswer(task)};
         }
         if (launch.provider === 'codex' && exhaust) return {output: 'diagnóstico privado descartado', failureCode: 'PROVIDER_USAGE_LIMIT'};
@@ -476,6 +478,10 @@ test('CLI pessoal usa reservas e recibos do supervisor e preserva pendências na
       assert.deepEqual(await collectorStatuses(), ['provavel', 'provavel']);
 
       recheckAnswer = task => verdict(task);
+      // Falha de infraestrutura do revisor chega com o próprio código, não como falha do provedor.
+      recheckFailure = 'EXECUTION_TIMEOUT';
+      assert.deepEqual(await recheck(), ['ACH-001 pendente EXECUTION_TIMEOUT']);
+      recheckFailure = undefined;
       assert.deepEqual(await recheck(), ['ACH-001 pendente MODULE_RECHECK_PROOF_UNAVAILABLE']);
       await writeIndex(correctedCode, 'NOVA_CREDENCIAL_SINTETICA');
       git('add', 'index.ts');
