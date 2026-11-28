@@ -29,15 +29,18 @@ const ComboFile=z.object({schemaVersion:z.literal(1),combos:z.array(PersonalComb
 const slot=(provider:ComboSlot['provider'],model:string,effort:ComboSlot['effort'],count=1,reserve?:ComboReserve):ComboSlot=>
  ({provider,model,effort,count,...(reserve?{reserve}:{})});
 
+const sol=(effort:ComboSlot['effort']):ComboReserve=>({provider:'codex',model:'gpt-6.1-sol',effort});
 const sonnet=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-sonnet-5-5',effort});
 const opus=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-opus-5-5',effort});
-/** The three teams the owner asked for, Claude only (AGENTS.md: Codex is off, Grok was retired).
- * Common work runs on Sonnet, grave work on Opus; each reserve is the other Claude model, never the slot itself.
- * 'codex' and 'grok' stay in the provider enum so custom combos and stored data still load. Counts are explicit so the JSON stays stable. */
+/** The three teams the owner asked for. Every role but the reviewer is Claude (AGENTS.md: Codex is off, Grok was retired):
+ * common work on Sonnet, grave work on Opus, each reserve the other Claude model, never the slot itself.
+ * The reviewer stays on Codex: personal mode refuses a reviewer of the programmers' provider (assertComboReviewerIndependent),
+ * pending the owner's decision on that rule. 'codex' and 'grok' stay in the enum so custom combos and stored data still load.
+ * Counts are explicit so the JSON stays stable. */
 export const builtinCombos:PersonalCombo[]=[
  {name:'complexo',roles:{
   manager:slot('claude','claude-opus-5-5','high',1,sonnet('high')),
-  reviewer:slot('claude','claude-opus-5-5','high',1,sonnet('high')),
+  reviewer:slot('codex','gpt-6.1-sol','high',1,sonnet('high')),
   programmer:{
    standard:[slot('claude','claude-sonnet-5-5','high',3,opus('medium'))],
    basic:[slot('claude','claude-sonnet-5-5','medium',1,opus('medium'))],
@@ -46,13 +49,13 @@ export const builtinCombos:PersonalCombo[]=[
  }},
  {name:'intermediário',roles:{
   manager:slot('claude','claude-sonnet-5-5','high',1,opus('medium')),
-  reviewer:slot('claude','claude-opus-5-5','medium',1,sonnet('high')),
+  reviewer:slot('codex','gpt-6.1-sol','high',1,sonnet('high')),
   programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,opus('medium'))]},
   qa:slot('claude','claude-sonnet-5-5','medium',1,opus('medium')),
  }},
  {name:'economia',roles:{
   manager:slot('claude','claude-sonnet-5-5','medium',1,opus('medium')),
-  reviewer:slot('claude','claude-sonnet-5-5','high',1,opus('medium')),
+  reviewer:slot('codex','gpt-6.1-terra','high',1,sonnet('low')),
   programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,opus('medium'))]},
  }},
 ].map(combo=>PersonalCombo.parse(combo));
@@ -66,7 +69,18 @@ export function assertComboMinimum(combo:PersonalCombo){
  if(count<3||!combo.roles.manager.reserve||!combo.roles.reviewer.reserve||programmers.some(item=>!item.reserve))
   throw new Refusal('COMBO_MINIMUM_REQUIRED');
 }
-for(const combo of builtinCombos)assertComboMinimum(combo);
+/**
+ * Personal mode never lets a reviewer of the programmers' provider review their change (capacity drops those profiles and
+ * engineering refuses them). A combo where some programmer provider has no reviewer option (regular or reserve) on another
+ * provider would leave the review stage with no eligible profile at all, so it is refused up front.
+ */
+export function assertComboReviewerIndependent(combo:PersonalCombo){
+ const programmers=[...combo.roles.programmer.standard,...(combo.roles.programmer.basic??[])];
+ const writers=new Set(programmers.flatMap(item=>[item.provider,...(item.reserve?[item.reserve.provider]:[])]));
+ const reviewers=[combo.roles.reviewer.provider,...(combo.roles.reviewer.reserve?[combo.roles.reviewer.reserve.provider]:[])];
+ for(const writer of writers)if(reviewers.every(provider=>provider===writer))throw new Refusal('COMBO_REVIEWER_NOT_INDEPENDENT');
+}
+for(const combo of builtinCombos){assertComboMinimum(combo);assertComboReviewerIndependent(combo);}
 
 export function combosPath(dataDirectory:string){
  if(!dataDirectory||resolve(dataDirectory)!==dataDirectory)throw new Refusal('COMBOS_DIRECTORY_INVALID');
@@ -85,6 +99,7 @@ export async function readOwnerCombos(dataDirectory:string):Promise<PersonalComb
 export async function writeOwnerCombo(dataDirectory:string,raw:PersonalCombo){
  const combo=PersonalCombo.parse(raw);
  assertComboMinimum(combo);
+ assertComboReviewerIndependent(combo);
  const current=await readOwnerCombos(dataDirectory);
  const index=current.findIndex(item=>item.name===combo.name);
  if(index>=0)current[index]=combo;else current.push(combo);
@@ -212,6 +227,7 @@ export async function assertPersonalComboAccounts(db:Queryable,owner:string,proj
  Id.parse(projectId);
  const combo=findPersonalCombo(name,await readOwnerCombos(dataDirectory));
  assertComboMinimum(combo);
+ assertComboReviewerIndependent(combo);
  await comboAccounts(db,owner,projectId,slotsOf(combo));
 }
 
@@ -226,6 +242,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
  Id.parse(projectId);
  const combo=findPersonalCombo(name,await readOwnerCombos(dataDirectory));
  assertComboMinimum(combo);
+ assertComboReviewerIndependent(combo);
  const uses=slotsOf(combo);
  const programmerCount=uses.filter(use=>use.role==='programmer').reduce((sum,use)=>sum+use.slot.count,0);
  if(programmerCount>10)throw new Refusal('COMBO_TOO_MANY_PROGRAMMERS');

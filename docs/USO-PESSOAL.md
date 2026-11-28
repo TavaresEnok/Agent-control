@@ -167,13 +167,13 @@ Referências em crases fora dessas formas ficam no contexto da linha e deixam a 
 
 ### Combos de equipe
 
-Cada projeto usa um combo. O combo diz, para cada papel, o provedor, o modelo, o esforço, a quantidade e a reserva. A reserva assume quando a conta titular está esgotada ou sem login. Três já vêm prontos, só com Claude (o Codex está desligado e o Grok foi retirado): trabalho comum em Claude Sonnet 5.5, trabalho grave em Claude Opus 5.5, e a reserva de cada papel é o outro modelo Claude.
+Cada projeto usa um combo. O combo diz, para cada papel, o provedor, o modelo, o esforço, a quantidade e a reserva. A reserva assume quando o perfil titular está sem cota ou sem login; se a reserva estiver na mesma conta, ela para junto (veja "Limites de uma conta só por provedor" em "Adicionar contas"). Três já vêm prontos. Fora o revisor, todos os papéis usam Claude (o Grok foi retirado): trabalho comum em Claude Sonnet 5.5, trabalho grave em Claude Opus 5.5, e a reserva de cada papel é o outro modelo Claude. O revisor precisa ser de um provedor diferente do dos programadores: no modo pessoal um revisor do mesmo provedor (ou da mesma conta) nunca revisa a mudança. Por isso o revisor dos combos prontos segue no Codex até o titular decidir essa regra, e um combo cujo revisor (titular e reserva) fique todo no provedor de algum programador é recusado com `COMBO_REVIEWER_NOT_INDEPENDENT` ao gravar ou aplicar. Se a política vigente não tiver nenhum revisor possível para quem escreveu, a revisão falha na hora com `REVIEWER_INDEPENDENCE_IMPOSSIBLE` em vez de esperar capacidade para sempre. A reserva Claude do revisor só serve quando o programador não é Claude.
 
-`complexo`: gerente Claude Opus 5.5 alto, reserva Claude Sonnet 5.5 alto; 3 programadores normais Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; 1 programador básico Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor Claude Opus 5.5 alto, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio.
+`complexo`: gerente Claude Opus 5.5 alto, reserva Claude Sonnet 5.5 alto; 3 programadores normais Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; 1 programador básico Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor GPT 6.1 Sol alto, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio.
 
-`intermediário`: gerente Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; 3 programadores normais Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor Claude Opus 5.5 médio, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio.
+`intermediário`: gerente Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; 3 programadores normais Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor GPT 6.1 Sol alto, reserva Claude Sonnet 5.5 alto; QA Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio.
 
-`economia`: gerente Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; 3 programadores normais Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor Claude Sonnet 5.5 alto, reserva Claude Opus 5.5 médio; QA só pelos testes do projeto, sem modelo.
+`economia`: gerente Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; 3 programadores normais Claude Sonnet 5.5 médio, reserva Claude Opus 5.5 médio; revisor GPT 6.1 Terra alto, reserva Claude Sonnet 5.5 baixo; QA só pelos testes do projeto, sem modelo.
 
 Todo combo pronto tem pelo menos 3 programadores e reserva no gerente, no revisor e nos programadores. Um combo do titular com menos de 3 programadores ou sem essas reservas é recusado. O arquivo fica em `<dataDirectory>/combos.json` com modo 600 e substitui o pronto de mesmo nome. Aplicar cria os perfis que faltam e publica a política de capacidade do projeto. A escolha usa só os ids dessa política. Um perfil só é desativado se nenhuma política vigente de nenhum projeto o usar: a revisão mais recente de cada projeto, ou a revisão atribuída a um contexto que não está arquivado. Se faltar a conta ativa do provedor, nada muda.
 
@@ -265,11 +265,18 @@ O histórico que estava no Happier foi copiado para essa tabela em 13/11/2026, c
 
 Só contas que você possui.
 
-A equipe de cada projeto é o combo aplicado. No combo `intermediário`, o gerente usa Claude Sonnet 5.5 alto com reserva Claude Opus 5.5 médio, os programadores normais são 3 × Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio, o revisor usa Claude Opus 5.5 médio com reserva Claude Sonnet 5.5 alto, e o QA usa Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio. `complexo` e `economia` trocam modelos e esforço; em `economia` o QA fica no script do projeto. Os combos prontos só pedem a conta Claude. A equipe permanente do `AGENTS.md` não muda.
+A equipe de cada projeto é o combo aplicado. No combo `intermediário`, o gerente usa Claude Sonnet 5.5 alto com reserva Claude Opus 5.5 médio, os programadores normais são 3 × Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio, o revisor usa GPT 6.1 Sol alto com reserva Claude Sonnet 5.5 alto, e o QA usa Claude Sonnet 5.5 médio com reserva Claude Opus 5.5 médio. `complexo` e `economia` trocam modelos e esforço; em `economia` o QA fica no script do projeto. Os combos prontos pedem a conta Claude e, para o revisor, a conta Codex. A equipe permanente do `AGENTS.md` não muda.
 
 ```bash
 npm run gateway -- account-add /caminho/instalacao.json claude "Claude"
+npm run gateway -- account-add /caminho/instalacao.json codex "Codex"
 ```
+
+Limites de uma conta só por provedor:
+
+- A cota esgotada vale para a conta inteira. Quando um job bate no limite do provedor, a conta fica marcada até o reset (`exhausted_until`) e todos os perfis dela param juntos, inclusive a reserva que estiver na mesma conta. Só a leitura de cota de uma conta com escopo por modelo (`quota_scope_mode='model'`) pode pausar um modelo e deixar o outro; o limite batido num job pausa a conta toda mesmo assim. A reserva só assume de fato quando está em outra conta.
+- Cada conta é registrada com no máximo 2 execuções ao mesmo tempo. Os 3 programadores de um combo numa conta só rodam 1 ou 2 por vez, e o gerente, o revisor e o QA disputam as mesmas vagas.
+- Recomendação: duas contas Claude (duas assinaturas suas, cada uma com o seu login), para que a reserva e o paralelismo funcionem de verdade.
 
 Para o Claude, rode o comando num terminal do servidor (não pelo painel):
 
@@ -280,7 +287,7 @@ Para o Claude, rode o comando num terminal do servidor (não pelo painel):
 
 Pelo painel, ou sem terminal, o Claude é recusado com `CLAUDE_LOGIN_TERMINAL_REQUIRED`. Para o Codex, o comando mostra a URL e o código do `codex login --device-auth`; abra a URL, informe o código e conclua o login (também pelo painel).
 
-Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" ou "sem cota até" a hora em que o provedor libera, e o aviso de login quando houver. Enquanto uma conta está sem cota, a reserva do combo assume os papéis dela. "Liberar agora" encerra a pausa na hora; se o provedor ainda estiver sem cota, a pausa volta no próximo job.
+Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" ou "sem cota até" a hora em que o provedor libera, e o aviso de login quando houver. Enquanto uma conta está sem cota, assumem as reservas do combo que estão em outra conta; as que estão na mesma conta esperam com ela. "Liberar agora" encerra a pausa na hora; se o provedor ainda estiver sem cota, a pausa volta no próximo job.
 
 Login copiado não é aceito: `account-add --auth-file` é recusado com `AUTH_FILE_COPY_REFUSED`. Duas homes com o mesmo arquivo dividem um refresh token; a primeira renovação troca o token e a outra cópia (talvez o seu próprio CLI) perde o login. Cada conta faz o seu próprio login.
 
@@ -297,7 +304,7 @@ A prévia lista o que muda. Com `--sim`, numa transação, o comando recusa se a
 
 ## Cadastrar o projeto e o primeiro pedido
 
-O projeto do arquivo de instalação já entra no ledger. Um projeto novo nasce com o combo `intermediário`, que só precisa da conta Claude ativa e com login. Sem ela, `personal:project` para com código de saída 1 e `--add` recusa antes de gravar qualquer coisa. Na conversa, publique o fluxo "Gerente planeja a solicitação" e uma política de revisão. Escreva o pedido, por exemplo "crie CONTRIBUTING.md e referencie no README". Antes de planejar, o gerente decide se a mensagem é pergunta (responde na conversa) ou pedido de mudança (devolve a proposta). Se uma tarefa falhar, o gerente recebe o pedido original e propõe um plano corrigido uma vez. Responda `aprovar` ou `descartar`. A aprovação automática, desligada por padrão, é `POST /api/v1/ac/personal/auto-approve` com `{"enabled":true}`.
+O projeto do arquivo de instalação já entra no ledger. Um projeto novo nasce com o combo `intermediário`, que precisa das contas Claude e Codex ativas (a Codex só para o revisor). Sem uma delas, `personal:project` para com código de saída 1 e `--add` recusa antes de gravar qualquer coisa. Na conversa, publique o fluxo "Gerente planeja a solicitação" e uma política de revisão. Escreva o pedido, por exemplo "crie CONTRIBUTING.md e referencie no README". Antes de planejar, o gerente decide se a mensagem é pergunta (responde na conversa) ou pedido de mudança (devolve a proposta). Se uma tarefa falhar, o gerente recebe o pedido original e propõe um plano corrigido uma vez. Responda `aprovar` ou `descartar`. A aprovação automática, desligada por padrão, é `POST /api/v1/ac/personal/auto-approve` com `{"enabled":true}`.
 
 ## Verificar a segurança
 

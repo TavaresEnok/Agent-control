@@ -387,6 +387,8 @@ export class Capacity {
           ORDER BY g.created_at DESC LIMIT 1`,[request.intentId,request.contextId])).rows[0];
         writerProvider=writer?String(writer.provider):null;
       }
+      // No profile of the chain could ever review this writer: a structural refusal, not a capacity wait.
+      if(writerProvider&&loaded.length&&loaded.every(row=>row.provider===writerProvider))throw new Refusal('REVIEWER_INDEPENDENCE_IMPOSSIBLE');
       const matchesRequest = (row: LoadedProfile) => !(writerProvider&&row.provider===writerProvider)
         && !(request.provider&&row.provider!==request.provider)
         && (!request.requiredProfileId || request.requiredProfileId === row.profileId)

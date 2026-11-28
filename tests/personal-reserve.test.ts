@@ -130,6 +130,50 @@ test('exhausted titular yields to the reserve and the reviewer stays on another 
  }finally{await db.close();await database.close();await rm(dir,{recursive:true,force:true});}
 });
 
+test('a reviewer chain entirely on the writer provider is refused at once instead of waiting forever',{skip:databaseUrl?false:'AC_TEST_DATABASE_URL is unset'},async()=>{
+ const database=await isolatedDatabase(databaseUrl!,'revimpossible'),db=new Ledger(database.url);
+ try{
+  await db.migrate();
+  const principal='reserve-owner',project=randomUUID(),capacity=new Capacity(db);
+  await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)',[project,'Impossible']);
+  await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')",[project,principal]);
+  await db.pool.query('INSERT INTO ac_control_admins VALUES($1)',[principal]);
+  await db.pool.query("UPDATE ac_installation_activation SET mode='personal' WHERE id=1");
+  await capacity.configure(principal,{programmingLimit:10,evaluationLimit:4});
+  const accounts:Record<string,string>={};
+  for(const provider of ['claude','codex'] as const){
+   accounts[provider]=randomUUID();
+   await capacity.addAccount(principal,project,{id:accounts[provider]!,provider,label:provider,resourceIdentity:provider+':'+randomUUID(),mode:'synthetic',eligibility:'documented_supported',eligibilitySource:'synthetic://impossible',maxConcurrent:4});
+   await capacity.observeQuota(principal,accounts[provider]!,{status:'available',source:'synthetic://impossible',ttlSeconds:3600});
+  }
+  const profile=async(provider:'claude'|'codex',model:string,role:'manager'|'programmer'|'reviewer')=>{
+   await capacity.registerModel(principal,{provider,model,efforts:['medium'],roles:['manager','programmer','reviewer'],source:'synthetic://impossible'});
+   const id=randomUUID();await capacity.addProfile(principal,project,{id,accountId:accounts[provider]!,model,effort:'medium',role});return id;
+  };
+  const manager=await profile('claude','claude-sonnet-5-5','manager');
+  const programmer=await profile('claude','claude-sonnet-5-5','programmer');
+  const reviewer=await profile('claude','claude-opus-5-5','reviewer'),reviewerReserve=await profile('claude','claude-sonnet-5-5','reviewer');
+  const codexReviewer=await profile('codex','gpt-6.1-sol','reviewer');
+  const publish=async(expected:number,reviewers:string[])=>capacity.publish(principal,project,expected,{schemaVersion:1,maxProgrammersPerContext:2,maxEvaluatorsPerContext:2,
+   roles:{manager:{regular:[manager],emergency:[]},programmer:{regular:[programmer],emergency:[]},reviewer:{regular:[reviewers[0]!],emergency:reviewers.slice(1)}}});
+  const revision=await publish(0,[reviewer,reviewerReserve]);
+  const context=await db.createContext(principal,project,randomUUID());
+  await capacity.assignPolicy(principal,context,revision);
+  const authority=await db.acquire(principal,context,randomUUID(),'impossible',60);
+  const command:Command={schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:revision,action:'plan.start',payload:{workflow:'baseline-synthetic-v1',messageRef:'encrypted:impossible'}};
+  const intent=(await db.accept(principal,command,authority,'api')).id;
+  await capacity.reserve(principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'programmer'},authority);
+  await assert.rejects(capacity.reserve(principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer'},authority),
+   (error:unknown)=>error instanceof Refusal&&error.code==='REVIEWER_INDEPENDENCE_IMPOSSIBLE');
+  assert.equal((await db.pool.query("SELECT count(*)::int n FROM ac_capacity_waits WHERE intent_id=$1 AND role='reviewer'",[intent])).rows[0].n,0);
+  // With one reviewer on another provider the same writer gets a reviewer; a busy one would be a normal wait.
+  const next=await publish(revision,[reviewer,codexReviewer]);
+  await capacity.assignPolicy(principal,context,next);
+  const granted=await capacity.reserve(principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer'},authority);
+  assert.equal(granted.profile_id,codexReviewer);
+ }finally{await db.close();await database.close();}
+});
+
 test('preferredProfileId, avoidProfiles e provider selecionam perfil específico sem fallback proibido',{skip:databaseUrl?false:'AC_TEST_DATABASE_URL is unset'},async()=>{
  const database=await isolatedDatabase(databaseUrl!,'specprof'),db=new Ledger(database.url);
  try{
