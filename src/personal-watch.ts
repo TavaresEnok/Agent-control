@@ -297,7 +297,7 @@ export async function defaultSpace(config:Installation,installationFile:string,n
   await writeSpaceRecord(config.dataDirectory,await measure(config));
   verdict=await readSpaceVerdict(config.dataDirectory,now.getTime());
  }
- const notice=spaceNotice(verdict,installationFile);
+ const notice=spaceNotice(verdict,installationFile,now.getTime());
  return notice?[notice]:[];
 }
 

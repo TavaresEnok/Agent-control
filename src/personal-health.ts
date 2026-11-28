@@ -44,12 +44,17 @@ export function diskNotice(usedPercent:number):HealthNotice|null{
 }
 
 /** Orçamento do próprio Agent Control (src/personal-space.ts). Medição ausente ou vencida avisa uma vez por dia, sem bloquear. */
-export function spaceNotice(verdict:SpaceVerdict,installationFile='<instalação.json>'):HealthNotice|null{
+/** Carried Docker figures older than this are reported in the watch notice (they still count, fail-closed). */
+export const DOCKER_CARRY_NOTICE_MS=24*hourMs;
+
+export function spaceNotice(verdict:SpaceVerdict,installationFile='<instalação.json>',now=Date.now()):HealthNotice|null{
  const gb=(bytes:number)=>(bytes/1e9).toFixed(1).replace('.',',');
  const measure=`npm run personal:espaco -- ${installationFile}`;
- if(verdict.state==='ok')return null;
+ const carriedMs='dockerFrom' in verdict&&verdict.dockerFrom?now-Date.parse(verdict.dockerFrom):0;
+ const docker=carriedMs>DOCKER_CARRY_NOTICE_MS?`O Docker não é medido há ${Math.floor(carriedMs/hourMs)} h: imagens, contêineres e volumes seguem com os números de ${(verdict as {dockerFrom:string}).dockerFrom}. Confira o Docker e meça com ${measure}.`:'';
+ if(verdict.state==='ok')return docker?{key:'space:docker',repeatMs:6*hourMs,text:docker}:null;
  if(verdict.state==='alerta'||verdict.state==='acima')return {key:'space:'+verdict.state,repeatMs:6*hourMs,
-  text:`O Agent Control ocupa ${gb(verdict.acBytes)} GB de ${gb(verdict.budgetGB*1e9)} GB do orçamento. ${verdict.state==='acima'?'Novos exames e trabalhadores estão bloqueados. ':''}Rode a retenção: npm run personal:maintenance -- ${installationFile} --retencao-automatica.`};
+  text:`O Agent Control ocupa ${gb(verdict.acBytes)} GB de ${gb(verdict.budgetGB*1e9)} GB do orçamento. ${verdict.state==='acima'?'Novos exames e trabalhadores estão bloqueados. ':''}Rode a retenção: npm run personal:maintenance -- ${installationFile} --retencao-automatica.${docker?' '+docker:''}`};
  return {key:'space:stale',repeatMs:dayMs,text:`O orçamento de espaço do Agent Control está sem medição recente. Meça com ${measure}.`};
 }
 

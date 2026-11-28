@@ -116,7 +116,7 @@ export const SPACE_REFRESH_MS = 10 * 60 * 1000;
 const GB = 1e9;
 
 export type SpaceVerdict =
-  | {state: 'ok' | 'alerta' | 'acima'; acBytes: number; budgetGB: number; measuredAt: string}
+  | {state: 'ok' | 'alerta' | 'acima'; acBytes: number; budgetGB: number; measuredAt: string; dockerFrom?: string}
   | {state: 'ausente' | 'vencida' | 'ilegivel' | 'incompleta'; measuredAt?: string};
 
 /** What the recorded reading says now. The state is recomputed from the bytes and the budget written with it. */
@@ -141,7 +141,9 @@ export async function readSpaceVerdict(dataDirectory: string, now = Date.now()):
   if (now - at > SPACE_RECORD_MAX_AGE_MS || at - now > 60_000) return {state: 'vencida', measuredAt};
   // Docker not measured and nothing to carry from: the total is short, so it is no verdict at all.
   if (record.incomplete === true && typeof record.dockerFrom !== 'string') return {state: 'incompleta', measuredAt};
-  return {state: spaceBudgetState(acBytes, budgetGB, alertRatio), acBytes, budgetGB, measuredAt};
+  // Carried Docker figures stay valid (fail-closed); dockerFrom tells how old they are.
+  return {state: spaceBudgetState(acBytes, budgetGB, alertRatio), acBytes, budgetGB, measuredAt,
+    ...(typeof record.dockerFrom === 'string' && Number.isFinite(Date.parse(record.dockerFrom)) ? {dockerFrom: record.dockerFrom} : {})};
 }
 
 /** ok below `alertRatio` of the budget, alerta from there, acima at the budget itself. */

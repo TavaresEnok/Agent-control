@@ -472,10 +472,11 @@ export function carryDockerFigures(report: SpaceReport, previous: unknown): Spac
     : before.incomplete === true ? (typeof before.dockerFrom === 'string' ? before.dockerFrom : undefined)
     : typeof before.measuredAt === 'string' ? before.measuredAt : undefined;
   if (!from) return report;
+  const hoursOld = Math.max(0, Math.floor((Date.parse(report.measuredAt) - Date.parse(from)) / 3_600_000));
   const categories = report.categories.map(item => DOCKER_CATEGORIES.includes(item.key) ? {...item, bytes: Math.max(item.bytes, old.get(item.key)!)} : item);
   const acBytes = categories.reduce((sum, item) => sum + item.bytes, 0);
   return {...report, categories, acBytes, state: spaceState(acBytes, report.budgetGB, report.alertRatio), dockerFrom: from,
-    problems: [...report.problems, `Docker sem medição: mantidos os números de imagens, contêineres e volumes da medição de ${from}`]};
+    problems: [...report.problems, `Docker sem medição: mantidos os números de imagens, contêineres e volumes da medição de ${from} (há ${hoursOld} h)`]};
 }
 
 /** Grava o último resultado em <dataDirectory>/space-last.json (0600, troca atômica), lido pelo portão de admissão.

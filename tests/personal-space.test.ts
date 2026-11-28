@@ -262,6 +262,13 @@ test('Docker sem medição não grava total menor: herda os números anteriores 
     // Herdada de herdada mantém a origem.
     await writeSpaceRecord(data, withDocker(0, true));
     assert.equal((JSON.parse(await readFile(join(data, SPACE_RECORD_FILE), 'utf8')) as SpaceReport).dockerFrom, at.toISOString());
+    assert.match((JSON.parse(await readFile(join(data, SPACE_RECORD_FILE), 'utf8')) as SpaceReport).problems.join('|'), /da medição de .* \(há 0 h\)/);
+    // The age of the carried figure: a day later the watch notice says so, and the total still counts (fail-closed).
+    const verdict = await readSpaceVerdict(data);
+    assert.equal('dockerFrom' in verdict && verdict.dockerFrom, at.toISOString());
+    assert.doesNotMatch(spaceNotice(verdict, 'i.json', at.getTime() + 60_000)!.text, /não é medido/);
+    assert.match(spaceNotice(verdict, 'i.json', at.getTime() + 25 * 3600_000)!.text, /bloqueados.*O Docker não é medido há 25 h/);
+    assert.deepEqual(spaceNotice({state: 'ok', acBytes: 1, budgetGB: 20, measuredAt: at.toISOString(), dockerFrom: at.toISOString()}, 'i.json', at.getTime() + 25 * 3600_000)?.key, 'space:docker');
     // measureDocker marca a leitura parcial.
     assert.equal((await measureDocker(async () => ({ok: false, stdout: ''}), new Set(), new Set(), [])).complete, false);
   } finally { await rm(data, {recursive: true, force: true}); }
