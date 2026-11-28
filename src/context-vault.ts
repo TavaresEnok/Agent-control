@@ -15,6 +15,8 @@ const Header=z.object({schemaVersion:z.literal(1),installationId:Id,contextId:Id
 const Envelope=z.object({header:Header,nonce:z.string().regex(/^[a-f0-9]{24}$/),ciphertext:z.string().regex(/^[a-f0-9]{64}$/),tag:z.string().regex(/^[a-f0-9]{32}$/)}).strict();
 const aad=(h:z.infer<typeof Header>)=>Buffer.from(JSON.stringify([h.schemaVersion,h.installationId,h.contextId,h.principal,h.version,h.variant,h.fingerprint]));
 const overlaps=(a:string,b:string)=>a===b||a.startsWith(b+sep)||b.startsWith(a+sep);
+const missingReported=new Set<string>();
+const isMissing=(error:unknown)=>['ENOENT','ENOTDIR'].includes(String((error as NodeJS.ErrnoException)?.code));
 const masterPaths=(masterFile:string)=>[masterFile,`${masterFile}.new`,`${masterFile}.old`];
 const MASTER_AUTH_ATTEMPTS=3;
 export type MasterProbe=(path:string,index:number)=>void;
@@ -117,7 +119,7 @@ export async function loadCustodyPlaintext(masterFile:string,envelopePath:string
 /** Explicit local custody. The caller owns/zeros the plaintext returned by load. */
 export class ContextVault{
  constructor(private readonly ledger:Ledger,private readonly installationId:string,private readonly root:string,
-  private readonly masterFile:string,private readonly protectedRepositories:readonly string[]){Id.parse(installationId);}
+  private readonly masterFile:string,private readonly protectedRepositories:readonly string[],private readonly primaryRepository?:string){Id.parse(installationId);}
  private async existingMasters(){
   const found:string[]=[];
   for(const path of masterPaths(this.masterFile)){
@@ -130,7 +132,19 @@ export class ContextVault{
  private async paths(){
   const masters=await this.existingMasters();
   if(!masters.length&&(!isAbsolute(this.masterFile)||resolve(this.masterFile)!==this.masterFile||await realpath(this.masterFile)!==this.masterFile))throw new Refusal('VAULT_PATH_UNSAFE',403);
-  for(const path of [this.root,...masters,...this.protectedRepositories])if(!isAbsolute(path)||resolve(path)!==path||await realpath(path)!==path)throw new Refusal('VAULT_PATH_UNSAFE',403);
+  for(const path of [this.root,...masters,...this.protectedRepositories]){
+   if(!isAbsolute(path)||resolve(path)!==path)throw new Refusal('VAULT_PATH_UNSAFE',403);
+   let real:string;
+   try{real=await realpath(path);}
+   catch(error){
+    // A missing secondary project repository cannot contain the vault; the primary one stays fatal.
+    const secondary=this.primaryRepository!==undefined&&path!==this.primaryRepository&&this.protectedRepositories.includes(path);
+    if(!secondary||!isMissing(error))throw error;
+    if(!missingReported.has(path)){missingReported.add(path);console.error(`PROJECT_REPO_MISSING ${path}`);}
+    continue;
+   }
+   if(real!==path)throw new Refusal('VAULT_PATH_UNSAFE',403);
+  }
   if(this.protectedRepositories.some(repo=>overlaps(repo,this.root)||overlaps(repo,this.masterFile)))throw new Refusal('VAULT_PATH_UNSAFE',403);
   const root=await stat(this.root);if(!root.isDirectory()||root.uid!==process.getuid?.()||(root.mode&0o777)!==0o700)throw new Refusal('VAULT_ROOT_UNSAFE',403);
  }

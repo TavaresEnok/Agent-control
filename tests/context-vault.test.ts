@@ -48,3 +48,23 @@ test('timed out and stopped key sources cannot start a manager and late keys are
   const lateStop=randomBytes(32);resolveStop(lateStop);await new Promise(done=>setTimeout(done,0));assert(lateStop.every(byte=>byte===0));assert.equal(factoryCalls,0);
  }finally{await registry.close();}
 });
+
+test('a missing secondary project repository does not stop the vault, but the primary one and overlaps still do',async()=>{
+ const folder=await mkdtemp(join(tmpdir(),'ac-vault-missing-')),errors:string[]=[],original=console.error;
+ const ledger={tx:async()=>{throw Error('REACHED_LEDGER');}} as unknown as Ledger;
+ const request={principal:'synthetic',contextId:randomUUID(),sessionId:'session',profileId:'fixture',keyVersion:1,encryptionVariant:'legacy' as const};
+ console.error=(...args:unknown[])=>{errors.push(args.join(' '));};
+ try{
+  const root=join(folder,'vault'),master=join(folder,'master'),primary=join(folder,'primary'),missing=join(folder,'gone'),notDir=join(folder,'plain','child');
+  await mkdir(root,{mode:0o700});await mkdir(primary);await writeFile(master,randomBytes(32),{mode:0o600});await writeFile(join(folder,'plain'),'');
+  const vault=(repos:string[],main?:string)=>new ContextVault(ledger,randomUUID(),root,master,repos,main);
+  await assert.rejects(vault([primary,missing],primary).load(request),/REACHED_LEDGER/);
+  await assert.rejects(vault([primary,notDir,missing],primary).load(request),/REACHED_LEDGER/);
+  assert.deepEqual(errors,[`PROJECT_REPO_MISSING ${missing}`,`PROJECT_REPO_MISSING ${notDir}`]);
+  await assert.rejects(vault([missing,primary],missing).load(request),/ENOENT/);
+  await assert.rejects(vault([primary,missing]).load(request),/ENOENT/);
+  await assert.rejects(vault([primary,join(root,'inside')],primary).load(request),/VAULT_PATH_UNSAFE/);
+  await assert.rejects(vault([primary,join(master,'child')],primary).load(request),/VAULT_PATH_UNSAFE/);
+  await assert.rejects(vault([primary,'relative/repo'],primary).load(request),/VAULT_PATH_UNSAFE/);
+ }finally{console.error=original;await rm(folder,{recursive:true,force:true});}
+});

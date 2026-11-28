@@ -29,7 +29,7 @@ async function startLocalManagerTransport(config:Installation,ledger:Ledger,runt
  if(!config.contextVault)throw new Refusal('VAULT_NOT_CONFIGURED');
  const identity=(await ledger.pool.query('SELECT id FROM ac_installation_identity WHERE singleton=true')).rows[0];
  if(!identity)throw new Refusal('INSTALLATION_IDENTITY_MISSING');
- const source=new ContextVault(ledger,identity.id,config.contextVault.directory,config.contextVault.masterFile,repositories);
+ const source=new ContextVault(ledger,identity.id,config.contextVault.directory,config.contextVault.masterFile,repositories,config.project.repo);
  const pushDirectory=personal?.transportOnly===false?personal.dataDirectory:undefined;
  const personalPush=pushDirectory?(notice:PersonalPushNotice)=>deliverPersonalPush(pushDirectory,notice):undefined;
  const registry=new ManagerRegistry(ledger,runtime.projectId,localEndpointFactory(ledger,runtime,{
