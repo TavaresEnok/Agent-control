@@ -513,11 +513,31 @@ async function main() {
   process.exit(examStatus.code);
 }
 
+/**
+ * `criar` writes andamento/<runId>.json like the examine mode, with this node's PID: `personal:status` follows the
+ * creation without pgrep, and a refusal or a crash ends the row as failed instead of leaving it running.
+ */
+export async function trackedDesignCreate<T>(dataDirectory: string, projectId: string, runId: string,
+  body: (tracked: ReturnType<typeof trackExamProgress>) => Promise<T>): Promise<T> {
+  const tracked = trackExamProgress(dataDirectory, projectId, runId, 'design');
+  void tracked.update({phase: 'criar'});
+  console.error(`Criação de design ${runId} em andamento (${join(dataDirectory, 'verificacoes', projectId, 'andamento', `${runId}.json`)}). Acompanhe com: npm run personal:status -- <instalação.json> ${runId} --esperar`);
+  try {
+    const result = await body(tracked);
+    await tracked.finish('done');
+    return result;
+  } catch (error) {
+    await tracked.finish('failed', error instanceof Refusal ? {lastFailureCode: error.code} : {});
+    throw error;
+  }
+}
+
 async function runCreate(invocation: {installationPath: string; projectId: string; briefing: string; references: string[]; screens: number; rounds: number}) {
   const resolved = await resolvePersonalDesign([], {installationPath: invocation.installationPath, projectId: invocation.projectId});
   setDesignContainerOwner({dataDirectory: resolved.dataDirectory, projectId: resolved.projectId});
   await runDesignSession(resolved, async () => {
     const runId = randomUUID();
+    await trackedDesignCreate(resolved.dataDirectory, resolved.projectId, runId, async tracked => {
     const briefing = await readFile(invocation.briefing, 'utf8');
     const references = invocation.references.length === 0 ? [] : await readReferenceFiles(invocation.references);
     const pinnedImage = readPinnedImage();
@@ -559,7 +579,11 @@ async function runCreate(invocation: {installationPath: string; projectId: strin
           ...(references.length === 0 ? {} : {referenceFiles: references}),
           createMode: true,
           brandTokens: context.tokens,
+          onProgress: ({phase, judged, total, modelCalls, lastFailureCode, failureStreak}) => {
+            void tracked.update({phase, judged, total, modelCalls, failureStreak, ...(lastFailureCode ? {lastFailureCode} : {})});
+          },
         }));
+        void tracked.update({phase: 'criar'});
         const screens = files.filter(file => file.path.endsWith('.html')).map(file => {
           const related = exam.findings.filter(item => findingOnHtml(item.file, file.path));
           return {
@@ -583,6 +607,7 @@ async function runCreate(invocation: {installationPath: string; projectId: strin
     });
     console.log(runId);
     console.log(created.directory);
+    });
   });
 }
 

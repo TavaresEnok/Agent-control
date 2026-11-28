@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {Refusal} from '../src/contracts.ts';
 import {parseDesignArgs, readDesignLoginFile, readDesignRepository} from '../src/design-command.ts';
-import {keepPersonalDesignLease, servedDesignTarget} from '../src/personal-design-cli.ts';
+import {keepPersonalDesignLease, servedDesignTarget, trackedDesignCreate} from '../src/personal-design-cli.ts';
+import {readVerificationProgress} from '../src/verify-command.ts';
 
 const password = 'senha-que-nao-pode-vazar-9f3a';
 
@@ -199,4 +200,22 @@ test('o runId do design sai no stderr logo depois do arquivo de andamento, antes
   const examined = source.indexOf('const files = await readDesignRepository(resolved.repo)', tracked);
   assert.ok(tracked > 0 && announced > tracked && examined > announced);
   assert.match(source, /console\.log\(runId\);\s*console\.log\(result\.directory\);/);
+});
+
+test('criar grava o andamento do design com PID e fecha a linha no fim ou na falha', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ac-design-create-progress-')), projectId = randomUUID(), original = console.error;
+  const rows = async () => (await readVerificationProgress(root, projectId, {all: true})).map(row => [row.id, row.module, row.status, row.phase, row.pid, row.lastFailureCode]);
+  console.error = () => {};
+  try {
+    const done = randomUUID(), failed = randomUUID();
+    const result = await trackedDesignCreate(root, projectId, done, async tracked => {
+      await tracked.update({});
+      assert.deepEqual(await rows(), [[done, 'design', 'running', 'criar', process.pid, undefined]]);
+      return 'criado';
+    });
+    assert.equal(result, 'criado');
+    assert.deepEqual(await rows(), [[done, 'design', 'done', 'done', process.pid, undefined]]);
+    await assert.rejects(trackedDesignCreate(root, projectId, failed, async () => { throw new Refusal('DESIGN_VISUAL_UNJUDGED'); }), /DESIGN_VISUAL_UNJUDGED/);
+    assert.deepEqual((await rows()).find(row => row[0] === failed), [failed, 'design', 'failed', 'failed', process.pid, 'DESIGN_VISUAL_UNJUDGED']);
+  } finally { console.error = original; await rm(root, {recursive: true, force: true}); }
 });
