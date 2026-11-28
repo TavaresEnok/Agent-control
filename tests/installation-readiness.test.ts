@@ -151,7 +151,7 @@ test('serve e personal:design recusam o esquema anterior à 121; initialize migr
   // The gateway exits with 78 (EX_CONFIG) so systemd does not restart it in a loop; other commands keep 1.
   const assertPending=(result:typeof serve,status=1)=>{
    assert.ifError(result.error);assert.equal(result.status,status);assert.match(result.stderr,/MIGRATIONS_PENDING/);
-   assert.match(result.stderr,/npm run personal:backup -- <instalação\.json> \/caminho\/vazio e depois execute node --import tsx src\/server-main\.ts initialize <instalação\.json>/);
+   assert.match(result.stderr,/Rode npm run personal:update -- <instalação\.json>: ela faz o backup, aplica as migrações e reinicia o gateway/);
   };
   assertPending(serve,78);
   const design=spawnSync(process.execPath,['scripts/personal-design.mjs',file,config.project.id,'--url','http://migration-fixture.local'],{encoding:'utf8',timeout:20000,env});
