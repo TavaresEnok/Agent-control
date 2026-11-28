@@ -2,7 +2,7 @@
 // It writes a private installation file outside the repository, initializes the ledger, registers the
 // provider accounts, prepares the native runtime and creates the project conversation.
 //
-//   npm run personal:project -- <repositório> --db <postgresql://...> [--label nome] [--import-logins]
+//   npm run personal:project -- <repositório> --db <postgresql://...> [--label nome]
 //
 // The conversation lives in the installation's database. "--local" is still accepted from older notes.
 //
@@ -16,9 +16,9 @@
 // artifacts, shared checkouts and Docker resources labelled com.agent-control.project=<id>. The repository is never removed.
 //   npm run personal:project -- --remover <instalação.json> <id|rótulo> [--apagar-dados] [--sim]
 //
-// --import-logins copies (never moves) the CLI logins that already exist in this user's home
-// (~/.claude/.credentials.json, ~/.codex/auth.json). Without it the script stops
-// after writing the installation file and prints the account-add commands for a device login.
+// Logins are never copied from this user's home: a copy shares the refresh token with its source and the first
+// renewal logs one of them out. When no account is registered the script stops (exit 1) and prints the
+// account-add command for a device/code login; run it, then run this script again.
 // The database must be empty and used by this project only. Images come from AC_NATIVE_*_IMAGE or,
 // if unset, from the local tags ac-native-{planning,execution,tools}:personal.
 import {spawnSync,execFileSync} from 'node:child_process';
@@ -50,8 +50,14 @@ if(args[0]==='--contas'){
  const result=spawnSync(process.execPath,['--import','tsx','src/personal-project-add.ts',...args],{cwd:root,stdio:'inherit'});
  process.exit(exitCodeOf(result));
 }
-const repoArg=args[0]&&!args[0].startsWith('--')?args[0]:undefined,db=flag('--db'),importLogins=args.includes('--import-logins');
-if(!repoArg||!db){console.log('Uso: npm run personal:project -- <repositório> --db <postgresql://...> [--label nome] [--import-logins]');process.exit(repoArg||db?1:0);}
+const deviceLogin='npm run gateway -- account-add <instalação.json> claude Claude';
+if(args.includes('--import-logins')){
+ console.error('--import-logins foi retirado: um login copiado divide o refresh token com o original e a primeira renovação derruba um dos dois (talvez o seu próprio CLI).');
+ console.error('Faça o login por código, que cria um login próprio da conta: '+deviceLogin);
+ process.exit(1);
+}
+const repoArg=args[0]&&!args[0].startsWith('--')?args[0]:undefined,db=flag('--db');
+if(!repoArg||!db){console.log('Uso: npm run personal:project -- <repositório> --db <postgresql://...> [--label nome]');process.exit(repoArg||db?1:0);}
 const root=resolve(import.meta.dirname,'..'),repo=await realpath(resolve(repoArg));
 const git=(...a)=>execFileSync('git',['-C',repo,...a],{encoding:'utf8'}).trim();
 if(git('rev-parse','--is-inside-work-tree')!=='true'||await realpath(git('rev-parse','--show-toplevel'))!==repo)throw Error('REPOSITORY_ROOT_REQUIRED');
@@ -86,28 +92,23 @@ for(const [name,tag] of [['AC_NATIVE_PLANNING_IMAGE','ac-native-planning:persona
 say('preparando o ledger');
 run('node',['scripts/personal-setup.mjs',installation],images);
 
-const logins=[['claude','Claude',join(homedir(),'.claude/.credentials.json')],['codex','Codex',join(homedir(),'.codex/auth.json')]];
 const gateway=(...a)=>['--import','tsx','src/server-main.ts',...a];
 const registered=JSON.parse(capture('node',gateway('native-setup',installation),images).replace(/^[^{]*/,'')||'{}');
-if(registered.state==='account_required'){
- if(!importLogins){
-  say('falta registrar as contas. Para um login novo por código, rode e siga a URL:');
-  for(const [provider,name] of logins)console.log(`  npm run gateway -- account-add ${installation} ${provider} ${name}`);
-  say('ou rode este comando de novo com --import-logins para copiar os logins que já existem neste usuário.');
-  process.exit(0);
- }
- let added=0;
- for(const [provider,name,file] of logins){
-  if(!await exists(file)){say(`${provider}: sem login em ${file}, pulando`);continue;}
-  run('node',gateway('account-add',installation,provider,name,'--auth-file',file));added++;
- }
- if(!added){say('nenhum login encontrado para importar.');process.exit(1);}
- say('contas registradas; ativando o runtime nativo');
- run('node',['scripts/personal-setup.mjs',installation],images);
-}
+const accountsMissing=()=>{
+ say('falta registrar a conta Claude. Faça o login por código (rode e siga a URL):');
+ console.log(`  npm run gateway -- account-add ${installation} claude Claude`);
+ say('depois rode este mesmo comando de novo. A conversa do projeto ainda não foi criada.');
+ process.exit(1);
+};
+if(registered.state==='account_required')accountsMissing();
 
 say('criando a conversa do projeto');
-run('node',gateway('personal-connect',installation),images);
+// Same exit handling as run(); stdout is kept to read the state and still shown to the owner.
+const connectStep=spawnSync('node',gateway('personal-connect',installation),{cwd:root,encoding:'utf8',stdio:['inherit','pipe','inherit'],env:{...process.env,...images}});
+process.stdout.write(connectStep.stdout??'');
+if(exitCodeOf(connectStep))finish(exitCodeOf(connectStep));
+let connected={};try{connected=JSON.parse(String(connectStep.stdout).trim().split('\n').pop().replace(/^[^{]*/,'')||'{}');}catch{}
+if(connected.state!=='connected')accountsMissing();
 
 console.log(`
 Pronto. A conversa fica no banco desta instalação.

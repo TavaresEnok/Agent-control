@@ -1,8 +1,7 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {constants} from 'node:fs';
-import {copyFile, mkdir, open} from 'node:fs/promises';
-import {isAbsolute, resolve} from 'node:path';
+import {mkdir} from 'node:fs/promises';
+import {resolve} from 'node:path';
 import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
 import {Capacity} from './capacity.ts';
@@ -99,15 +98,17 @@ export function startDeviceLogin(login:ProviderLogin,home:string,options:DeviceL
  return done;
 }
 
-/** Registers one real subscription account and starts device login. Secrets stay in the private home. */
+/** Registers one real subscription account and starts device login. Secrets stay in the private home.
+ * A login file is never copied: two homes would share one refresh token, and the first renewal in one of them
+ * rotates it and logs the other out (possibly the owner's own CLI). `authFile` is accepted only to refuse it. */
 export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{provider:string;label:string;authFile?:string},options:DeviceLoginOptions={}){
+ if(raw.authFile!==undefined)throw new Refusal('AUTH_FILE_COPY_REFUSED',400);
  if(config.activation!=='personal')throw new Refusal('PERSONAL_ACTIVATION_REQUIRED',403);
  const provider=Provider.parse(raw.provider);
  const label=z.string().trim().min(1).max(100).parse(raw.label);
  const root=config.accountHomesDirectory;if(!root)throw new Refusal('ACCOUNT_HOMES_NOT_CONFIGURED',403);
- if(raw.authFile&&(!isAbsolute(raw.authFile)||resolve(raw.authFile)!==raw.authFile))throw new Refusal('AUTH_FILE_INVALID',400);
  options.signal?.throwIfAborted();
- let release=raw.authFile?undefined:reserveDeviceLogin();
+ let release:(()=>void)|undefined=reserveDeviceLogin();
  try{
   // Create the private homes directory before any ledger write, so a missing directory cannot leave an account without a home.
   await mkdir(root,{recursive:true,mode:0o700});
@@ -129,21 +130,11 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   await new AccountHomes(ledger,root,repositories).initialize(owner,projectId,accountId);
   const home=resolve(root,accountId);
   const login:ProviderLogin={accountId,provider,label,state:'pending'};
-  if(raw.authFile){
-   const target=provider==='grok'?resolve(home,'.grok','auth.json'):provider==='claude'?resolve(home,'.credentials.json'):resolve(home,'.codex','auth.json');
-   if(provider==='grok')await mkdir(resolve(home,'.grok'),{recursive:true,mode:0o700});
-   else if(provider==='codex')await mkdir(resolve(home,'.codex'),{recursive:true,mode:0o700});
-   await copyFile(raw.authFile,target);
-   const file=await open(target,constants.O_RDONLY);
-   try{await file.chmod(0o600);}finally{await file.close();}
-   rememberTerminal(login,'active');
-  }else{
-   const reserved=release!;
-   release=undefined;
-   void startDeviceLogin(login,home,options,reserved);
-   const deadline=Date.now()+4000;
-   while(Date.now()<deadline&&sessions.get(accountId)?.state==='pending'&&!sessions.get(accountId)?.url)await new Promise(resolve=>setTimeout(resolve,200));
-  }
+  const reserved=release!;
+  release=undefined;
+  void startDeviceLogin(login,home,options,reserved);
+  const deadline=Date.now()+4000;
+  while(Date.now()<deadline&&sessions.get(accountId)?.state==='pending'&&!sessions.get(accountId)?.url)await new Promise(resolve=>setTimeout(resolve,200));
   return sessions.get(accountId)??{...login,state:'error' as const};
  }finally{release?.();}
 }

@@ -346,7 +346,9 @@ async function main(){
 main().catch(error=>{
  // Only a refusal code or an upper-case error identifier is shown; free text may carry paths or secrets.
  const raw=String((error as {code?:unknown})?.code??(error as Error)?.message??''),code=/^[A-Z][A-Z0-9_]{2,80}$/.test(raw)?raw:(error as Error)?.name==='ZodError'?'INVALID_CONFIGURATION_SHAPE':'UNCLASSIFIED';
- const detail=error instanceof Refusal&&code==='MIGRATIONS_PENDING'?migrationsPendingText:'inspect private configuration, initialization and service availability; secrets are not logged.';
+ const detail=error instanceof Refusal&&code==='MIGRATIONS_PENDING'?migrationsPendingText
+  :error instanceof Refusal&&code==='AUTH_FILE_COPY_REFUSED'?'Login copiado não é aceito: as duas cópias dividem o mesmo refresh token e a primeira renovação derruba a outra (talvez o seu próprio CLI). Faça o login por código: npm run gateway -- account-add <instalação> <provider> <nome>'
+  :'inspect private configuration, initialization and service availability; secrets are not logged.';
  console.error('INSTALLATION_COMMAND_FAILED ('+code+'): '+detail);
  // EX_CONFIG: a restart cannot fix the schema, so the unit stops on it (RestartPreventExitStatus=78) and the watch says to update.
  process.exitCode=migrationExitCode(code);});

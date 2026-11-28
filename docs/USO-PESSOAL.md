@@ -25,10 +25,10 @@ O exame de segurança procura primeiro o coletor do host e depois a imagem comum
 Com as imagens dos workers já construídas (seção "Imagens dos workers") e um banco PostgreSQL vazio só para este projeto:
 
 ```bash
-npm run personal:project -- /caminho/do/repositorio --db postgresql://usuario:senha@127.0.0.1:5432/banco --label meuprojeto --import-logins
+npm run personal:project -- /caminho/do/repositorio --db postgresql://usuario:senha@127.0.0.1:5432/banco --label meuprojeto
 ```
 
-O comando cria `~/.agent-control/<label>/installation.json` (fora do repositório, modo `0600`), inicializa o ledger, registra as contas, ativa o runtime nativo e cria a conversa. `--import-logins` copia, sem mover, os logins que já existem no seu usuário (`~/.claude/.credentials.json`, `~/.codex/auth.json`). Sem essa opção ele para e mostra os comandos `account-add` para um login novo por código; depois rode o mesmo comando de novo. Pode ser repetido sem duplicar nada.
+O comando cria `~/.agent-control/<label>/installation.json` (fora do repositório, modo `0600`), inicializa o ledger, ativa o runtime nativo e cria a conversa. Sem conta registrada, ele para com código de saída 1 e mostra o comando `account-add` do login por código; faça o login e rode o mesmo comando de novo. Ele não copia login nenhum do seu usuário: uma cópia divide o refresh token com o original e a primeira renovação derruba um dos dois. Pode ser repetido sem duplicar nada.
 
 Depois, deixe os serviços permanentes (systemd do usuário; voltam depois de um reboot se `loginctl enable-linger $USER` estiver ativo):
 
@@ -274,12 +274,9 @@ npm run gateway -- account-add /caminho/instalacao.json codex "Codex"
 
 O comando mostra a URL e o código. Abra a URL, informe o código e conclua o login.
 
-Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" ou "sem cota até" a hora em que o provedor libera, e o aviso de login quando houver. Enquanto uma conta está sem cota, a reserva do combo assume os papéis dela. "Liberar agora" encerra a pausa na hora; se o provedor ainda estiver sem cota, a pausa volta no próximo job. Para copiar um login que já é seu, sem movê-lo:
+Na tela Equipe do painel, "Contas" mostra cada conta do projeto: "disponível" ou "sem cota até" a hora em que o provedor libera, e o aviso de login quando houver. Enquanto uma conta está sem cota, a reserva do combo assume os papéis dela. "Liberar agora" encerra a pausa na hora; se o provedor ainda estiver sem cota, a pausa volta no próximo job.
 
-```bash
-npm run gateway -- account-add <instalacao> claude Claude --auth-file "$HOME/.claude/.credentials.json"
-npm run gateway -- account-add <instalacao> codex Codex --auth-file "$HOME/.codex/auth.json"
-```
+Login copiado não é aceito: `account-add --auth-file` é recusado com `AUTH_FILE_COPY_REFUSED`. Duas homes com o mesmo arquivo dividem um refresh token; a primeira renovação troca o token e a outra cópia (talvez o seu próprio CLI) perde o login. Cada conta faz o seu login por código.
 
 O arquivo do Claude fica em `.credentials.json` da home da conta. O do Codex fica em `.codex/auth.json`. O painel também tem **Adicionar conta**. Esse botão executa o CLI no processo do gateway. A imagem `deploy/Dockerfile.personal` instala os CLIs; se você subir o gateway no host, o `account-add` acima já basta. Alternar contas quando a cota acaba pode violar os termos do provedor; a decisão é sua.
 
