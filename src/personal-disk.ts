@@ -179,9 +179,11 @@ const defaultRemeasure: Remeasure = async dataDirectory => {
   if (resolve(config.dataDirectory) !== resolve(dataDirectory)) return;
   await writeSpaceRecord(dataDirectory, await measureSpace(config));
 };
-let remeasure: Remeasure = defaultRemeasure;
+// Under `node --test` (NODE_TEST_CONTEXT) the gate never measures the real Docker daemon and product repository by itself: a fixture
+// installation would be judged by the machine's real images. A test that wants the measurement installs one with useSpaceRemeasureForTests.
+let remeasure: Remeasure | undefined = process.env.NODE_TEST_CONTEXT ? undefined : defaultRemeasure;
 /** Tests only: replaces the measurement the gate runs when the reading is missing, stale, unreadable or incomplete. */
-export function useSpaceRemeasureForTests(fn: Remeasure): () => void {
+export function useSpaceRemeasureForTests(fn: Remeasure | undefined): () => void {
   const previous = remeasure;
   remeasure = fn;
   return () => { remeasure = previous; };
@@ -189,6 +191,7 @@ export function useSpaceRemeasureForTests(fn: Remeasure): () => void {
 const inFlight = new Map<string, Promise<void>>();
 /** One measurement at a time per data directory, bounded by {@link SPACE_REMEASURE_TIMEOUT_MS}; any failure is swallowed. */
 async function remeasureOnce(dataDirectory: string, timeoutMs: number): Promise<void> {
+  if (!remeasure) return;
   let running = inFlight.get(dataDirectory);
   if (!running) {
     running = remeasure(dataDirectory).catch(() => undefined).finally(() => inFlight.delete(dataDirectory));
