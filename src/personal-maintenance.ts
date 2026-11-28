@@ -6,7 +6,7 @@ import {chmod,lstat,readFile,rename,unlink,writeFile} from 'node:fs/promises';
 import {basename,dirname,join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {Id,Refusal,type Authority} from './contracts.ts';
-import {simpleJobRetention,simpleJobDirectoryRetention,simpleDockerRetention} from './personal-simple-retention.ts';
+import {dataDirectoryFileRetention,simpleJobRetention,simpleJobDirectoryRetention,simpleDockerRetention} from './personal-simple-retention.ts';
 import {simpleTempRetention} from './temp-retention.ts';
 import {devWorktreeRetention} from './dev-worktree-retention.ts';
 import {loadInstallation,simpleIsolation,type Installation} from './installation.ts';
@@ -46,6 +46,8 @@ export type MaintenanceDeps={
  jobDirRetention?:(config:Installation,apply:boolean)=>Promise<string[]>;
  /** Retention of the product's own development worktrees (`storage.productRepo`). Tests replace it. */
  devWorktreeRetention?:(config:Installation,apply:boolean)=>Promise<string[]>;
+ /** Copies of installation.json, expired operator bootstraps and qa-cache of archived projects in the data directory. */
+ dataFileRetention?:(config:Installation,apply:boolean)=>Promise<string[]>;
  /** Republishes the installation's image pins for other installations on the Docker daemon while retention is off. Tests replace it. */
  publishReferences?:(config:Installation)=>Promise<void>;
  /** The published vulnerability database, or null when none. Used only to show its age. */
@@ -141,7 +143,7 @@ export function javaSkipNotes(wanted:boolean,present:boolean):string[]{
  * worktrees, images and temporaries. The stages are independent: a damaged artifact registry, a database outage or any other failure
  * of one stage never keeps the next one from running. A failure is reported after every stage has had its turn. Every run, preview or
  * apply, leaves its report and the reason of each failure in `<dataDirectory>/retention-last.json` (see {@link readRetentionReport}). */
-export async function runRetentionStages(config:Installation,apply:boolean,deps:Pick<MaintenanceDeps,'jobRetention'|'artifactRetention'|'verifyDatabaseRetention'|'capacityWaitRetention'|'jobDirRetention'|'devWorktreeRetention'|'installationFile'|'retiredNativeImages'|'now'>={}):Promise<string[]>{
+export async function runRetentionStages(config:Installation,apply:boolean,deps:Pick<MaintenanceDeps,'jobRetention'|'artifactRetention'|'verifyDatabaseRetention'|'capacityWaitRetention'|'jobDirRetention'|'devWorktreeRetention'|'dataFileRetention'|'installationFile'|'retiredNativeImages'|'now'>={}):Promise<string[]>{
  let current=config;
  const installationFile=deps.installationFile;
  const stages:[string,string,(config:Installation,apply:boolean)=>Promise<string[]>][]=[
@@ -156,6 +158,7 @@ export async function runRetentionStages(config:Installation,apply:boolean,deps:
   ['verify-db','bases de vulnerabilidades',deps.verifyDatabaseRetention??((config,apply)=>runVerifyDatabaseRetention(config.dataDirectory,apply,{keep:config.storage.verifyDb.keep}))],
   ['capacity-waits','esperas de capacidade',deps.capacityWaitRetention??runPersonalCapacityWaitRetention],
   ['dev-worktrees','worktrees do produto',deps.devWorktreeRetention??((config,apply)=>devWorktreeRetention(config,apply))],
+  ['data-files','cópias do installation.json, bootstraps vencidos e qa-cache de projetos arquivados',deps.dataFileRetention??((config,apply)=>dataDirectoryFileRetention(config,apply))],
   ['artifacts','artefatos (worktrees, imagens e temporários)',deps.artifactRetention??runPersonalArtifactRetention],
  ];
  // Before the images: a retired native image dropped from the installation is judged by the image retention of this same run.

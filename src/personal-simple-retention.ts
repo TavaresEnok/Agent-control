@@ -1,6 +1,6 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {lstat,mkdir,readdir,readFile,readlink,realpath,rename,writeFile} from 'node:fs/promises';
+import {lstat,mkdir,readdir,readFile,readlink,realpath,rename,unlink,writeFile} from 'node:fs/promises';
 import {join,sep} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {withInstallationImageLock} from './personal-image-lock.ts';
@@ -30,7 +30,7 @@ async function containers(all:boolean){
 
 const activeMounts=async()=>(await containers(false)).flatMap(c=>c.Mounts.map(m=>m.Source));
 type JobInstallation=Pick<Installation,'project'|'projects'|'databaseUrl'|'dataDirectory'>&{
- nativeBootstrap?:{state:'active';execution:{hostRoot:string}}|{state:'bench'|'disabled'|'configured'};
+ nativeBootstrap?:{state:'active';execution:{hostRoot:string};planning?:{hostRoot:string}}|{state:'bench'|'disabled'|'configured'};
 };
 export async function simpleJobRetention(config:JobInstallation,apply:boolean,mounts:()=>Promise<string[]>=activeMounts){
  const boot=config.nativeBootstrap;
@@ -108,8 +108,9 @@ export type JobDirectoryDeps={
  openPaths?:(root:string)=>Promise<string[]>;
  mountInfo?:()=>Promise<string>;
  /** Calls `each` for every id whose job is terminal in the database, under that job's terminal-work lock. The default reads
-  * `ac_native_execution_jobs` and `ac_native_qa_jobs`; a job without a row is never passed. */
- terminalJobs?:(config:JobInstallation,ids:string[],each:(id:string)=>Promise<void>)=>Promise<void>;
+  * `ac_native_execution_jobs` and `ac_native_qa_jobs` for the execution host root and `ac_native_planning_jobs` for the planning
+  * one; a job without a row is never passed. */
+ terminalJobs?:(config:JobInstallation,ids:string[],each:(id:string)=>Promise<void>,kind:JobRootKind)=>Promise<void>;
  limit?:number;
 };
 
@@ -124,10 +125,14 @@ export const TERMINAL_JOB_DIRECTORIES_SQL=`SELECT j.id::text FROM ac_native_exec
    OR EXISTS(SELECT 1 FROM ac_worktree_writers w WHERE w.revocation_job_id=j.id AND w.state='neutralized'))
  UNION SELECT id::text FROM ac_native_qa_jobs WHERE id=ANY($1::uuid[]) AND state IN ('completed','failed')`;
 
-async function defaultTerminalJobs(config:JobInstallation,ids:string[],each:(id:string)=>Promise<void>){
+/** Planning jobs have no retirement to wait for: a terminal row is immutable and the receipt stays in the database. */
+export const TERMINAL_PLANNING_DIRECTORIES_SQL=`SELECT id::text FROM ac_native_planning_jobs WHERE id=ANY($1::uuid[]) AND state IN ('completed','failed')`;
+type JobRootKind='execution'|'planning';
+
+async function defaultTerminalJobs(config:JobInstallation,ids:string[],each:(id:string)=>Promise<void>,kind:JobRootKind='execution'){
  const ledger=new Ledger(config.databaseUrl);
  try{
-  const rows=(await ledger.pool.query<{id:string}>(TERMINAL_JOB_DIRECTORIES_SQL,[ids])).rows;
+  const rows=(await ledger.pool.query<{id:string}>(kind==='planning'?TERMINAL_PLANNING_DIRECTORIES_SQL:TERMINAL_JOB_DIRECTORIES_SQL,[ids])).rows;
   for(const {id} of rows)await ledger.tx(async c=>{
    if((await c.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) ok',[terminalWorkLockKey(id)])).rows[0].ok)await each(id);
   });
@@ -138,13 +143,22 @@ async function defaultTerminalJobs(config:JobInstallation,ids:string[],each:(id:
  * `storage.jobDirRetentionDays` lose everything but {@link KEPT_IN_JOB_DIRECTORY}. The receipt stays in the database; `work/` and
  * `review-artifact/` must already be gone (the work retention goes first). A job with no row, an open retirement, a live
  * container, a mount, an open file or anything newer stays whole. What leaves is first moved into `.removendo-<id>` in the host
- * root, so an interrupted removal is finished on the next pass and never mistaken for a live job. */
+ * root, so an interrupted removal is finished on the next pass and never mistaken for a live job. The planning host root gets the
+ * same pass, with the planning jobs' terminal states; a planning root that does not exist yet is skipped. */
 export async function simpleJobDirectoryRetention(config:JobInstallation&{storage?:unknown},apply:boolean,deps:JobDirectoryDeps={}){
  const boot=config.nativeBootstrap;
  if(boot?.state!=='active')return [];
- const root=boot.execution.hostRoot,now=deps.now??Date.now,run=deps.docker??docker;
+ const lines=await trimJobDirectories(config,apply,deps,boot.execution.hostRoot,'execution');
+ const planning=boot.planning?.hostRoot;
+ if(planning&&planning!==boot.execution.hostRoot)lines.push(...await trimJobDirectories(config,apply,deps,planning,'planning'));
+ return lines;
+}
+
+async function trimJobDirectories(config:JobInstallation&{storage?:unknown},apply:boolean,deps:JobDirectoryDeps,root:string,kind:JobRootKind){
+ const now=deps.now??Date.now,run=deps.docker??docker;
  const retentionMs=storageSettings(config).jobDirRetentionDays*86400000;
- const names=await readdir(root);
+ let names:string[];
+ try{names=await readdir(root);}catch(error){if(kind==='planning'&&(error as NodeJS.ErrnoException).code==='ENOENT')return [];throw error;}
  const lines:string[]=[];
  for(const name of names){
   if(!condemnedJob.test(name))continue;
@@ -194,8 +208,103 @@ export async function simpleJobDirectoryRetention(config:JobInstallation&{storag
    await releaseRegisteredDirectory(condemned,{dev:String(moved.dev),ino:String(moved.ino)});
    done++;
   }catch{failed++;}
- });
- if(done||failed||old.length)lines.push(`Pastas de job terminais com mais de ${storageSettings(config).jobDirRetentionDays} dia(s): ${done} ${apply?'limpa(s)':'elegível(is)'}${failed?`, ${failed} preservada(s) por falha ao remover`:''}${old.length>limit?`; as demais seguem nas próximas passagens`:''}. O recibo fica no banco; output/ e request.json ficam na pasta.`);
+ },kind);
+ if(done||failed||old.length)lines.push(`Pastas de ${kind==='planning'?'planejamento':'job'} terminais com mais de ${storageSettings(config).jobDirRetentionDays} dia(s): ${done} ${apply?'limpa(s)':'elegível(is)'}${failed?`, ${failed} preservada(s) por falha ao remover`:''}${old.length>limit?`; as demais seguem nas próximas passagens`:''}. O recibo fica no banco; output/ e request.json ficam na pasta.`);
+ return lines;
+}
+
+// ---- Files of the data directory ----------------------------------------------------------------------------------
+
+/** installation.json copies kept (they hold the database URL and tokens): the newest ones, by modification time. */
+export const INSTALLATION_COPIES_KEPT=5;
+/** An operator bootstrap token expires after 10 minutes; its file leaves after a day. */
+export const BOOTSTRAP_MAX_AGE_MS=day;
+const installationCopy=/^installation\.json\.(?:before|bak|antes)-[A-Za-z0-9._-]+$/;
+const operatorBootstrap=/^operator-[a-f0-9]{64}-[a-f0-9]{16}\.bootstrap$/;
+
+export type DataFileDeps={
+ now?:()=>number;
+ /** Of these project ids, the ones archived in the database (`ac_projects.archived_at`). Failure keeps every qa-cache. */
+ archivedProjects?:(config:Pick<Installation,'databaseUrl'>,ids:string[])=>Promise<Set<string>>;
+ docker?:(args:string[])=>Promise<string>;
+ openPaths?:(root:string)=>Promise<string[]>;
+ mountInfo?:()=>Promise<string>;
+};
+
+async function defaultArchivedProjects(config:Pick<Installation,'databaseUrl'>,ids:string[]){
+ const ledger=new Ledger(config.databaseUrl);
+ try{return new Set((await ledger.pool.query<{id:string}>('SELECT id::text FROM ac_projects WHERE id=ANY($1::uuid[]) AND archived_at IS NOT NULL',[ids])).rows.map(row=>row.id));}
+ finally{await ledger.close();}
+}
+
+/** Private files the product leaves in the data directory: all but the {@link INSTALLATION_COPIES_KEPT} newest installation.json
+ * copies (`.before-*`, `.bak-*`, `.antes-*`), operator bootstrap files older than {@link BOOTSTRAP_MAX_AGE_MS}, and `qa-cache/<id>`
+ * of a project archived in the database and absent from the installation, unless a container mounts it or a process holds it.
+ * Only regular files owned by this user are removed; a qa-cache leaves through `.removendo-<id>` like a job directory. */
+export async function dataDirectoryFileRetention(config:Pick<Installation,'dataDirectory'|'databaseUrl'|'project'|'projects'>,apply:boolean,deps:DataFileDeps={}){
+ const now=deps.now??Date.now,data=config.dataDirectory,lines:string[]=[];
+ let names:string[];
+ try{names=await readdir(data);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return lines;throw error;}
+ const owned=async(name:string)=>{
+  const info=await lstat(join(data,name)).catch(()=>undefined/* gone meanwhile */);
+  return info?.isFile()&&info.uid===process.getuid?.()?info:undefined;
+ };
+ const copies:{name:string;mtimeMs:number;ino:number}[]=[],bootstraps:{name:string;ino:number}[]=[];
+ for(const name of names){
+  if(installationCopy.test(name)){const info=await owned(name);if(info)copies.push({name,mtimeMs:info.mtimeMs,ino:info.ino});}
+  else if(operatorBootstrap.test(name)){const info=await owned(name);if(info&&now()-info.mtimeMs>BOOTSTRAP_MAX_AGE_MS)bootstraps.push({name,ino:info.ino});}
+ }
+ const leaving=[...copies.sort((a,b)=>b.mtimeMs-a.mtimeMs||a.name.localeCompare(b.name)).slice(INSTALLATION_COPIES_KEPT).map(item=>({...item,what:'Cópia antiga do installation.json'})),
+  ...bootstraps.map(item=>({...item,what:'Arquivo de bootstrap de operador vencido'}))];
+ for(const item of leaving){
+  if(apply){
+   const current=await owned(item.name);
+   if(!current||current.ino!==item.ino)continue;
+   try{await unlink(join(data,item.name));}catch{lines.push(`${item.what} preservado (falha ao remover) ${item.name}`);continue;}
+  }
+  lines.push(`${item.what} ${apply?'removido':'elegível'} ${item.name}`);
+ }
+ lines.push(...await archivedQaCacheRetention(config,apply,deps));
+ return lines;
+}
+
+async function archivedQaCacheRetention(config:Pick<Installation,'dataDirectory'|'databaseUrl'|'project'|'projects'>,apply:boolean,deps:DataFileDeps){
+ const root=join(config.dataDirectory,'qa-cache'),lines:string[]=[];
+ let names:string[];
+ try{names=await readdir(root);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return lines;throw error;}
+ for(const name of names.filter(item=>condemnedJob.test(item))){
+  const path=join(root,name),info=await lstat(path,{bigint:true});
+  if(!info.isDirectory())continue;
+  if(apply)await releaseRegisteredDirectory(path,{dev:String(info.dev),ino:String(info.ino)}).then(()=>lines.push('qa-cache removido (retomado) '+name),()=>lines.push('qa-cache em remoção preservado (falha ao remover) '+name));
+  else lines.push('qa-cache em remoção, será concluído '+name);
+ }
+ const configured=new Set([config.project,...config.projects].map(project=>project.id));
+ const ids=names.filter(name=>Id.safeParse(name).success&&!configured.has(name));
+ if(!ids.length)return lines;
+ const archived=await (deps.archivedProjects??defaultArchivedProjects)(config,ids);
+ const candidates=ids.filter(id=>archived.has(id));
+ if(!candidates.length)return lines;
+ const run=deps.docker??docker;
+ const containerIds=words(await run(['container','ls','-a','-q','--no-trunc']));
+ const mounts=(containerIds.length?JSON.parse(await run(['container','inspect',...containerIds])) as {Mounts?:{Source:string}[]}[]:[]).flatMap(c=>(c.Mounts??[]).map(m=>m.Source));
+ const held=await (deps.openPaths??openPathsUnder)(root);
+ const mountText=await (deps.mountInfo??(()=>readFile('/proc/self/mountinfo','utf8')))();
+ for(const id of candidates){
+  const path=join(root,id);
+  const info=await lstat(path,{bigint:true}).catch(()=>undefined/* gone meanwhile */);
+  if(!info?.isDirectory()||Number(info.uid)!==process.getuid?.()||await realpath(path)!==path)continue;
+  if(mounts.some(source=>overlap(source,path))||held.some(target=>overlap(target,path))||mountedInside(mountText,path)){lines.push('qa-cache de projeto arquivado preservado (em uso) '+id);continue;}
+  if(apply){
+   try{
+    const condemned=join(root,'.removendo-'+id);
+    await rename(path,condemned);
+    const moved=await lstat(condemned,{bigint:true});
+    if(moved.dev!==info.dev||moved.ino!==info.ino)throw Error('qa-cache changed');
+    await releaseRegisteredDirectory(condemned,{dev:String(moved.dev),ino:String(moved.ino)});
+   }catch{lines.push('qa-cache de projeto arquivado preservado (falha ao remover) '+id);continue;}
+  }
+  lines.push(`qa-cache de projeto arquivado ${apply?'removido':'elegível'} ${id}`);
+ }
  return lines;
 }
 

@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import type {Installation} from '../src/installation.ts';
-import {VOLUME_STATE_FILE,simpleDockerRetention,simpleJobDirectoryRetention} from '../src/personal-simple-retention.ts';
+import {VOLUME_STATE_FILE,dataDirectoryFileRetention,simpleDockerRetention,simpleJobDirectoryRetention} from '../src/personal-simple-retention.ts';
 import {simpleTempRetention} from '../src/temp-retention.ts';
 import {devWorktreeRetention} from '../src/dev-worktree-retention.ts';
 import {RetentionIncomplete,readRetentionReport,retentionSummary,runRetentionStages} from '../src/personal-maintenance.ts';
@@ -207,6 +207,71 @@ test('a terminal job directory older than jobDirRetentionDays keeps only output/
   assert.deepEqual(reads.at(-1),[ids.open,ids.unknown].sort());
   // Only the old candidates reach the database, and only to be read.
   assert.deepEqual(reads.at(1),[ids.old,ids.open,ids.unknown].sort());
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('the planning host root gets the same trim, asked with the planning kind; a missing planning root is skipped',async()=>{
+ const root=await base();
+ try{
+  const execution=join(root,'execution-host'),planning=join(root,'planning-host');mkdirSync(execution,{mode:0o700});mkdirSync(planning,{mode:0o700});
+  const make=(host:string)=>{const id=randomUUID(),path=join(host,id);for(const dir of ['input','output','planning'])mkdirSync(join(path,dir),{recursive:true});
+   writeFileSync(join(path,'output','result.json'),'{}');writeFileSync(join(path,'planning','plan.md'),'x');writeFileSync(join(path,'public-key.pem'),'k');return {id,path};};
+  const old=make(planning),busy=make(planning),exec=make(execution);
+  for(const item of [old,busy,exec])await age(item.path,10*DAY);
+  const kinds:[string,string[]][]=[];
+  const fake=fakeDocker({containers:[],images:[],volumes:[]});
+  const config=(planningRoot:string)=>({databaseUrl:'postgres://invalid.example/none',dataDirectory:root,project:{id:randomUUID(),label:'p',repo:root,owner:'o'},projects:[],
+   nativeBootstrap:{state:'active' as const,execution:{hostRoot:execution},planning:{hostRoot:planningRoot}},storage:{jobDirRetentionDays:7}}) as never;
+  const deps={docker:fake.docker,mountInfo:rootOnly,openPaths:async(host:string)=>host===planning?[join(busy.path,'planning','plan.md')]:[],
+   terminalJobs:async(_c:unknown,candidates:string[],each:(id:string)=>Promise<void>,kind:string)=>{kinds.push([kind,[...candidates].sort()]);
+    // Only the planning job is terminal: the execution one must not be trimmed by a planning answer.
+    for(const id of candidates)if(kind==='planning'&&id===old.id)await each(id);}};
+  const lines=await simpleJobDirectoryRetention(config(planning),true,deps);
+  assert.deepEqual(kinds,[['execution',[exec.id]],['planning',[old.id]]]);
+  assert.match(lines.join('\n'),/Pastas de planejamento terminais com mais de 7 dia\(s\): 1 limpa\(s\)/);
+  assert.deepEqual(readdirSync(old.path),['output']);
+  assert.ok(existsSync(join(busy.path,'planning','plan.md')),'a planning directory a process holds stays whole');
+  assert.ok(existsSync(join(exec.path,'planning','plan.md')));
+  assert.equal(readdirSync(planning).some(name=>name.startsWith('.removendo-')),false);
+  kinds.length=0;
+  await simpleJobDirectoryRetention(config(join(root,'ainda-nao-existe')),false,deps);
+  assert.deepEqual(kinds.map(([kind])=>kind),['execution']);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('data directory: the 5 newest installation.json copies stay, old bootstraps and qa-cache of archived projects leave; preview lists them',async()=>{
+ const root=await base();
+ try{
+  const data=join(root,'data');mkdirSync(join(data,'qa-cache'),{recursive:true,mode:0o700});
+  writeFileSync(join(data,'installation.json'),'{}');
+  const copies=['before-a','bak-20261101','antes-x','before-b','before-c','bak-2','antes-y'].map((suffix,index)=>({name:'installation.json.'+suffix,age:(index+1)*DAY}));
+  for(const copy of copies){writeFileSync(join(data,copy.name),'{"databaseUrl":"x"}');await utimes(join(data,copy.name),new Date(Date.now()-copy.age),new Date(Date.now()-copy.age));}
+  writeFileSync(join(data,'installation.json.outra-coisa'),'{}');
+  const owner='a'.repeat(64);
+  const oldBoot=`operator-${owner}-${'1'.repeat(16)}.bootstrap`,newBoot=`operator-${owner}-${'2'.repeat(16)}.bootstrap`;
+  writeFileSync(join(data,oldBoot),'t');await utimes(join(data,oldBoot),new Date(Date.now()-2*DAY),new Date(Date.now()-2*DAY));
+  writeFileSync(join(data,newBoot),'t');
+  const current=randomUUID(),archived=randomUUID(),mounted=randomUUID(),live=randomUUID(),archivedConfigured=randomUUID();
+  for(const id of [current,archived,mounted,live,archivedConfigured]){mkdirSync(join(data,'qa-cache',id,'npm'),{recursive:true});writeFileSync(join(data,'qa-cache',id,'npm','x'),'x');}
+  const fake=fakeDocker({containers:[{Id:'q',Name:'/ac-native-qa-x',Image:sha('1'),Created:iso(0),State:{Status:'running',Running:true},Config:{Labels:null},Mounts:[{Source:join(data,'qa-cache',mounted)}]}],images:[],volumes:[]});
+  const config={databaseUrl:'postgres://invalid.example/none',dataDirectory:data,project:{id:current,label:'p',repo:root,owner:'o'},projects:[{id:archivedConfigured,label:'q',repo:root,owner:'o'}]} as never;
+  const asked:string[][]=[];
+  const deps={docker:fake.docker,mountInfo:rootOnly,openPaths:async()=>[],archivedProjects:async(_c:unknown,ids:string[])=>{asked.push([...ids].sort());return new Set([archived,mounted,archivedConfigured]);}};
+  const preview=await dataDirectoryFileRetention(config,false,deps);
+  assert.deepEqual(preview.filter(line=>/installation/.test(line)).sort(),['Cópia antiga do installation.json elegível installation.json.antes-y','Cópia antiga do installation.json elegível installation.json.bak-2']);
+  assert.ok(preview.includes('Arquivo de bootstrap de operador vencido elegível '+oldBoot));
+  assert.ok(preview.includes('qa-cache de projeto arquivado elegível '+archived));
+  assert.ok(preview.includes('qa-cache de projeto arquivado preservado (em uso) '+mounted));
+  assert.equal(readdirSync(data).length,12,'a preview removes nothing');
+  // Configured projects are never asked about, archived or not.
+  assert.deepEqual(asked[0],[archived,mounted,live].sort());
+  await dataDirectoryFileRetention(config,true,deps);
+  const left=readdirSync(data).sort();
+  assert.deepEqual(left.filter(name=>name.startsWith('installation.json')),['installation.json','installation.json.antes-x','installation.json.bak-20261101','installation.json.before-a','installation.json.before-b','installation.json.before-c','installation.json.outra-coisa']);
+  assert.ok(left.includes(newBoot)&&!left.includes(oldBoot));
+  assert.deepEqual(readdirSync(join(data,'qa-cache')).sort(),[current,mounted,live,archivedConfigured].sort());
+  // Without data or qa-cache directories there is nothing to do and nothing fails.
+  assert.deepEqual(await dataDirectoryFileRetention({...(config as object),dataDirectory:join(root,'absent')} as never,true,deps),[]);
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
