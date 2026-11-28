@@ -53,6 +53,21 @@ test('adding a repository registers it once, shares accounts and publishes polic
   await capacity.addAccount(owner,primaryId,{id:programmerAccount,provider:'synthetic-personal',label:'programmer',resourceIdentity:'prg-'+programmerAccount,mode:'synthetic',eligibility:'documented_supported',eligibilitySource:'synthetic://personal-add',maxConcurrent:1});
   await capacity.addProfile(owner,primaryId,{id:managerProfile,accountId:managerAccount,model:'manager-model',effort:'medium',role:'manager'});
   await capacity.addProfile(owner,primaryId,{id:programmerProfile,accountId:programmerAccount,model:'programmer-model',effort:'medium',role:'programmer'});
+  // Without a Claude account the first combo cannot be applied: refused before any write, so a retry is clean.
+  {
+   const fileBefore=await readFile(file);
+   const projectsBefore=Number((await setup.pool.query('SELECT count(*)::int n FROM ac_projects')).rows[0].n);
+   await assert.rejects(()=>addPersonalProject(file,secondary,'Segundo'),(err:unknown)=>{
+    assert.ok(err instanceof Refusal);
+    assert.equal(err.code,'CLAUDE_ACCOUNT_REQUIRED');
+    assert.match(personalProjectAddFailureText(err),/account-add <instalação\.json> claude Claude.*nada foi gravado|nada foi gravado.*account-add <instalação\.json> claude Claude/);
+    return true;
+   });
+   assert.deepEqual(await readFile(file),fileBefore);
+   await assert.rejects(()=>stat(join(data,'installation.json.before-add-Segundo')),{code:'ENOENT'});
+   assert.equal(Number((await setup.pool.query('SELECT count(*)::int n FROM ac_projects')).rows[0].n),projectsBefore);
+   assert.equal((await setup.pool.query('SELECT 1 FROM ac_project_repositories WHERE repo=$1',[secondary])).rowCount,0);
+  }
   for(const provider of ['claude','grok','codex'] as const){
    const id=randomUUID();
    await capacity.addAccount(owner,primaryId,{id,provider,label:provider,resourceIdentity:provider+':'+id,mode:'synthetic',eligibility:'documented_supported',eligibilitySource:'synthetic://personal-add',maxConcurrent:2});

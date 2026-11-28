@@ -8,6 +8,8 @@ import {Installation,loadInstallation} from './installation.ts';
 import {Ledger} from './ledger.ts';
 import {nativeBootstrapSchemaError} from './native-bootstrap.ts';
 import {personalConnect} from './personal-connect.ts';
+import {assertPersonalComboAccounts} from './personal-combos.ts';
+import {PERSONAL_FIRST_COMBO} from './personal-policies.ts';
 import {assertRepositoryInsideRoot} from './personal-folders.ts';
 import {isPersonalRemoteCheckout} from './personal-ssh.ts';
 import {projectRepositoryIdentity} from './project-repository.ts';
@@ -24,7 +26,13 @@ export type PersonalProjectAccountsResult={
 
 const CONTAS_USAGE='Uso: npm run personal:project -- --contas <instalação.json> <id-ou-rótulo-do-projeto> <uuid>[,<uuid>...]|--todas';
 
+const accountMissing=(name:string,provider:string)=>`Falta a conta ${name} com login nesta instalação; nada foi gravado. Faça o login por código: npm run gateway -- account-add <instalação.json> ${provider} ${name}. Depois repita o --add.`;
 const addMessages:Record<string,string>={
+ CLAUDE_ACCOUNT_REQUIRED:accountMissing('Claude','claude'),
+ CODEX_ACCOUNT_REQUIRED:accountMissing('Codex','codex'),
+ CODEX_LOGIN_REQUIRED:accountMissing('Codex','codex'),
+ GROK_ACCOUNT_REQUIRED:accountMissing('Grok','grok'),
+ QUALITY_POLICY_REQUIRED:'O projeto principal ainda não tem política de qualidade; nada foi gravado. Rode npm run personal:setup -- <instalação.json> e repita o --add.',
  PROJECT_REPOSITORY_PERMISSIONS:'O repositório e o .git precisam pertencer ao usuário do serviço e não podem ter escrita para grupo ou outros. Comando sugerido: chmod go-w <repo> <repo>/.git',
 };
 
@@ -206,6 +214,9 @@ export async function addPersonalProject(installationPath:string,repository:stri
   const known=new Set([config.project.id,...config.projects.map(item=>item.id),project.id]);
   if(row&&!known.has(String(row.project_id)))throw new Error('REPOSITORY_OF_ANOTHER_INSTALLATION');
   if(options?.insideRoot)await assertRepositoryInsideRoot(options.insideRoot,repo);
+  // Before any write: the connect step must be able to give each pending project its first policies.
+  // Otherwise the project would sit half-added in installation.json and the ledger, and every retry would fail.
+  await assertConnectReady(ledger,config,project.id);
   try{
    await projectRepositoryIdentity(repo);
   }catch{
@@ -223,6 +234,23 @@ export async function addPersonalProject(installationPath:string,repository:stri
  const connected=await personalConnect(installationPath);
  if(connected.state!=='connected')throw new Error('next' in connected?connected.next:'ACCOUNTS_REQUIRED');
  return {projectId:project.id,label:project.label,repository:repo,restart:`systemctl --user restart agent-control-gateway-${service}`};
+}
+
+/** Read-only. Mirrors what personalConnect needs for the projects it will connect (the primary when it has no
+ * conversation yet, and the one being added): an existing capacity revision or accounts for the first combo, and an
+ * existing quality revision or one it can copy (the primary's, or the native bootstrap default). */
+async function assertConnectReady(ledger:Ledger,config:Installation,projectId:string){
+ const listed=new Set((config.managerTransport?.contexts??[]).map(item=>item.projectId));
+ const boot=Boolean(config.nativeBootstrap&&config.nativeBootstrap.state!=='disabled'&&config.nativeBootstrap.state!=='bench');
+ const has=async(table:'ac_policy_revisions'|'ac_quality_policies',id:string)=>
+  Boolean((await ledger.pool.query(`SELECT 1 FROM ${table} WHERE project_id=$1 LIMIT 1`,[id])).rowCount);
+ const primary=config.project.id;
+ const pending=[...(listed.has(primary)?[]:[primary]),...(projectId===primary?[]:[projectId])];
+ for(const id of pending){
+  // A new project inherits the primary's accounts, so the combo is checked against them.
+  if(!await has('ac_policy_revisions',id))await assertPersonalComboAccounts(ledger.pool,config.project.owner,primary,PERSONAL_FIRST_COMBO,config.dataDirectory);
+  if(!await has('ac_quality_policies',id)&&!await has('ac_quality_policies',primary)&&!boot)throw new Refusal('QUALITY_POLICY_REQUIRED',409);
+ }
 }
 
 function cleanLabel(label:string){

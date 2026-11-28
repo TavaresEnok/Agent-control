@@ -15,6 +15,9 @@ export async function shareProjectAccounts(ledger:Ledger, owner:string, sourcePr
  for(const row of accounts)await capacity.shareAccount(owner,String(row.id),targetProjectId);
 }
 
+/** Combo a project is born on when it has no capacity revision. */
+export const PERSONAL_FIRST_COMBO='intermediário';
+
 /**
  * Publishes the first capacity and quality revisions when the project has none.
  * A project with no capacity revision is born on the intermediário combo (Claude only). A missing
@@ -23,7 +26,7 @@ export async function shareProjectAccounts(ledger:Ledger, owner:string, sourcePr
  */
 export async function publishFirstPersonalPolicies(ledger:Ledger, owner:string, projectId:string, sourceProjectId:string, fallback?:{qaVerifierDigest?:string}, dataDirectory?:string){
  if(!(await ledger.pool.query('SELECT 1 FROM ac_policy_revisions WHERE project_id=$1 LIMIT 1',[projectId])).rowCount&&dataDirectory){
-  try{await applyPersonalCombo(ledger,owner,projectId,'intermediário',dataDirectory);}
+  try{await applyPersonalCombo(ledger,owner,projectId,PERSONAL_FIRST_COMBO,dataDirectory);}
   catch(error){if(!(error instanceof Refusal)||!String(error.code).endsWith('_ACCOUNT_REQUIRED'))throw error;}
  }
  if(!(await ledger.pool.query('SELECT 1 FROM ac_quality_policies WHERE project_id=$1 LIMIT 1',[projectId])).rowCount){

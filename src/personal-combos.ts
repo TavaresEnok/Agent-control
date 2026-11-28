@@ -186,6 +186,35 @@ export function snapshotProfileIds(snapshot:unknown):string[]{
  return ids;
 }
 
+type Queryable={query:(text:string,values?:unknown[])=>Promise<{rows:Array<Record<string,unknown>>}>};
+/** First enabled account per provider the project can use. Refuses when a provider the combo names has none, or a Codex login is missing. Read-only. */
+async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:readonly SlotUse[]){
+ const accountRows=(await c.query(`SELECT a.id,a.provider,a.mode FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
+  WHERE x.project_id=$1 AND a.owner_id=$2 AND a.enabled ORDER BY a.id`,[projectId,owner])).rows;
+ const accounts=new Map<string,string>();
+ for(const row of accountRows)if(!accounts.has(String(row.provider)))accounts.set(String(row.provider),String(row.id));
+ for(const provider of ['claude','grok','codex'] as const)
+  if(uses.some(use=>use.slot.provider===provider||use.slot.reserve?.provider===provider)&&!accounts.has(provider))throw new Refusal(accountRequired(provider));
+ if(uses.some(use=>use.slot.provider==='codex'||use.slot.reserve?.provider==='codex')){
+  const accountId=accounts.get('codex')!;
+  const mode=String(accountRows.find(row=>String(row.id)===accountId)?.mode??'');
+  if(mode==='subscription_cli'){
+   const home=(await c.query('SELECT root_path FROM ac_account_homes WHERE account_id=$1',[accountId])).rows[0];
+   if(typeof home?.root_path!=='string')throw new Refusal('CODEX_LOGIN_REQUIRED');
+   await requireCodexAuthFile(join(home.root_path,accountId));
+  }
+ }
+ return accounts;
+}
+
+/** Read-only check that `name` could be applied with the accounts of `projectId`. Same refusals as applyPersonalCombo; writes nothing. */
+export async function assertPersonalComboAccounts(db:Queryable,owner:string,projectId:string,name:string,dataDirectory:string){
+ Id.parse(projectId);
+ const combo=findPersonalCombo(name,await readOwnerCombos(dataDirectory));
+ assertComboMinimum(combo);
+ await comboAccounts(db,owner,projectId,slotsOf(combo));
+}
+
 /**
  * Publishes one capacity revision for the combo, or changes nothing.
  * Selection uses the profile ids in this project's chains. A profile row is disabled only when
@@ -205,21 +234,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   await c.query('SELECT id FROM ac_projects WHERE id=$1 FOR UPDATE',[projectId]);
   const membership=await c.query("SELECT 1 FROM ac_memberships WHERE project_id=$1 AND principal_id=$2 AND role='owner'",[projectId,owner]);
   if(!membership.rowCount)throw new Refusal('PROJECT_OWNER_REQUIRED',403);
-  const accountRows=(await c.query(`SELECT a.id,a.provider,a.mode FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
-   WHERE x.project_id=$1 AND a.owner_id=$2 AND a.enabled ORDER BY a.id`,[projectId,owner])).rows;
-  const accounts=new Map<string,string>();
-  for(const row of accountRows)if(!accounts.has(String(row.provider)))accounts.set(String(row.provider),String(row.id));
-  for(const provider of ['claude','grok','codex'] as const)
-   if(uses.some(use=>use.slot.provider===provider||use.slot.reserve?.provider===provider)&&!accounts.has(provider))throw new Refusal(accountRequired(provider));
-  if(uses.some(use=>use.slot.provider==='codex'||use.slot.reserve?.provider==='codex')){
-   const accountId=accounts.get('codex')!;
-   const mode=String(accountRows.find(row=>String(row.id)===accountId)?.mode??'');
-   if(mode==='subscription_cli'){
-    const home=(await c.query('SELECT root_path FROM ac_account_homes WHERE account_id=$1',[accountId])).rows[0];
-    if(typeof home?.root_path!=='string')throw new Refusal('CODEX_LOGIN_REQUIRED');
-    await requireCodexAuthFile(join(home.root_path,accountId));
-   }
-  }
+  const accounts=await comboAccounts(c,owner,projectId,uses);
   const seenModels=new Set<string>();
   for(const use of uses)for(const [provider,model] of modelsOf(use.slot)){
    const key=provider+'\0'+model;
