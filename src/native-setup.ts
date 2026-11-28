@@ -84,8 +84,8 @@ export async function nativeSetup(path:string){
   const base=latest?QualityPolicy.parse(latest.snapshot):QualityPolicy.parse({schemaVersion:1,requiredReviews:1,allowLowRiskQaWaiver:false,requireHumanIntegration:false});
   if(base.verifierDigest!==nativeReviewVerifierDigest||base.qaVerifierDigest!==primaryDigest)
    await new QualityPolicies(ledger).publish(config.project.owner,config.project.id,Number(latest?.revision??0),{...base,verifierDigest:nativeReviewVerifierDigest,qaVerifierDigest:primaryDigest});
-  // A project with no capacity policy is born on intermediário. An existing policy is left alone.
-  await publishFirstPersonalPolicies(ledger,config.project.owner,config.project.id,config.project.id,{qaVerifierDigest:primaryDigest},config.dataDirectory);
+  // A project with no capacity policy is born on personalFirstCombo (equilibrado with accountRoles, else intermediário). An existing policy is left alone.
+  await publishFirstPersonalPolicies(ledger,config.project.owner,config.project.id,config.project.id,{qaVerifierDigest:primaryDigest},config.dataDirectory,config);
   // Conversations plan against the latest quality revision, so move their templates forward with it.
   await refreshPersonalTemplates(ledger,config.project.id);
   // Other projects on this installation share the same accounts and get their own first policies.
@@ -94,7 +94,7 @@ export async function nativeSetup(path:string){
    if(!(await ledger.pool.query('SELECT 1 FROM ac_projects WHERE id=$1',[project.id])).rowCount)continue;
    await shareProjectAccounts(ledger,config.project.owner,config.project.id,project.id);
    const projectDigest=await qaDigestFor(project.id);
-   await publishFirstPersonalPolicies(ledger,config.project.owner,project.id,config.project.id,{qaVerifierDigest:projectDigest},config.dataDirectory);
+   await publishFirstPersonalPolicies(ledger,config.project.owner,project.id,config.project.id,{qaVerifierDigest:projectDigest},config.dataDirectory,config);
    await syncPersonalQaPolicy(ledger,project.owner,project.id,projectDigest);
    await refreshPersonalTemplates(ledger,project.id);
   }

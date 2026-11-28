@@ -14,7 +14,7 @@ const policy={schemaVersion:1 as const,requiredReviews:2,allowLowRiskQaWaiver:fa
 const task=(id:string,dependsOn:string[]=[],writePaths=[`src/${id}`]):ManagerTask=>({id,objectiveRef:`message:${id}`,acceptanceRefs:[`acceptance:${id}`],
  inputRefs:dependsOn.map(dep=>`output:${dep}`),outputRefs:[`output:${id}`],dependsOn,writePaths,qualityRevision:1,targetRef:'refs/heads/main',maxCorrections:2});
 const plan=(contextId:string=randomUUID()):ManagerPlan=>({schemaVersion:1,contextId,objectiveRef:'message:objective',sourceMessageRef:'message:request',constraintRefs:['message:no-deploy'],
- tasks:[task('api'),task('web'),task('docs'),task('release',['api','web','docs'])]});
+ tasks:[task('api'),task('web',[],['src/site']),task('docs'),task('release',['api','web','docs'])]});
 
 test('manager contracts compile deterministic native fork/join with all quality stages and no shell capability',()=>{
  const original=plan(),compiled=compileManagerPlan(original,[{qualityRevision:1,policy}]);
@@ -31,7 +31,7 @@ test('manager contracts compile deterministic native fork/join with all quality 
  assert(!compiled.workflow.graph!.nodes.some(n=>'command' in n||'runner' in n||'session' in n));
  const wide={...original,tasks:Array.from({length:8},(_,i)=>task(`task${i}`))};
  assert.deepEqual(compileManagerPlan(wide,[{qualityRevision:1,policy}]).batches.map(b=>b.length),[4,4]);
- const collision={...original,tasks:[task('api',[],['src']),task('web',[],['src/web'])]};
+ const collision={...original,tasks:[task('api',[],['src']),task('web',[],['src/site'])]};
  assert.deepEqual(compileManagerPlan(collision,[{qualityRevision:1,policy}]).batches,[['api'],['web']]);
 });
 

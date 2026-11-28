@@ -46,7 +46,7 @@ test('old plans stay valid and level is omitted unless the task sets it',()=>{
  visit(schema);
  assert.ok(tasks.length>=1);
  for(const node of tasks){
-  assert.deepEqual(node.properties.level.enum,['basic','standard']);
+  assert.deepEqual(node.properties.level.enum,['basic','standard','delicate']);
   assert.equal((node.required??[]).includes('level'),false);
  }
 });

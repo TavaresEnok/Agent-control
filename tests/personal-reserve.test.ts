@@ -13,7 +13,7 @@ import {projectCapacitySelection} from '../src/control.ts';
 import {Refusal, type Command} from '../src/contracts.ts';
 import {reserveSpecialistExamSeat} from '../src/exam-provider.ts';
 import {Ledger} from '../src/ledger.ts';
-import {applyPersonalCombo,writeOwnerCombo,type PersonalCombo} from '../src/personal-combos.ts';
+import {applyPersonalCombo,writeOwnerCombo} from '../src/personal-combos.ts';
 import {reserveAssumptionNotices,reserveAssumptionText} from '../src/personal-team-feed.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
@@ -38,7 +38,8 @@ test('each programmer level keeps its own reserve chain',()=>{
  assert.deepEqual(programmerChain(legacy,'programmer',chain).emergency,[]);
 });
 
-const proved:PersonalCombo={
+// Written in the old single-`reserve` format on purpose: it still loads as a one-entry `reserves` list.
+const proved={
  name:'reserva-prova',
  roles:{
   manager:{provider:'claude',model:'claude-opus-5-5',effort:'high',count:1,reserve:{provider:'codex',model:'gpt-6.1-sol',effort:'high'}},

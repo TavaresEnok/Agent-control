@@ -10,17 +10,23 @@ import {ManagerPlan as ContractManagerPlan,type ManagerPlan as ContractPlan,type
  from '../upstream/cezar/packages/contract/src/agent-control-plans.ts';
 export type {PlanBinding,CompiledManagerPlan} from '../upstream/cezar/packages/contract/src/agent-control-plans.ts';
 export {managerPlanListSchema,managerPlanComparisonSchema};
-/** basic: documentação, texto, configuração simples e mudança de poucas linhas. standard: o resto. Omit means standard. */
-export const TaskLevel=z.enum(['basic','standard']);
-export const TASK_LEVEL_PROMPT='Cada tarefa pode trazer level "basic" ou "standard". Sem level, vale standard. "basic" é documentação, texto, configuração simples e mudança de poucas linhas; "standard" é o resto.';
-export type ManagerTask=ContractTask&{level?:'basic'|'standard'};
+/** basic: documentação, texto, configuração simples e mudança de poucas linhas. delicate: tarefa difícil ou delicada e todo
+ * front-end. standard: o resto. Omit means standard. */
+export const TaskLevel=z.enum(['basic','standard','delicate']);
+export const TASK_LEVEL_PROMPT='Cada tarefa pode trazer level "basic", "standard" ou "delicate". Sem level, vale standard. "basic" é documentação, texto, configuração simples e mudança de poucas linhas; "delicate" é tarefa difícil ou delicada (segurança, banco, migração, concorrência, arquitetura) e toda tarefa que escreve front-end (web/, .tsx, .jsx, .vue, .svelte, .css, .scss, .html, templates/); "standard" é o resto. Uma tarefa com front-end em writePaths sem level "delicate" é recusada.';
+export type ManagerTask=ContractTask&{level?:'basic'|'standard'|'delicate'};
+/** Front-end write path: a `web` directory anywhere, a `templates`/`template` directory, or a screen/style/markup file. */
+export function frontEndPath(path:string){
+ const value=path.replace(/^\.\//,'');
+ return /(^|\/)(web|templates?)(\/|$)/.test(value)||/\.(tsx|jsx|vue|svelte|css|scss|sass|less|html?)$/i.test(value);
+}
 export type ManagerPlan=Omit<ContractPlan,'tasks'>&{tasks:ManagerTask[]};
 /** Parses the contract plan, then puts level back. The contract package cannot be edited, and its Zod copy cannot be extended. */
 export function parseManagerPlan(raw:unknown):ManagerPlan{
  if(!raw||typeof raw!=='object'||Array.isArray(raw))return ContractManagerPlan.parse(raw);
  const source=raw as Record<string,unknown>;
  if(!Array.isArray(source.tasks))return ContractManagerPlan.parse(raw);
- const levels:Array<'basic'|'standard'|undefined>=[];
+ const levels:Array<z.infer<typeof TaskLevel>|undefined>=[];
  const tasks=source.tasks.map(task=>{
   if(!task||typeof task!=='object'||Array.isArray(task)){levels.push(undefined);return task;}
   const copy={...(task as Record<string,unknown>)};
@@ -44,7 +50,7 @@ export function managerPlanOutputJsonSchema(){
   if(Array.isArray(node)){for(const item of node)visit(item);return;}
   const record=node as Record<string,any>;
   if(record.properties?.writePaths&&record.properties?.qualityRevision&&record.properties?.id&&!record.properties.level){
-   record.properties.level={type:'string',enum:['basic','standard']};
+   record.properties.level={type:'string',enum:[...TaskLevel.options]};
    if(Array.isArray(record.required))record.required=record.required.filter((key:string)=>key!=='level');
   }
   for(const value of Object.values(record))visit(value);
@@ -62,6 +68,8 @@ function checked(raw:unknown){
   if(task.dependsOn.some(id=>id===task.id||!byId.has(id)))throw new Refusal('PLAN_INVALID_DEPENDENCY');
   for(const values of [task.acceptanceRefs,task.inputRefs,task.outputRefs,task.writePaths])
    if(new Set(values).size!==values.length)throw new Refusal('PLAN_DUPLICATE_CONTRACT_VALUE');
+  // Front-end goes to the delicate programmer tier (Opus on the combos that have it), never to standard or basic.
+  if(task.level!=='delicate'&&task.writePaths.some(frontEndPath))throw new Refusal('PLAN_FRONTEND_REQUIRES_DELICATE');
  }
  const producers=new Map<string,string>();
  for(const task of parsed.tasks)for(const output of task.outputRefs){

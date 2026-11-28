@@ -6,6 +6,7 @@ import {Templates} from './templates.ts';
 import {nativeReviewVerifierDigest} from './native-review-contract.ts';
 import {applyPersonalCombo} from './personal-combos.ts';
 import {containFailure} from './failure-log.ts';
+import type {AccountSettings} from './account-roles.ts';
 
 /** Gives the target project access to the accounts the owner already uses on the source project. */
 export async function shareProjectAccounts(ledger:Ledger, owner:string, sourceProjectId:string, targetProjectId:string){
@@ -15,19 +16,28 @@ export async function shareProjectAccounts(ledger:Ledger, owner:string, sourcePr
  for(const row of accounts)await capacity.shareAccount(owner,String(row.id),targetProjectId);
 }
 
-/** Combo a project is born on when it has no capacity revision. */
+/** Combo a project is born on when it has no capacity revision and the installation has no `accountRoles`. */
 export const PERSONAL_FIRST_COMBO='intermediário';
+/** Combo a project is born on when installation.json maps at least `accountRoles.claude` and `accountRoles.reserva`. */
+export const PERSONAL_BALANCED_COMBO='equilibrado';
+export function personalFirstCombo(settings?:AccountSettings){
+ return settings?.accountRoles?.claude&&settings.accountRoles.reserva?PERSONAL_BALANCED_COMBO:PERSONAL_FIRST_COMBO;
+}
+/** Refusals that mean "an account the first combo needs is not there": the project is born without a capacity revision. */
+export function missingAccountRefusal(error:unknown){
+ return error instanceof Refusal&&(String(error.code).endsWith('_ACCOUNT_REQUIRED')||error.code==='COMBO_ACCOUNT_UNAVAILABLE'||error.code==='COMBO_ACCOUNT_ROLE_UNMAPPED');
+}
 
 /**
  * Publishes the first capacity and quality revisions when the project has none.
- * A project with no capacity revision is born on the intermediário combo (Claude only). A missing
- * Claude account leaves that revision unpublished. An existing revision is left alone.
+ * A project with no capacity revision is born on personalFirstCombo: equilibrado when the installation maps its accounts,
+ * otherwise intermediário (Claude only). A missing account leaves that revision unpublished. An existing revision is left alone.
  * Quality is still copied from the source project when that revision exists.
  */
-export async function publishFirstPersonalPolicies(ledger:Ledger, owner:string, projectId:string, sourceProjectId:string, fallback?:{qaVerifierDigest?:string}, dataDirectory?:string){
+export async function publishFirstPersonalPolicies(ledger:Ledger, owner:string, projectId:string, sourceProjectId:string, fallback?:{qaVerifierDigest?:string}, dataDirectory?:string, settings?:AccountSettings){
  if(!(await ledger.pool.query('SELECT 1 FROM ac_policy_revisions WHERE project_id=$1 LIMIT 1',[projectId])).rowCount&&dataDirectory){
-  try{await applyPersonalCombo(ledger,owner,projectId,PERSONAL_FIRST_COMBO,dataDirectory);}
-  catch(error){if(!(error instanceof Refusal)||!String(error.code).endsWith('_ACCOUNT_REQUIRED'))throw error;}
+  try{await applyPersonalCombo(ledger,owner,projectId,personalFirstCombo(settings),dataDirectory,settings);}
+  catch(error){if(!missingAccountRefusal(error))throw error;}
  }
  if(!(await ledger.pool.query('SELECT 1 FROM ac_quality_policies WHERE project_id=$1 LIMIT 1',[projectId])).rowCount){
   const source=(await ledger.pool.query('SELECT snapshot FROM ac_quality_policies WHERE project_id=$1 ORDER BY revision DESC LIMIT 1',[sourceProjectId])).rows[0];

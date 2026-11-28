@@ -36,7 +36,7 @@ import {panelServiceWorkerResponse} from './panel-service-worker.ts';
 import {readFile,realpath} from 'node:fs/promises';
 import {resolve,sep} from 'node:path';
 import {parsePersonalQaConfig,readPersonalQaConfig,writePersonalQaConfig} from './personal-qa-config.ts';
-import {applyPersonalCombo,listPersonalCombos,PersonalCombo,projectComboName,writeOwnerCombo} from './personal-combos.ts';
+import {applyPersonalCombo,listPersonalCombos,panelComboView,PersonalCombo,projectComboName,writeOwnerCombo} from './personal-combos.ts';
 import {personalAccountStatus,releasePersonalAccount} from './personal-accounts.ts';
 import {registerVerificationRoutes,type VerificationRouteDeps} from './verify-api.ts';
 import {listSecurityReports,readAchadoMarkdown,readSecurityReport} from './verify-report.ts';
@@ -139,7 +139,7 @@ export type ApiOptions = {
     readConversation(principal:string,query:{after?:string;limit:number}):Promise<{messages:{id:string;role:'owner'|'manager';text:string;createdAt:string}[];next:string|null}>;
     sendMessage(principal:string,input:{text:string;localId:string}):Promise<void>;
   };
-  personalPanel?:{roots:readonly PersonalFolderRoot[];projectRepos:readonly string[];installationPath:string;dataDirectory:string;projectId:string;owner?:string;scheduleRestart:()=>void};
+  personalPanel?:{roots:readonly PersonalFolderRoot[];projectRepos:readonly string[];installationPath:string;dataDirectory:string;projectId:string;owner?:string;accountSettings?:import('./account-roles.ts').AccountSettings;scheduleRestart:()=>void};
   pairCodeLogin?:(request:Request)=>Promise<Response>;
   passwordLogin?:(request:Request)=>Promise<Response>;
   personalVerification?:{
@@ -390,7 +390,7 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
     const listed=await listPersonalCombos(personalPanel.dataDirectory);
     const current=await projectComboName(ledger.pool,personalPanel.projectId);
     c.header('Cache-Control','no-store');
-    return c.json({...listed,current});
+    return c.json({combos:listed.combos.map(panelComboView),current});
   });
   app.put('/api/v1/ac/personal/combos',async c=>{
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
@@ -403,7 +403,7 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
     await requireInstallationOwner(c.get('principal'));
     const input=z.object({name:z.string().trim().min(1).max(80)}).strict().parse(await c.req.json());
-    const applied=await applyPersonalCombo(ledger,personalPanel.owner??c.get('principal'),personalPanel.projectId,input.name,personalPanel.dataDirectory);
+    const applied=await applyPersonalCombo(ledger,personalPanel.owner??c.get('principal'),personalPanel.projectId,input.name,personalPanel.dataDirectory,personalPanel.accountSettings);
     c.header('Cache-Control','no-store');
     return c.json({name:applied.name,revision:applied.revision,maxProgrammersPerContext:applied.maxProgrammersPerContext,qaModel:applied.qaModel});
   });

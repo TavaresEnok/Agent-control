@@ -8,55 +8,55 @@ import {AccountHomes} from '../src/account-homes.ts';
 import {Capacity} from '../src/capacity.ts';
 import {Refusal} from '../src/contracts.ts';
 import {Ledger} from '../src/ledger.ts';
-import {applyPersonalCombo,assertPersonalComboAccounts,describeAppliedCombo,builtinCombos,findPersonalCombo,readOwnerCombos,setPersonalEvaluators,writeOwnerCombo} from '../src/personal-combos.ts';
+import {applyPersonalCombo,assertPersonalComboAccounts,describeAppliedCombo,builtinCombos,findPersonalCombo,readOwnerCombos,setPersonalEvaluators,writeOwnerCombo,type ComboSlot} from '../src/personal-combos.ts';
 import {personalComboRefusal} from '../src/personal-conversation.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
-test('the built-in combos are Claude with an Opus reviewer on a Codex reserve, follow the AGENTS.md queue and never reserve a slot with itself',()=>{
+test('the Claude-only built-in combos have an Opus reviewer on a Codex reserve, follow the AGENTS.md queue and never reserve a slot with itself',()=>{
  const c=(model:string,effort:string)=>({provider:'claude',model,effort});
  const x=(model:string,effort:string)=>({provider:'codex',model,effort});
  const opus='claude-opus-5-5',sonnet='claude-sonnet-5-5';
- const pick=(slot:{provider:string;model:string;effort:string;count:number;reserve?:{provider:string;model:string;effort:string}}|undefined)=>
-  slot&&{provider:slot.provider,model:slot.model,effort:slot.effort,count:slot.count,reserve:slot.reserve};
+ const pick=(slot:ComboSlot|undefined)=>slot&&{provider:slot.provider,model:slot.model,effort:slot.effort,count:slot.count,reserves:slot.reserves};
  const complexo=builtinCombos.find(item=>item.name==='complexo')!;
- assert.deepEqual(pick(complexo.roles.manager),{...c(opus,'high'),count:1,reserve:c(sonnet,'high')});
- assert.deepEqual(pick(complexo.roles.reviewer),{...c(opus,'high'),count:1,reserve:x('gpt-6.1-sol','high')});
- assert.deepEqual(complexo.roles.programmer.standard.map(pick),[{...c(sonnet,'high'),count:3,reserve:c(opus,'medium')}]);
- assert.deepEqual(complexo.roles.programmer.basic?.map(pick),[{...c(sonnet,'medium'),count:1,reserve:c(opus,'medium')}]);
- assert.deepEqual(pick(complexo.roles.qa),{...c(sonnet,'high'),count:1,reserve:c(opus,'medium')});
+ assert.deepEqual(pick(complexo.roles.manager),{...c(opus,'high'),count:1,reserves:[c(sonnet,'high')]});
+ assert.deepEqual(pick(complexo.roles.reviewer),{...c(opus,'high'),count:1,reserves:[x('gpt-6.1-sol','high')]});
+ assert.deepEqual(complexo.roles.programmer.standard.map(pick),[{...c(sonnet,'high'),count:3,reserves:[c(opus,'medium')]}]);
+ assert.deepEqual(complexo.roles.programmer.basic?.map(pick),[{...c(sonnet,'medium'),count:1,reserves:[c(opus,'medium')]}]);
+ assert.deepEqual(pick(complexo.roles.qa),{...c(sonnet,'high'),count:1,reserves:[c(opus,'medium')]});
  const middle=builtinCombos.find(item=>item.name==='intermediário')!;
- assert.deepEqual(pick(middle.roles.manager),{...c(sonnet,'high'),count:1,reserve:c(opus,'medium')});
- assert.deepEqual(pick(middle.roles.reviewer),{...c(opus,'high'),count:1,reserve:x('gpt-6.1-sol','high')});
- assert.deepEqual(middle.roles.programmer.standard.map(pick),[{...c(sonnet,'medium'),count:3,reserve:c(opus,'medium')}]);
+ assert.deepEqual(pick(middle.roles.manager),{...c(sonnet,'high'),count:1,reserves:[c(opus,'medium')]});
+ assert.deepEqual(pick(middle.roles.reviewer),{...c(opus,'high'),count:1,reserves:[x('gpt-6.1-sol','high')]});
+ assert.deepEqual(middle.roles.programmer.standard.map(pick),[{...c(sonnet,'medium'),count:3,reserves:[c(opus,'medium')]}]);
  assert.equal(middle.roles.programmer.basic,undefined);
- assert.deepEqual(pick(middle.roles.qa),{...c(sonnet,'medium'),count:1,reserve:c(opus,'medium')});
+ assert.deepEqual(pick(middle.roles.qa),{...c(sonnet,'medium'),count:1,reserves:[c(opus,'medium')]});
  const cheap=builtinCombos.find(item=>item.name==='economia')!;
- assert.deepEqual(pick(cheap.roles.manager),{...c(sonnet,'medium'),count:1,reserve:c(opus,'medium')});
- assert.deepEqual(pick(cheap.roles.reviewer),{...c(opus,'medium'),count:1,reserve:x('gpt-6.1-terra','high')});
- assert.deepEqual(cheap.roles.programmer.standard.map(pick),[{...c(sonnet,'medium'),count:3,reserve:c(opus,'medium')}]);
+ assert.deepEqual(pick(cheap.roles.manager),{...c(sonnet,'medium'),count:1,reserves:[c(opus,'medium')]});
+ assert.deepEqual(pick(cheap.roles.reviewer),{...c(opus,'medium'),count:1,reserves:[x('gpt-6.1-terra','high')]});
+ assert.deepEqual(cheap.roles.programmer.standard.map(pick),[{...c(sonnet,'medium'),count:3,reserves:[c(opus,'medium')]}]);
  assert.equal(cheap.roles.qa,undefined);
- const slots=builtinCombos.flatMap(item=>[item.roles.manager,item.roles.reviewer,...(item.roles.qa?[item.roles.qa]:[]),...item.roles.programmer.standard,...(item.roles.programmer.basic??[])]);
- const providers=builtinCombos.flatMap(item=>[item.roles.manager,...(item.roles.qa?[item.roles.qa]:[]),...item.roles.programmer.standard,...(item.roles.programmer.basic??[])])
-  .flatMap(slot=>[slot.provider,...(slot.reserve?[slot.reserve.provider]:[])]);
+ const claudeOnly=builtinCombos.filter(item=>item.name!=='equilibrado');
+ const slots=claudeOnly.flatMap(item=>[item.roles.manager,item.roles.reviewer,...(item.roles.qa?[item.roles.qa]:[]),...item.roles.programmer.standard,...(item.roles.programmer.basic??[])]);
+ const providers=claudeOnly.flatMap(item=>[item.roles.manager,...(item.roles.qa?[item.roles.qa]:[]),...item.roles.programmer.standard,...(item.roles.programmer.basic??[])])
+  .flatMap(slot=>[slot.provider,...slot.reserves.map(entry=>entry.provider)]);
  assert.deepEqual([...new Set(providers)],['claude']);
  // The reviewer is a model other than the programmers' (they are Sonnet); Codex appears only as its reserve.
- for(const item of builtinCombos){
+ for(const item of claudeOnly){
   assert.equal(item.roles.reviewer.provider,'claude');
-  assert.equal(item.roles.reviewer.reserve?.provider,'codex');
+  assert.deepEqual(item.roles.reviewer.reserves.map(entry=>entry.provider),['codex']);
   for(const programmer of item.roles.programmer.standard)assert.notEqual(programmer.model,item.roles.reviewer.model);
  }
- for(const slot of slots)if(slot.reserve)assert.notDeepEqual([slot.reserve.model,slot.reserve.effort],[slot.model,slot.effort]);
+ for(const slot of slots)for(const entry of slot.reserves)assert.notDeepEqual([entry.model,entry.effort],[slot.model,slot.effort]);
  assert.equal(findPersonalCombo('Complexo',[]).name,'complexo');
- assert.deepEqual(builtinCombos.map(item=>item.name).sort(),['complexo','economia','intermediário'].sort());
+ assert.deepEqual(builtinCombos.map(item=>item.name).sort(),['complexo','economia','equilibrado','intermediário'].sort());
 });
 
 test('a combo whose reviewer shares the programmers provider is accepted: independence is a fresh session',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'ac-combos-'));
  try{
   const base=builtinCombos.find(item=>item.name==='intermediário')!;
-  const claudeReviewer={...base,name:'so-claude',roles:{...base.roles,reviewer:{provider:'claude' as const,model:'claude-opus-5-5',effort:'medium' as const,count:1,reserve:{provider:'claude' as const,model:'claude-sonnet-5-5',effort:'high' as const}}}};
+  const claudeReviewer={...base,name:'so-claude',roles:{...base.roles,reviewer:{provider:'claude' as const,model:'claude-opus-5-5',effort:'medium' as const,count:1,reserves:[{provider:'claude' as const,model:'claude-sonnet-5-5',effort:'high' as const}]}}};
   await writeOwnerCombo(dir,claudeReviewer);
-  assert.equal((await readOwnerCombos(dir))[0]?.roles.reviewer.reserve?.provider,'claude');
+  assert.equal((await readOwnerCombos(dir))[0]?.roles.reviewer.reserves[0]?.provider,'claude');
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
@@ -64,13 +64,15 @@ test('the owner reads why a combo was refused and what to do',()=>{
  assert.match(personalComboRefusal('CODEX_LOGIN_REQUIRED'),/account-remove/);
 });
 
-test('a custom combo naming codex or grok still loads',async()=>{
+test('a custom combo naming codex or grok in the old single-reserve format still loads',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'ac-combos-'));
  try{
   const base=builtinCombos.find(item=>item.name==='economia')!;
   const legacy={...base,name:'antigo',roles:{...base.roles,reviewer:{provider:'codex' as const,model:'gpt-6.1-sol',effort:'high' as const,count:1,reserve:{provider:'grok' as const,model:'grok-4.6',effort:'medium' as const}}}};
   await writeFile(join(dir,'combos.json'),JSON.stringify({schemaVersion:1,combos:[legacy]})+'\n');
-  assert.equal((await readOwnerCombos(dir))[0]?.roles.reviewer.provider,'codex');
+  const loaded=(await readOwnerCombos(dir))[0]!;
+  assert.equal(loaded.roles.reviewer.provider,'codex');
+  assert.deepEqual(loaded.roles.reviewer.reserves,[{provider:'grok',model:'grok-4.6',effort:'medium'}]);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
@@ -85,16 +87,15 @@ test('owner combo file is mode 600 and overrides a built-in name',async()=>{
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
-test('an owner combo with two programmers or without a reserve is refused',async()=>{
+test('one programmer and no reserves are accepted; a combo without a usable standard programmer is refused',async()=>{
  const dir=await mkdtemp(join(tmpdir(),'ac-combos-'));
  try{
   const base=builtinCombos.find(item=>item.name==='economia')!;
-  const short={...base,name:'curto',roles:{...base.roles,programmer:{standard:[{...base.roles.programmer.standard[0]!,count:2}]}}};
-  await assert.rejects(writeOwnerCombo(dir,short),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_MINIMUM_REQUIRED');
-  const {reserve:_omit,...manager}=base.roles.manager;
-  await assert.rejects(writeOwnerCombo(dir,{...base,name:'sem-reserva',roles:{...base.roles,manager}}),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_MINIMUM_REQUIRED');
-  await writeFile(join(dir,'combos.json'),JSON.stringify({schemaVersion:1,combos:[short]})+'\n');
-  assert.equal((await readOwnerCombos(dir))[0]?.name,'curto');
+  const single={...base,name:'um',roles:{...base.roles,manager:{...base.roles.manager,reserves:[]},programmer:{standard:[{...base.roles.programmer.standard[0]!,count:1,reserves:[]}]}}};
+  assert.equal((await writeOwnerCombo(dir,single)).name,'um');
+  const onlyOptional={...base,name:'opcional',roles:{...base.roles,programmer:{standard:[{...base.roles.programmer.standard[0]!,optional:true}]}}};
+  await assert.rejects(writeOwnerCombo(dir,onlyOptional),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_MINIMUM_REQUIRED');
+  await assert.rejects(writeOwnerCombo(dir,{...base,name:'vazio',roles:{...base.roles,programmer:{standard:[]}}}));
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
@@ -123,7 +124,7 @@ test('complexo refuses without Claude and publishes Opus regular, Sonnet emergen
   };
   const before=await counts();
   const base=builtinCombos.find(item=>item.name==='economia')!;
-  const short={...base,name:'curto',roles:{...base.roles,programmer:{standard:[{...base.roles.programmer.standard[0]!,count:2}]}}};
+  const short={...base,name:'curto',roles:{...base.roles,programmer:{standard:[{...base.roles.programmer.standard[0]!,optional:true}]}}};
   await writeFile(join(dir,'combos.json'),JSON.stringify({schemaVersion:1,combos:[short]})+'\n');
   await assert.rejects(applyPersonalCombo(db,principal,project,'curto',dir),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_MINIMUM_REQUIRED');
   await assert.rejects(applyPersonalCombo(db,principal,project,'complexo',dir),(error:unknown)=>error instanceof Refusal&&error.code==='CLAUDE_ACCOUNT_REQUIRED');

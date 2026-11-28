@@ -229,6 +229,7 @@
   "personal-artifact-retention.test.ts",
   "personal-backup-rotate.test.ts",
   "personal-backup.test.ts",
+  "personal-balanced-combo.test.ts",
   "personal-combo-cli.test.ts",
   "personal-combos.test.ts",
   "personal-compose.test.ts",

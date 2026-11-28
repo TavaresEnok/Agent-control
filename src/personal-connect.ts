@@ -75,7 +75,7 @@ async function connectPersonalLocal(path:string,config:Installation){
    const branches=new Map<string,string>();
    for(const project of pending){
     await shareProjectAccounts(ledger,config.project.owner,config.project.id,project.id);
-    await publishFirstPersonalPolicies(ledger,config.project.owner,project.id,config.project.id,boot?{qaVerifierDigest:boot.qaDigest}:undefined,config.dataDirectory);
+    await publishFirstPersonalPolicies(ledger,config.project.owner,project.id,config.project.id,boot?{qaVerifierDigest:boot.qaDigest}:undefined,config.dataDirectory,config);
     const ready=(await ledger.pool.query('SELECT (SELECT count(*) FROM ac_policy_revisions WHERE project_id=$1)::int policies,(SELECT count(*) FROM ac_quality_policies WHERE project_id=$1)::int quality',[project.id])).rows[0];
     if(!ready?.policies||!ready?.quality){if(project.id===config.project.id)return accountsRequired(path);throw new Error('ACCOUNTS_REQUIRED');}
     branches.set(project.id,currentBranch(project.repo));

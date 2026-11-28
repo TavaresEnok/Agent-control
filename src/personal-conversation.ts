@@ -14,7 +14,16 @@ export function personalComboRequest(text:string):string|null{
 /** Owner-facing text for a review the product refused before launch. */
 export const REVIEW_SESSION_NOT_FRESH_TEXT='Revisão recusada antes de começar: o pedido do revisor citava o job, a sessão ou a vaga do programador, e o revisor precisa começar numa sessão nova, sem nada de quem escreveu. Nada foi revisado; a etapa precisa ser refeita.';
 export function personalFailureText(code:string|null|undefined){return code==='REVIEW_SESSION_NOT_FRESH'?REVIEW_SESSION_NOT_FRESH_TEXT:null;}
-export function personalComboRefusal(code:string){
+const ACCOUNT_PROBLEM:Record<string,string>={missing:'não existe nesta instalação',disabled:'está desativada',login:'está sem login',
+ provider:'é de outro provedor',ambiguous:'tem o mesmo nome de outra conta (use o id)',unsupported:'é de um provedor ainda sem suporte'};
+/** `account` names the account an account-bound slot needs (ComboAccountRefusal). */
+export function personalComboRefusal(code:string,account?:{account:string;detail?:string}){
+ const name=account?.account??'';
+ if(code==='COMBO_ACCOUNT_ROLE_UNMAPPED')return `O combo usa a conta ${name}, que não está mapeada. Defina "accountRoles": {"${name.replace(/^@/,'')}": "<label ou id da conta>"} no installation.json. Nada foi alterado.`;
+ if(code==='COMBO_ACCOUNT_UNAVAILABLE')return `A conta ${name} ${ACCOUNT_PROBLEM[account?.detail??'']??'não pode ser usada'}. Nada foi alterado.`;
+ if(code==='COMBO_ACCOUNT_CAP_EXCEEDED')return `A conta ${name} não aceita ${account?.detail??'esse modelo e esforço'} (accountCaps no installation.json). Nada foi alterado.`;
+ if(code==='COMBO_SLOT_OPTIONAL_INVALID')return 'Só vagas de programador podem ser opcionais. Nada foi alterado.';
+ if(code==='GEMINI_ACCOUNT_REQUIRED')return 'O Gemini ainda não tem suporte; marque a vaga como opcional ou use outra conta. Nada foi alterado.';
  if(code==='CODEX_ACCOUNT_REQUIRED')return 'Falta uma conta Codex ativa. Nada foi alterado.';
  if(code==='CODEX_LOGIN_REQUIRED')return 'Nenhuma conta Codex ativa tem login (.codex/auth.json). Nada foi alterado. Faça o login com npm run gateway -- account-add <instalação> codex <nome>; a conta que ficou sem login sai com npm run gateway -- account-remove <instalação> <conta> --sim.';
  if(code==='CLAUDE_ACCOUNT_REQUIRED')return 'Falta uma conta Claude ativa. Nada foi alterado.';
@@ -22,7 +31,7 @@ export function personalComboRefusal(code:string){
  if(code==='COMBO_NOT_FOUND')return 'Combo não encontrado. Nada foi alterado.';
  if(code==='COMBO_NAME_AMBIGUOUS')return 'Há mais de um combo com esse nome. Nada foi alterado.';
  if(code==='COMBO_TOO_MANY_PROGRAMMERS')return 'A soma dos programadores passa de 10. Nada foi alterado.';
- if(code==='COMBO_MINIMUM_REQUIRED')return 'Um combo precisa de pelo menos 3 programadores e de reserva no gerente, no revisor e nos programadores. Nada foi alterado.';
+ if(code==='COMBO_MINIMUM_REQUIRED')return 'Um combo precisa de gerente, revisor e pelo menos 1 programador padrão que não seja opcional. Nada foi alterado.';
  if(code==='PROJECT_OWNER_REQUIRED')return 'Só o dono da instalação pode aplicar um combo. Nada foi alterado.';
  return 'Não foi possível aplicar o combo. Nada foi alterado.';
 }

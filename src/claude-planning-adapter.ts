@@ -7,7 +7,7 @@ import {providerFailureCode} from './exam-login.ts';
 import {claudeLimitFromText,preferredLimitUsage} from './quota-exhaustion.ts';
 import {usageWindowsObservationSchema,type UsageWindowsObservation} from '../upstream/cezar/packages/contract/src/usage-windows.ts';
 import {Effort,runnerEffort} from './effort.ts';
-import {TASK_LEVEL_PROMPT} from './planning.ts';
+import {TASK_LEVEL_PROMPT,TaskLevel,frontEndPath} from './planning.ts';
 const Input=z.object({sessionId:z.uuid(),model:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),effort:Effort,
  sourceMessageRef:z.string().min(1).max(240),text:z.string().min(1).max(100000),
  constraints:z.object({contextId:z.uuid(),qualityRevision:z.number().int().positive(),targetRef:z.string().max(240),knownReferences:z.array(z.string().max(240)).max(257)}).strict(),
@@ -23,6 +23,11 @@ export function extractJsonObject(text:string):unknown{
  return undefined;
 }
 type Constraints={contextId:string;qualityRevision:number;targetRef:string;knownReferences:readonly string[]};
+/** A known level is kept. A task that writes front-end has only one valid level, delicate, so it is set. */
+function planLevel(t:Record<string,unknown>):{level?:string}{
+ if(Array.isArray(t.writePaths)&&t.writePaths.some(path=>typeof path==='string'&&frontEndPath(path)))return {level:'delicate'};
+ return TaskLevel.safeParse(t.level).success?{level:t.level as string}:{};
+}
 /** The Claude CLI has no structured-output enforcement, so fields whose only valid
  * value is already authorized are set here. Task split, dependencies and paths stay the model's. */
 export function coerceClaudePlan(value:unknown,sourceMessageRef:string,c:Constraints):unknown{
@@ -38,7 +43,7 @@ export function coerceClaudePlan(value:unknown,sourceMessageRef:string,c:Constra
    return {id:t.id,objectiveRef:ref(t.objectiveRef),acceptanceRefs:refs(t.acceptanceRefs,true),inputRefs:Array.isArray(t.inputRefs)?t.inputRefs:[],
     outputRefs:outputs.length?outputs:['output:'+String(t.id??'task')],dependsOn:Array.isArray(t.dependsOn)?t.dependsOn:[],writePaths:t.writePaths,
     qualityRevision:c.qualityRevision,targetRef:c.targetRef,maxCorrections:typeof t.maxCorrections==='number'?t.maxCorrections:1,
-    ...(t.level==='basic'||t.level==='standard'?{level:t.level}:{})};})};
+    ...planLevel(t)};})};
  const produced=new Set(result.tasks.flatMap(task=>task.outputRefs));
  for(const task of result.tasks)task.inputRefs=task.inputRefs.filter((item:unknown)=>typeof item==='string'&&(known.has(item)||produced.has(item)));
  return result;

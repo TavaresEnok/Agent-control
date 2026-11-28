@@ -11,6 +11,7 @@ import { managerPlanPublishedSchema } from '../upstream/cezar/packages/contract/
 import {Notifications,NotificationPolicy,nativeImagesRemovedNotice,notificationReason,notificationStatus} from './notifications.ts';
 import {classifyPersonalText,personalComboRefusal,personalComboRequest,personalControlWord,personalProgressLabel} from './personal-conversation.ts';
 import {applyPersonalCombo,describeAppliedCombo} from './personal-combos.ts';
+import {ComboAccountRefusal} from './account-roles.ts';
 import {isRepeatablePersonalNotice,recentPersonalNotices,suppressRepeatedPersonalNotice} from './personal-notice.ts';
 import {personalPushBody,type PersonalPushNotice} from './personal-push.ts';
 import type {PanelPage} from './personal-panel-conversation.ts';
@@ -55,7 +56,7 @@ export class ConversationEndpoint {
   lastError: string | undefined;
   recoveredCheckpoint: Checkpoint | null = null;
   constructor(readonly ledger: Ledger, readonly runtime: CezarRuntime,
-    readonly options: { key: Uint8Array; principal: string; sessionId: string; authority: Authority; keyVersion?: number; encryptionVariant?: EncryptionVariant; notificationPolicy?:z.input<typeof NotificationPolicy>; transportOnly?:boolean; semanticPlanning?:SemanticPlanning; personalConversation?:boolean; teamFeedRoot?:string; dataDirectory?:string; managerChat?:import('./personal-manager-chat.ts').PersonalManagerChat; managerEconomy?:import('./manager-discipline.ts').ManagerEconomy; deliverPersonalPush?:(notice:PersonalPushNotice)=>Promise<void> }, conversation?: ConversationTransport) {
+    readonly options: { key: Uint8Array; principal: string; sessionId: string; authority: Authority; keyVersion?: number; encryptionVariant?: EncryptionVariant; notificationPolicy?:z.input<typeof NotificationPolicy>; transportOnly?:boolean; semanticPlanning?:SemanticPlanning; personalConversation?:boolean; teamFeedRoot?:string; dataDirectory?:string; accountSettings?:import('./account-roles.ts').AccountSettings; managerChat?:import('./personal-manager-chat.ts').PersonalManagerChat; managerEconomy?:import('./manager-discipline.ts').ManagerEconomy; deliverPersonalPush?:(notice:PersonalPushNotice)=>Promise<void> }, conversation?: ConversationTransport) {
     if(options.semanticPlanning&&(options.semanticPlanning.ledger!==ledger||options.transportOnly))throw new Refusal('SEMANTIC_MANAGER_CONFIGURATION_INVALID');
     this.notifications=new Notifications(ledger,options.notificationPolicy);
     this.conversation = conversation ?? new LocalConversationTransport({ledger,contextId:options.authority.contextId,principal:options.principal});
@@ -133,9 +134,9 @@ export class ConversationEndpoint {
    const context=(await this.ledger.pool.query('SELECT project_id FROM ac_contexts WHERE id=$1',[this.options.authority.contextId])).rows[0];
    if(!context?.project_id)return 'Não encontrei o projeto desta conversa. Nada foi alterado.';
    try{
-    const applied=await applyPersonalCombo(this.ledger,this.options.principal,String(context.project_id),name,directory);
+    const applied=await applyPersonalCombo(this.ledger,this.options.principal,String(context.project_id),name,directory,this.options.accountSettings);
     return describeAppliedCombo(applied);
-   }catch(error){return personalComboRefusal(error instanceof Refusal?error.code:'COMBO_APPLY_FAILED');}
+   }catch(error){return personalComboRefusal(error instanceof Refusal?error.code:'COMBO_APPLY_FAILED',error instanceof ComboAccountRefusal?error:undefined);}
   }
   async accept(raw: unknown) {
     if(this.options.transportOnly)throw new Refusal('EXECUTION_DISABLED');

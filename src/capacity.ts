@@ -34,10 +34,12 @@ export const CapacityPolicy = z.object({ schemaVersion: z.literal(1),
   /** Set when a personal combo published this revision. Old snapshots omit it. */
   combo: z.string().min(1).max(80).optional(),
   /** Programmer profile ids by task level. Absent on policies published before combos.
-   * Reserve ids are the emergency chain for that level. Old snapshots omit them. */
+   * Reserve ids are the emergency chain for that level, tried in order. Old snapshots omit them.
+   * delicate: hard or delicate tasks and front-end tasks; absent on combos without that tier. */
   programmerTiers: z.object({
     standard: z.array(Id).min(1).max(20), basic: z.array(Id).max(20),
     standardReserve: z.array(Id).max(20).optional(), basicReserve: z.array(Id).max(20).optional(),
+    delicate: z.array(Id).max(20).optional(), delicateReserve: z.array(Id).max(20).optional(),
   }).strict().optional(),
   /** True only when the combo named a model QA profile. Absent means script QA only. */
   qaModel: z.boolean().optional(),
@@ -51,7 +53,7 @@ export type CapacityPolicy = z.infer<typeof CapacityPolicy>;
 export const QuotaInput = z.object({ status: z.enum(['available','exhausted','rate_limited','auth_required','unknown','unreachable','disabled','configuration_error']),
   source: z.string().min(1).max(200), ttlSeconds: z.number().int().min(1).max(3600) }).strict();
 export const GrantRequest = z.object({ attemptId: Id, intentId: Id, contextId: Id, role: Role,
-  taskLevel: z.enum(['basic','standard']).optional(),
+  taskLevel: z.enum(['basic','standard','delicate']).optional(),
   /** Accounts a verdict retry or second high-finding reviewer should not use again. Ignored when no other profile is eligible. */
   avoidAccounts: z.array(Id).max(8).optional(),
   /** Specific profile in this role's chain to try first (keeps avoidAccounts precedence). */
@@ -77,13 +79,15 @@ export const GrantRequest = z.object({ attemptId: Id, intentId: Id, contextId: I
     request => !request.examReviewer || (request.role === 'specialist' && request.provider === 'claude'),
     {path: ['examReviewer'], message: 'EXAM_REVIEWER_REQUIRES_CLAUDE_SPECIALIST'},
   );
-/** Basic tasks use the combo's basic profiles when that list exists. Every other programmer task uses standard. Policies without tiers keep the full chain.
+/** Basic tasks use the combo's basic profiles and delicate tasks its delicate profiles, when that list exists. Every other
+ * programmer task uses standard. Policies without tiers keep the full chain.
  * A level's reserve list, when present, is the only emergency chain for that level. Older snapshots leave the list out and keep filtering emergency by the regular ids. */
-export function programmerChain(policy:CapacityPolicy,role:string,chain:{regular:string[];emergency:string[]},taskLevel?:'basic'|'standard'){
+export function programmerChain(policy:CapacityPolicy,role:string,chain:{regular:string[];emergency:string[]},taskLevel?:'basic'|'standard'|'delicate'){
  if(role!=='programmer'||!policy.programmerTiers)return chain;
- const useBasic=taskLevel==='basic'&&policy.programmerTiers.basic.length>0;
- const regularIds=new Set(useBasic?policy.programmerTiers.basic:policy.programmerTiers.standard);
- const listed=useBasic?policy.programmerTiers.basicReserve:policy.programmerTiers.standardReserve;
+ const tiers=policy.programmerTiers;
+ const level=taskLevel==='basic'&&tiers.basic.length>0?'basic':taskLevel==='delicate'&&tiers.delicate?.length?'delicate':'standard';
+ const regularIds=new Set(level==='basic'?tiers.basic:level==='delicate'?tiers.delicate!:tiers.standard);
+ const listed=level==='basic'?tiers.basicReserve:level==='delicate'?tiers.delicateReserve:tiers.standardReserve;
  const emergencyIds=listed?new Set(listed):regularIds;
  return {regular:chain.regular.filter(id=>regularIds.has(id)),emergency:chain.emergency.filter(id=>emergencyIds.has(id))};
 }

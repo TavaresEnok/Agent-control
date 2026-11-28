@@ -1,0 +1,48 @@
+import {z} from 'zod';
+import {Refusal} from './contracts.ts';
+import type {Effort} from './effort.ts';
+
+/** Names a combo slot may use as `@<name>`. Each installation maps them to one of its own accounts. */
+export const ACCOUNT_ROLE_NAMES=['reserva','claude','codex','gemini'] as const;
+export type AccountRoleName=typeof ACCOUNT_ROLE_NAMES[number];
+const plain=(value:string)=>value.trim()===value&&!/[\x00-\x1f\x7f]/.test(value);
+/** An account id or label (ac_accounts.label). */
+export const AccountName=z.string().min(1).max(100).refine(value=>plain(value)&&!value.startsWith('@'),'ACCOUNT_NAME_INVALID');
+/** What a combo slot or a cap key may name: an account id, a label, or `@<role>`. */
+export const AccountRef=z.string().min(1).max(100).refine(value=>plain(value)&&(!value.startsWith('@')||(ACCOUNT_ROLE_NAMES as readonly string[]).includes(value.slice(1))),'ACCOUNT_REF_INVALID');
+/** installation.json `accountRoles`: which account plays each role on this installation. */
+export const AccountRoles=z.object(Object.fromEntries(ACCOUNT_ROLE_NAMES.map(name=>[name,AccountName.optional()])) as Record<AccountRoleName,z.ZodOptional<typeof AccountName>>).strict();
+export type AccountRoles=z.infer<typeof AccountRoles>;
+const CapEffort=z.enum(['low','medium','high']);
+/** The most a combo may ask of one account: allowed models and the highest effort (low < medium < high). */
+export const AccountCap=z.object({models:z.array(z.string().min(1).max(100)).min(1).max(20).optional(),maxEffort:CapEffort.optional()}).strict()
+ .refine(cap=>cap.models!==undefined||cap.maxEffort!==undefined,'ACCOUNT_CAP_EMPTY');
+export type AccountCap=z.infer<typeof AccountCap>;
+/** installation.json `accountCaps`, keyed by account id, label or `@<role>`. */
+export const AccountCaps=z.record(AccountRef,AccountCap).refine(caps=>Object.keys(caps).length<=16,'ACCOUNT_CAPS_TOO_MANY');
+export type AccountCaps=z.infer<typeof AccountCaps>;
+/** The two installation settings that combos read. Both optional. */
+export type AccountSettings={accountRoles?:AccountRoles;accountCaps?:AccountCaps};
+
+const EFFORT_RANK:Record<Effort,number>={low:0,medium:1,high:2,xhigh:3,max:4};
+
+/** Refusal that names the account the owner has to fix. */
+export class ComboAccountRefusal extends Refusal{
+ constructor(code:string,readonly account:string,readonly detail?:string){super(code);}
+}
+
+/** The account a reference points at, after `@<role>` is looked up. Null when the alias has no mapping. */
+export function resolveAccountAlias(ref:string,settings:AccountSettings|undefined):string|null{
+ if(!ref.startsWith('@'))return ref;
+ return settings?.accountRoles?.[ref.slice(1) as AccountRoleName]??null;
+}
+
+/** Refuses a model or effort above the cap of the account `{id,label}`. Every cap key that names this account applies. */
+export function assertAccountCap(settings:AccountSettings|undefined,account:{id:string;label:string},model:string,effort:Effort){
+ for(const [key,cap] of Object.entries(settings?.accountCaps??{})){
+  const target=resolveAccountAlias(key,settings);
+  if(target!==account.id&&target!==account.label)continue;
+  if(cap.models&&!cap.models.includes(model))throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',account.label,`${model} ${effort}`);
+  if(cap.maxEffort&&EFFORT_RANK[effort]>EFFORT_RANK[cap.maxEffort])throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',account.label,`${model} ${effort}`);
+ }
+}

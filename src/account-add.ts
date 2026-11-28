@@ -5,6 +5,7 @@ import {join, resolve} from 'node:path';
 import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
 import {Capacity} from './capacity.ts';
+import {assertAccountCap} from './account-roles.ts';
 import {Refusal} from './contracts.ts';
 import {syncInstallationActivation, type Installation} from './installation.ts';
 import type {Ledger} from './ledger.ts';
@@ -178,6 +179,8 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
  const provider=Provider.parse(raw.provider);
  const label=z.string().trim().min(1).max(100).parse(raw.label);
  const root=config.accountHomesDirectory;if(!root)throw new Refusal('ACCOUNT_HOMES_NOT_CONFIGURED',403);
+ // The default profiles stay within the cap that installation.json sets for this label, before any login or ledger write.
+ for(const profile of ACCOUNT_ADD_ROLES[provider])assertAccountCap(config,{id:'',label},profile.model,'medium');
  // Claude logs in interactively and saves its own refresh token. The panel and other non-terminal callers cannot drive it.
  if(provider==='claude'&&!options.interactive)throw new Refusal('CLAUDE_LOGIN_TERMINAL_REQUIRED',409);
  options.signal?.throwIfAborted();
