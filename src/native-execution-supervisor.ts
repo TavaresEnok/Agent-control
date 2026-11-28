@@ -139,6 +139,8 @@ export class NativeExecutionSupervisor extends NativeExecutionTerminalWork{
    envSecrets=(input.moduleExam?[]:[...this.config.workerEnv,...this.config.toolsEnv]).flatMap(entry=>{const index=entry.indexOf('=');return index<0?[]:collectSecretValues({[entry.slice(0,index)]:entry.slice(index+1)});});
    examWorkflowEarly=(await this.ledger.pool.query('SELECT command FROM ac_intents WHERE id=$1',[input.intentId])).rows[0]?.command?.payload?.workflow;
    claudeExam=!synthetic&&readonlyExamIsolation(personal,examWorkflowEarly,input.role)&&this.config.provider==='claude';
+   // Only Claude runs an isolated exam (signed token, no login on disk). Any other provider would need a copy of its login.
+   if(!synthetic&&!input.moduleExam&&readonlyExamIsolation(personal,examWorkflowEarly,input.role)&&!claudeExam)throw new Refusal('EXAM_PROVIDER_UNSUPPORTED');
    if(!claudeExam){
     if(input.moduleExam&&this.config.provider==='grok'){
      // The Grok reviewer gets a read-only copy of the login and cannot refresh it: a login near expiry is stale here.

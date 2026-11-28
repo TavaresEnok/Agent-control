@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readlink, rm, symlink, unlink, writeFile} from 'node:fs/promises';
+import {chmod, lstat, mkdir, mkdtemp, open, readdir, rm, unlink, writeFile} from 'node:fs/promises';
 import {join, relative, sep} from 'node:path';
 import {CLAUDE_HOOKS_OFF_SETTINGS} from './claude-hardening.ts';
 
@@ -157,17 +157,6 @@ export function examWorkerEnv(base: readonly string[], exam: boolean): string[] 
   return [...base, 'AC_VERIFY_EXAM=1'];
 }
 
-/** Homes inside the writable login copy. They replace `/account`, never the source directory. */
-export function examLoginHomes(copyRoot: string): {claudeConfigDir: string; codexHome: string; grokHome: string} {
-  return {claudeConfigDir: copyRoot, codexHome: join(copyRoot, '.codex'), grokHome: copyRoot};
-}
-
-/** Credential and config files the exam CLIs read. Caches, sessions and logs are left behind. */
-const EXAM_LOGIN_FILES = [
-  '.credentials.json', '.claude.json', 'settings.json', '.claude/settings.json',
-  '.codex/auth.json', '.codex/config.toml', '.grok/auth.json', '.grok/config.toml',
-] as const;
-
 /**
  * Paths the exam must not read. A single leading slash in user settings anchors at CLAUDE_CONFIG_DIR,
  * so each path is also emitted with `//`, which Claude treats as absolute.
@@ -250,28 +239,6 @@ async function writeSettingsWithDeny(file: string, create: boolean): Promise<voi
 }
 
 /**
- * Copy credential and config files onto tmpfs. Regular files are new inodes.
- * Symlinks are recreated and not followed, so writing into the copy does not change the source.
- */
-export async function prepareExamLoginCopy(source: string, tmpRoot = '/tmp'): Promise<string> {
-  const rootInfo = await lstat(source);
-  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw Error('EXAM_LOGIN_SOURCE_INVALID');
-  const parent = await mkdtemp(join(tmpRoot, 'ac-exam-login-'));
-  const dest = join(parent, 'home');
-  await mkdir(dest, {mode: 0o700});
-  for (const relative of EXAM_LOGIN_FILES) await copyLoginFile(source, dest, relative);
-  await writeSettingsWithDeny(join(dest, 'settings.json'), true);
-  const claudeDir = join(dest, '.claude');
-  let claudeInfo;
-  try { claudeInfo = await lstat(claudeDir); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  if (claudeInfo?.isDirectory()) await writeSettingsWithDeny(join(claudeDir, 'settings.json'), false);
-  return dest;
-}
-
-/**
  * Credential-free home for a Claude exam worker. Contains only `.claude/settings.json` with read denies,
  * never `.credentials.json` or any account file.
  */
@@ -285,44 +252,3 @@ export async function prepareExamClaudeHome(tmpRoot = '/tmp'): Promise<string> {
   return home;
 }
 
-/** Copy one allowlisted path. A symlink is recreated at the first link and not followed. */
-async function copyLoginFile(sourceRoot: string, destRoot: string, relative: string): Promise<void> {
-  const parts = relative.split('/');
-  let fromDir = sourceRoot;
-  let toDir = destRoot;
-  for (let i = 0; i < parts.length; i += 1) {
-    const from = join(fromDir, parts[i]!);
-    const to = join(toDir, parts[i]!);
-    let info;
-    try { info = await lstat(from); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw error;
-    }
-    if (info.isSymbolicLink()) {
-      let existing;
-      try { existing = await lstat(to); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      if (!existing) await symlink(await readlink(from), to);
-      return;
-    }
-    const last = i === parts.length - 1;
-    if (last) {
-      if (!info.isFile()) return;
-      await copyFile(from, to, constants.COPYFILE_EXCL);
-      await chmod(to, info.mode & 0o777);
-      return;
-    }
-    if (!info.isDirectory()) return;
-    try { await mkdir(to, {mode: 0o700}); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const created = await lstat(to);
-      if (!created.isDirectory()) return;
-    }
-    fromDir = from;
-    toDir = to;
-  }
-}

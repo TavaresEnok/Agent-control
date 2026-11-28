@@ -9,7 +9,7 @@ import {pathToFileURL} from 'node:url';
 import {z} from 'zod';
 import {codexPersonalCommand,codexWorkerAssertsSubscriptionIdentity,runCodexExec} from './codex-personal.ts';
 import {HARDENED_CLAUDE_BIN,hardenedClaudeMode} from './claude-hardening.ts';
-import {EXAM_CLAUDE_WRAPPER_BIN,examCodexArgv,examLoginHomes,prepareExamClaudeHome,prepareExamLoginCopy} from './verify-exam-isolation.ts';
+import {EXAM_CLAUDE_WRAPPER_BIN,examCodexArgv,prepareExamClaudeHome} from './verify-exam-isolation.ts';
 import {initializeNativeWorkerEnvironment,readPrivateWorkerFile,readSignedWorkerLaunch,assertCodexSubscriptionIdentity,prepareNativeExternalAuth,readMountedCredentialSecrets} from './native-worker-security.ts';
 import {startToolForwarder,isPrivateToolAddress} from './native-tool-forwarder.ts';
 import {collectSecretValues,redactSecrets} from '../upstream/cezar/packages/cezar/dist/core/secret-redaction.js';
@@ -99,6 +99,8 @@ async function main(){
  let account:{secrets:string[];accessToken:string;accountId:string};
  // A non-exam Claude never runs bare: project and account hooks and project MCP servers stay off (src/claude-hardening.ts).
  let claudeBin=HARDENED_CLAUDE_BIN[hardenedClaudeMode(input.role)];
+ // The supervisor refuses an isolated exam on any other provider (EXAM_PROVIDER_UNSUPPORTED); a login is never copied for one.
+ if(verifyExam&&!claudeExam)throw Error('EXAM_PROVIDER_UNSUPPORTED');
  if(claudeExam){
   const prepared=await prepareClaudeExamWorkerEnv({oauthAccessToken:input.oauthAccessToken,credentialSnapshotTag:input.credentialSnapshotTag,execToken:token});
   account={secrets:prepared.secrets,accessToken:input.oauthAccessToken!,accountId:input.accountId};
@@ -111,13 +113,6 @@ async function main(){
   else{
    const home=await prepareNativeExternalAuth(account.secrets,token,input.credentialSnapshotTag);
    if(input.provider==='claude')process.env.CLAUDE_CONFIG_DIR='/account';else if(input.provider!=='grok')process.env.CODEX_HOME=home;
-  }
-  if(verifyExam){
-   const examLogin=await prepareExamLoginCopy('/account','/tmp');
-   const homes=examLoginHomes(examLogin);
-   process.env.CLAUDE_CONFIG_DIR=homes.claudeConfigDir;
-   process.env.CODEX_HOME=homes.codexHome;
-   process.env.HOME=homes.grokHome;
   }
  }
  const startedMs=Date.now();

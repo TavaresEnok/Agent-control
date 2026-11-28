@@ -29,7 +29,7 @@ Regras do registro pelo produtor:
 - Uma rodada só é escrita no registro quando tem pelo menos um temporário registrado. Execuções sem sobra não crescem o arquivo.
 - O exame de segurança fora do modo pessoal estático monta a própria pasta do snapshot no contêiner. Nele a marca de propriedade
   entraria na árvore examinada, então esse caso não é registrado.
-- Não são registrados: as pastas `ac-exam-login-*`/`ac-exam-claude-*` (vivem na tmpfs do contêiner worker, não no disco do host),
+- Não são registrados: as pastas `ac-exam-claude-*` (vivem na tmpfs do contêiner worker, não no disco do host),
   `ac-claude-renew-*`, `ac-ssh-control-*` e `ac-codex-external-*` (guardam credenciais, são curtas, pertencem a um único
   processo e já são removidas no `finally`). Registrar credenciais num inventário só aumentaria a superfície.
 

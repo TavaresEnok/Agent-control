@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import * as supervisor from '../src/native-execution-supervisor.ts';
 import {
   describeBind, examAccountMount, examClaudeArgv, examWorkerEnv,
-  installExamClaudeWrapper, prepareExamLoginCopy, stripExamHostileConfig,
+  installExamClaudeWrapper, prepareExamClaudeHome, stripExamHostileConfig,
 } from '../src/verify-exam-isolation.ts';
 
 const supervisorSource = readFileSync(new URL('../src/native-execution-supervisor.ts', import.meta.url), 'utf8');
@@ -117,8 +117,12 @@ if (!user || existsSync(settings)) {
     const baseEnv = ['PATH=/usr/local/bin:/usr/bin:/bin'];
     const workerEnv = examWorkerEnv(baseEnv, isolate);
     const verify = workerEnv.includes('AC_VERIFY_EXAM=1');
-    const login = verify ? await prepareExamLoginCopy(account, root) : account;
-    await writeFile(join(login, '.credentials.json'), Buffer.concat([await readFile(join(login, '.credentials.json')), Buffer.from([0x58])]));
+    // The exam home is new and empty of logins; writing into it never reaches the account. A non-exam run uses the account itself.
+    if (verify) {
+      const login = await prepareExamClaudeHome(root);
+      await assert.rejects(lstat(join(login, '.credentials.json')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+      await writeFile(join(login, '.credentials.json'), 'X');
+    }
     const mount = examAccountMount(account, isolate);
     const runnerArgv = ['--print', '--permission-mode', 'dontAsk', '--mcp-config', join(root, 'mcp.json'), '--model', 'claude-sonnet-5-5'];
     const bin = verify ? await installExamClaudeWrapper(root, fake) : fake;

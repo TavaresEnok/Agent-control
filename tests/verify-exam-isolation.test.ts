@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
-import {access, chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -9,8 +9,8 @@ import assert from 'node:assert/strict';
 import {codexPersonalCommand} from '../src/codex-personal.ts';
 import {grokProgrammerArgs} from '../src/grok-execution-adapter.ts';
 import {
-  describeBind, examAccountMount, examClaudeArgv, examClaudeWrapperSource, examCodexArgv, examLoginHomes, examWorkerEnv,
-  installExamClaudeWrapper, prepareExamLoginCopy, stripExamHostileConfig,
+  describeBind, examAccountMount, examClaudeArgv, examClaudeWrapperSource, examCodexArgv, examWorkerEnv,
+  installExamClaudeWrapper, prepareExamClaudeHome, stripExamHostileConfig,
 } from '../src/verify-exam-isolation.ts';
 
 async function run(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<number> {
@@ -138,101 +138,29 @@ test('a cópia do exame perde config hostil e não segue symlink', async () => {
 test('a origem da conta não muda e só o mount do exame é somente leitura', async () => {
   const source = await mkdtemp(join(tmpdir(), 'ac-exam-account-'));
   const tmpRoot = await mkdtemp(join(tmpdir(), 'ac-exam-tmp-'));
-  const sourceLink = await mkdtemp(join(tmpdir(), 'ac-exam-account-link-'));
   try {
     const credential = join(source, '.credentials.json');
     await writeFile(credential, '{"token":"exam-login"}\n', {mode: 0o600});
-    await mkdir(join(source, '.codex'), {mode: 0o700});
-    await writeFile(join(source, '.codex', 'auth.json'), '{"token":"exam-login"}\n', {mode: 0o600});
-    await writeFile(join(source, '.codex', 'config.toml'), 'model = "gpt-6.1-sol"\n', {mode: 0o600});
-    await mkdir(join(source, '.codex', 'sessions'), {mode: 0o700});
-    await writeFile(join(source, '.codex', 'sessions', 'chat.json'), '{"big":true}\n');
-    await mkdir(join(source, '.grok'), {mode: 0o700});
-    await writeFile(join(source, '.grok', 'auth.json'), '{"token":"grok"}\n', {mode: 0o600});
-    await writeFile(join(source, '.grok', 'config.toml'), 'model = "grok-4.6"\n', {mode: 0o600});
-    await mkdir(join(source, '.grok', 'sessions'), {mode: 0o700});
-    await writeFile(join(source, '.grok', 'sessions', 'chat.json'), '{"big":true}\n');
-    await writeFile(join(source, '.claude.json'), '{"user":"exam"}\n', {mode: 0o600});
-    await mkdir(join(source, '.claude'), {mode: 0o700});
-    await writeFile(join(source, '.claude', 'settings.json'), JSON.stringify({permissions: {deny: ['Bash(curl *)']}}), {mode: 0o644});
-    await mkdir(join(source, '.claude', 'cache'), {mode: 0o700});
-    await writeFile(join(source, '.claude', 'cache', 'blob.bin'), 'cache');
-    await mkdir(join(source, 'cache'), {mode: 0o700});
-    await writeFile(join(source, 'cache', 'blob.bin'), 'unrelated');
-    await writeFile(join(source, 'auth.json'), '{"token":"not-a-credential-path"}\n', {mode: 0o600});
-    await writeFile(join(source, 'settings.json'), JSON.stringify({
-      theme: 'dark',
-      permissions: {allow: ['Bash(npm test)'], deny: ['Read(./.env)']},
-    }), {mode: 0o644});
-    const outsideSettings = join(tmpRoot, 'linked-settings.json');
-    await writeFile(outsideSettings, JSON.stringify({theme: 'from-link', secret: 'keep-out'}));
-    await symlink(outsideSettings, join(sourceLink, 'settings.json'));
     const before = await readFile(credential);
-    const beforeIno = (await lstat(credential)).ino;
-    const copy = await prepareExamLoginCopy(source, tmpRoot);
-    const homes = examLoginHomes(copy);
-    assert.equal(homes.claudeConfigDir, copy);
-    assert.equal(homes.grokHome, copy);
-    assert.equal(homes.codexHome, join(copy, '.codex'));
-    const copiedPath = join(copy, '.credentials.json');
-    const copiedStat = await lstat(copiedPath);
-    assert.equal(copiedStat.isSymbolicLink(), false);
-    assert.notEqual(copiedStat.ino, beforeIno);
-    const copied = await readFile(copiedPath);
-    assert.deepEqual(copied, before);
-    await writeFile(copiedPath, Buffer.concat([copied, Buffer.from([0x58])]));
-    assert.deepEqual(await readFile(credential), before);
-    assert.deepEqual(await readFile(join(source, '.codex', 'auth.json')), Buffer.from('{"token":"exam-login"}\n'));
-    assert.equal(await readFile(join(copy, '.codex', 'auth.json'), 'utf8'), '{"token":"exam-login"}\n');
-    assert.equal(await readFile(join(copy, '.codex', 'config.toml'), 'utf8'), 'model = "gpt-6.1-sol"\n');
-    assert.equal(await readFile(join(copy, '.grok', 'auth.json'), 'utf8'), '{"token":"grok"}\n');
-    assert.equal(await readFile(join(copy, '.grok', 'config.toml'), 'utf8'), 'model = "grok-4.6"\n');
-    assert.equal(await readFile(join(copy, '.claude.json'), 'utf8'), '{"user":"exam"}\n');
-    for (const absent of [
-      join(copy, 'cache', 'blob.bin'), join(copy, 'cache'), join(copy, 'auth.json'),
-      join(copy, '.codex', 'sessions', 'chat.json'), join(copy, '.codex', 'sessions'),
-      join(copy, '.grok', 'sessions', 'chat.json'), join(copy, '.grok', 'sessions'),
-      join(copy, '.claude', 'cache', 'blob.bin'), join(copy, '.claude', 'cache'),
-    ]) await assert.rejects(lstat(absent), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-    const settingsStat = await lstat(join(copy, 'settings.json'));
+    // The Claude exam home is new and holds only the deny settings: no login file is ever copied into it.
+    const home = await prepareExamClaudeHome(tmpRoot);
+    assert.deepEqual(await readdir(home), ['.claude']);
+    assert.deepEqual(await readdir(join(home, '.claude')), ['settings.json']);
+    const settingsStat = await lstat(join(home, '.claude', 'settings.json'));
     assert.equal(settingsStat.isSymbolicLink(), false);
     assert.equal(settingsStat.mode & 0o777, 0o600);
-    const settings = JSON.parse(await readFile(join(copy, 'settings.json'), 'utf8')) as {
-      theme: string; permissions: {allow: string[]; deny: string[]};
-    };
-    assert.equal(settings.theme, 'dark');
-    assert.deepEqual(settings.permissions.allow, ['Bash(npm test)']);
-    assert.ok(settings.permissions.deny.includes('Read(./.env)'));
-    const claudeSettingsStat = await lstat(join(copy, '.claude', 'settings.json'));
-    assert.equal(claudeSettingsStat.isSymbolicLink(), false);
-    assert.equal(claudeSettingsStat.mode & 0o777, 0o600);
-    const claudeSettings = JSON.parse(await readFile(join(copy, '.claude', 'settings.json'), 'utf8')) as {permissions: {deny: string[]}};
-    assert.ok(claudeSettings.permissions.deny.includes('Bash(curl *)'));
-    for (const deny of [settings.permissions.deny, claudeSettings.permissions.deny]) {
-      for (const path of [
-        '/account/.credentials.json', '/tmp/ac-exam-login-*', '/tmp/ac-exam-login-*/**',
-        '/proc/self/environ', '/runner', '/runner/**',
-        '/proc/**', '/account/**', '/input/**', '/account/.claude.json',
-      ]) {
-        for (const tool of ['Read', 'Grep', 'Glob']) {
-          assert.ok(deny.includes(`${tool}(${path})`), `${tool}(${path})`);
-          assert.ok(deny.includes(`${tool}(/${path})`), `${tool}(/${path})`);
-        }
+    const settings = JSON.parse(await readFile(join(home, '.claude', 'settings.json'), 'utf8')) as {permissions: {deny: string[]}};
+    for (const path of [
+      '/account/.credentials.json', '/tmp/ac-exam-claude-*', '/tmp/ac-exam-claude-*/**',
+      '/proc/self/environ', '/runner', '/runner/**',
+      '/proc/**', '/account/**', '/input/**', '/account/.claude.json',
+    ]) {
+      for (const tool of ['Read', 'Grep', 'Glob']) {
+        assert.ok(settings.permissions.deny.includes(`${tool}(${path})`), `${tool}(${path})`);
+        assert.ok(settings.permissions.deny.includes(`${tool}(/${path})`), `${tool}(/${path})`);
       }
     }
-    await assert.rejects(lstat(join(copy, 'codex-container-sandbox-limit.txt')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-    const linkedCopy = await prepareExamLoginCopy(sourceLink, tmpRoot);
-    const linkedPath = join(linkedCopy, 'settings.json');
-    const linkedStat = await lstat(linkedPath);
-    assert.equal(linkedStat.isSymbolicLink(), false);
-    assert.equal(linkedStat.mode & 0o777, 0o600);
-    const linkedText = await readFile(linkedPath, 'utf8');
-    assert.equal(linkedText.includes('from-link'), false);
-    assert.equal(linkedText.includes('keep-out'), false);
-    assert.equal(await readFile(outsideSettings, 'utf8'), JSON.stringify({theme: 'from-link', secret: 'keep-out'}));
-    const linked = JSON.parse(linkedText) as {permissions: {deny: string[]}};
-    assert.ok(linked.permissions.deny.includes('Read(/account/.credentials.json)'));
-    assert.ok(linked.permissions.deny.includes('Read(//account/.credentials.json)'));
+    assert.deepEqual(await readFile(credential), before);
     const exam = examAccountMount(source, true);
     assert.equal(exam.writable, false);
     assert.equal(exam.destination, '/account');
@@ -244,9 +172,16 @@ test('a origem da conta não muda e só o mount do exame é somente leitura', as
     assert.deepEqual(examWorkerEnv(['PATH=/usr/local/bin:/usr/bin:/bin'], true), ['PATH=/usr/local/bin:/usr/bin:/bin', 'AC_VERIFY_EXAM=1']);
   } finally {
     await rm(source, {recursive: true, force: true});
-    await rm(sourceLink, {recursive: true, force: true});
     await rm(tmpRoot, {recursive: true, force: true});
   }
+});
+
+test('o exame isolado só roda em Claude: outro provedor é recusado no supervisor e no worker, sem cópia de login', () => {
+  const supervisorSource = readFileSync(new URL('../src/native-execution-supervisor.ts', import.meta.url), 'utf8');
+  const workerSource = readFileSync(new URL('../src/native-execution-worker.ts', import.meta.url), 'utf8');
+  assert.match(supervisorSource, /if\(!synthetic&&!input\.moduleExam&&readonlyExamIsolation\(personal,examWorkflowEarly,input\.role\)&&!claudeExam\)throw new Refusal\('EXAM_PROVIDER_UNSUPPORTED'\);/);
+  assert.match(workerSource, /if\(verifyExam&&!claudeExam\)throw Error\('EXAM_PROVIDER_UNSUPPORTED'\);/);
+  assert.doesNotMatch(workerSource, /prepareExamLoginCopy|examLoginHomes/);
 });
 
 test('o argv do Codex e do Grok no exame não aponta config de projeto', () => {
