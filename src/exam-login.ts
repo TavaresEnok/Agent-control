@@ -320,7 +320,17 @@ export async function prepareClaudeExamAccessToken(input: {
     const hasAccess = Boolean(afterOauth && nonEmpty(afterOauth.accessToken));
     const hasRefresh = Boolean(afterOauth && nonEmpty(afterOauth.refreshToken));
     const accessChanged = hasAccess && afterOauth!.accessToken !== originalAccessToken;
+    const refreshChanged = hasRefresh && afterOauth!.refreshToken !== oauth.refreshToken;
+    // The CLI refreshed: the original refresh token may already be rotated away on the provider.
+    // Restoring the old file would lose the login, so the new file stays and only this exam is refused.
+    const rotated = hasAccess && hasRefresh && (accessChanged || refreshChanged);
 
+    if (rotated && (!expiresGood || !accessChanged)) {
+      try {
+        await normalizeAccountCredential(input.accountDir);
+      } catch { /* the CLI's file is kept as written */ }
+      throw new Refusal('EXAM_LOGIN_STALE', 409);
+    }
     if (!hasAccess || !hasRefresh || !expiresGood || !accessChanged) {
       await input.hooks?.beforeRestore?.();
       let restoreText: string | undefined;

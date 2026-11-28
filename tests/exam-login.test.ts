@@ -206,7 +206,7 @@ test('renovador que falha com o mesmo refreshToken restaura o expiresAt original
   }
 });
 
-test('renovador que gira refreshToken mas deixa expiresAt insuficiente restaura o documento original e recusa com EXAM_LOGIN_STALE', async () => {
+test('renovador que gira refreshToken mas deixa expiresAt insuficiente mantém o login novo e só recusa o exame com EXAM_LOGIN_STALE', async () => {
   const now = Date.now();
   const original = document({expiresAt: now - 10_000, access: 'fixture-access-0', refresh: 'fixture-refresh-0'});
   const {dir, file} = await loginFile(original);
@@ -227,7 +227,10 @@ test('renovador que gira refreshToken mas deixa expiresAt insuficiente restaura 
       }),
       (error: unknown) => error instanceof Refusal && error.code === 'EXAM_LOGIN_STALE',
     );
-    assert.equal(await readFile(file, 'utf8'), original);
+    // The original refresh token may already be invalid on the provider: the rotated login is the one that must survive.
+    const kept = JSON.parse(await readFile(file, 'utf8')) as {claudeAiOauth: {accessToken: string; refreshToken: string}};
+    assert.equal(kept.claudeAiOauth.accessToken, 'fixture-access-short');
+    assert.equal(kept.claudeAiOauth.refreshToken, 'fixture-refresh-rotated-short');
     assert.equal((await lstat(file)).mode & 0o777, 0o600);
   } finally {
     await rm(dir, {recursive: true, force: true});
