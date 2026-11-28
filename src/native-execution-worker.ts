@@ -9,7 +9,7 @@ import {pathToFileURL} from 'node:url';
 import {z} from 'zod';
 import {codexPersonalCommand,codexWorkerAssertsSubscriptionIdentity,runCodexExec} from './codex-personal.ts';
 import {HARDENED_CLAUDE_BIN,hardenedClaudeMode} from './claude-hardening.ts';
-import {EXAM_CLAUDE_WRAPPER_BIN,examCodexArgv,prepareExamClaudeHome} from './verify-exam-isolation.ts';
+import {EXAM_CLAUDE_WRAPPER_BIN,prepareExamClaudeHome} from './verify-exam-isolation.ts';
 import {initializeNativeWorkerEnvironment,readPrivateWorkerFile,readSignedWorkerLaunch,assertCodexSubscriptionIdentity,prepareNativeExternalAuth,readMountedCredentialSecrets} from './native-worker-security.ts';
 import {startToolForwarder,isPrivateToolAddress} from './native-tool-forwarder.ts';
 import {collectSecretValues,redactSecrets} from '../upstream/cezar/packages/cezar/dist/core/secret-redaction.js';
@@ -131,7 +131,8 @@ async function main(){
    return {result:await adapter.run(request,async()=>{if(abort.signal.aborted)throw Error('WORKER_STOPPED');},abort.signal,[...account.secrets,...collectSecretValues(process.env)]),failure:null};
   }else if(input.provider==='codex'){
    const command=codexPersonalCommand({role:input.role,model:input.model,effort:input.effort,prompt:input.task,outputSchema:input.outputSchema});
-   const args=verifyExam?examCodexArgv(command.args):command.args;
+   // An isolated exam never reaches Codex (EXAM_PROVIDER_UNSUPPORTED above).
+   const args=command.args;
    const ran=await runCodexExec({args,timeoutMs:input.timeoutMs,signal:abort.signal,cwd:args.includes('-C')?String(args[args.indexOf('-C')+1]):'/work',kind:'execution',json:input.role!=='programmer'});
    const output=redactSecrets(ran.output,[...account.secrets,...collectSecretValues(process.env)]);
    if(ran.failureCode)return {result:{output:'',tokensUsed:null,usageWindows:ran.usageWindows,nativeSessionId:null},failure:ran.failureCode};

@@ -9,8 +9,8 @@ if(!installation){
  console.log(`Uso: npm run personal:setup -- <instalação.json>
 O arquivo precisa existir, com mode 0600, activation "personal" e databaseUrl.
 Depois deste comando: adicione as contas com
-  npm run gateway -- account-add <instalação.json> codex "Codex"
-  npm run gateway -- account-add <instalação.json> claude "Claude"`);
+  npm run gateway -- account-add <instalação.json> claude "Claude"   (num terminal: o login do Claude é interativo)
+  npm run gateway -- account-add <instalação.json> codex "Codex"     (revisor dos combos prontos)`);
  process.exit(0);
 }
 const raw=JSON.parse(await readFile(installation,'utf8'));

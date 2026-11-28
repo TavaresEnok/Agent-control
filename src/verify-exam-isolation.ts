@@ -120,27 +120,6 @@ export async function installExamClaudeWrapper(directory: string, realBin: strin
   return file;
 }
 
-const PROJECT_CODEX_CONFIG = /(?:^|\/)\.codex\/config\.toml$/i;
-
-/**
- * Exam Codex argv. This repository documents `-c key=value`, `--sandbox` and `-C` for `codex exec`,
- * and no flag that disables a project config. Do not add one. Drop only arguments that name `.codex/config.toml`.
- */
-export function examCodexArgv(args: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    const next = args[i + 1];
-    if (arg === '--config' && next !== undefined && PROJECT_CODEX_CONFIG.test(next)) {
-      i += 1;
-      continue;
-    }
-    if (PROJECT_CODEX_CONFIG.test(arg)) continue;
-    out.push(arg);
-  }
-  return out;
-}
-
 export function examAccountMount(source: string, exam: boolean): {source: string; destination: '/account'; writable: boolean} {
   return {source, destination: '/account', writable: !exam};
 }

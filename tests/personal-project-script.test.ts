@@ -66,7 +66,8 @@ test('native-setup answering account_required stops with exit 1 before connectin
  assert.equal(result.status,1);
  assert.doesNotMatch(steps,/personal-connect|--auth-file/);
  assert.match(result.stdout,/account-add .* claude Claude/);
- assert.doesNotMatch(result.stdout,/codex|import-logins/i);
+ assert.match(result.stdout,/account-add .* codex Codex/);
+ assert.doesNotMatch(result.stdout,/import-logins/i);
 });
 test('--import-logins is refused before anything runs',async()=>{
  const {result,steps}=await runScript(connected,{extra:['--import-logins']});

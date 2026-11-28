@@ -6,10 +6,9 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {codexPersonalCommand} from '../src/codex-personal.ts';
 import {grokProgrammerArgs} from '../src/grok-execution-adapter.ts';
 import {
-  describeBind, examAccountMount, examClaudeArgv, examClaudeWrapperSource, examCodexArgv, examWorkerEnv,
+  describeBind, examAccountMount, examClaudeArgv, examClaudeWrapperSource, examWorkerEnv,
   installExamClaudeWrapper, prepareExamClaudeHome, stripExamHostileConfig,
 } from '../src/verify-exam-isolation.ts';
 
@@ -181,18 +180,10 @@ test('o exame isolado só roda em Claude: outro provedor é recusado no supervis
   const workerSource = readFileSync(new URL('../src/native-execution-worker.ts', import.meta.url), 'utf8');
   assert.match(supervisorSource, /if\(!synthetic&&!input\.moduleExam&&readonlyExamIsolation\(personal,examWorkflowEarly,input\.role\)&&!claudeExam\)throw new Refusal\('EXAM_PROVIDER_UNSUPPORTED'\);/);
   assert.match(workerSource, /if\(verifyExam&&!claudeExam\)throw Error\('EXAM_PROVIDER_UNSUPPORTED'\);/);
-  assert.doesNotMatch(workerSource, /prepareExamLoginCopy|examLoginHomes/);
+  assert.doesNotMatch(workerSource, /prepareExamLoginCopy|examLoginHomes|examCodexArgv/);
 });
 
-test('o argv do Codex e do Grok no exame não aponta config de projeto', () => {
-  const command = codexPersonalCommand({role: 'specialist', model: 'gpt-6.1-sol', effort: 'high', prompt: 'examine the tree', outputSchema: {type: 'object'}});
-  const poisoned = [...command.args, '--config', '/work/.codex/config.toml', '/repo/.codex/config.toml'];
-  const args = examCodexArgv(poisoned);
-  assert.deepEqual(args, command.args);
-  assert.equal(args.some(arg => /config\.toml/i.test(arg) || /(?:^|\/)\.codex(?:\/|$)/i.test(arg)), false);
-  assert.ok(args.includes('-c'));
-  assert.equal(args[args.indexOf('-C') + 1], '/planning');
-  assert.equal(args[args.indexOf('--sandbox') + 1], 'danger-full-access');
+test('o argv do Grok no exame não aponta config de projeto', () => {
   const savedExam = process.env.AC_VERIFY_EXAM;
   delete process.env.AC_VERIFY_EXAM;
   try {

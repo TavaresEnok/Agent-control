@@ -95,8 +95,9 @@ run('node',['scripts/personal-setup.mjs',installation],images);
 const gateway=(...a)=>['--import','tsx','src/server-main.ts',...a];
 const registered=JSON.parse(capture('node',gateway('native-setup',installation),images).replace(/^[^{]*/,'')||'{}');
 const accountsMissing=()=>{
- say('falta registrar a conta Claude. Rode num terminal do servidor e conclua o login que o claude abre:');
+ say('faltam contas. Rode num terminal do servidor e conclua cada login (o Claude abre o login dele; o Codex mostra URL e código):');
  console.log(`  npm run gateway -- account-add ${installation} claude Claude`);
+ console.log(`  npm run gateway -- account-add ${installation} codex Codex     (revisor dos combos prontos)`);
  say('depois rode este mesmo comando de novo. A conversa do projeto ainda não foi criada.');
  process.exit(1);
 };
