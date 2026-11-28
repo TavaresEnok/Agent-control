@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import test from 'node:test';
 import {fileVerdict,listTestFiles,planSelection,selectTests,selectionReport,tapSummary,unknownOnlyNames} from '../scripts/test-ci-selection.mjs';
 // @ts-expect-error script em JavaScript puro
-import {leakDiff,leakLocations,leakSnapshot} from '../scripts/test-ci.mjs';
+import {foreignGitChange,leakDiff,leakLocations,leakSnapshot} from '../scripts/test-ci.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const cleanEnv=()=>{const env={...process.env};delete env.AC_CI_ONLY;delete env.AC_CI_INCLUDE_HOST;return env;};
@@ -191,5 +191,41 @@ test('the runner fails when a test file leaves residue and names the file; AC_CI
     const clean=run();
     assert.equal(clean.status,0,clean.stdout+clean.stderr);
     assert.doesNotMatch(clean.stderr,/sujo\.test\.ts:/);
+  }finally{rmSync(sandbox,{recursive:true,force:true});}
+});
+
+test('na guarda, a mudança no checkout que o teste não fez vira aviso; a gravação do teste continua reprovando',()=>{
+  const dirtyAtStart=new Set(['src/editando.ts']);
+  assert.equal(foreignGitChange('git src/editando.ts',{dirtyAtStart,source:"writeFileSync('src/editando.ts','x')"}),true,'sujo antes da suíte');
+  assert.equal(foreignGitChange('git docs/ESTADO.md',{dirtyAtStart,source:"import test from 'node:test';"}),true,'doc que o teste nem cita');
+  assert.equal(foreignGitChange('git README.md',{dirtyAtStart,source:''}),true);
+  assert.equal(foreignGitChange('git docs/ESTADO.md',{dirtyAtStart,source:"readFileSync('docs/ESTADO.md')"}),false,'o teste cita o arquivo');
+  assert.equal(foreignGitChange('git docs/validation/evidence/CHECKS.jsonl',{dirtyAtStart,source:''}),false,'scripts gravam ali');
+  assert.equal(foreignGitChange('git src/limpo.ts',{dirtyAtStart,source:''}),false,'arquivo versionado fora da documentação');
+  assert.equal(foreignGitChange('tmp /tmp/ac-x',{dirtyAtStart,source:''}),false);
+
+  const sandbox=mkdtempSync(join(tmpdir(),'ac-ci-guard-edit-'));
+  try{
+    mkdirSync(join(sandbox,'scripts'));mkdirSync(join(sandbox,'tests'));mkdirSync(join(sandbox,'docs'));
+    for(const file of ['test-ci.mjs','test-ci-selection.mjs'])copyFileSync(join(root,'scripts',file),join(sandbox,'scripts',file));
+    symlinkSync(join(root,'node_modules'),join(sandbox,'node_modules'));
+    writeFileSync(join(sandbox,'.gitignore'),'node_modules\nbase\ntmp\nrefs\n');
+    writeFileSync(join(sandbox,'scripts','test-ci-classification.json'),JSON.stringify({executar:['editor.test.ts'],laboratorio:{},excluido:{}}));
+    // O teste faz o papel de quem edita o checkout durante a suíte: o nome do doc não aparece no fonte.
+    writeFileSync(join(sandbox,'tests','editor.test.ts'),"import test from 'node:test';import {writeFileSync} from 'node:fs';"+
+      "test('editor',()=>{writeFileSync(['docs','EST'+'ADO.md'].join('/'),'editado');writeFileSync('em-edicao.txt','de novo');});\n");
+    writeFileSync(join(sandbox,'docs','ESTADO.md'),'original');writeFileSync(join(sandbox,'em-edicao.txt'),'original');
+    const git=(...args:string[])=>spawnSync('git',['-C',sandbox,...args],{encoding:'utf8'});
+    git('init','-q');git('add','.');git('-c','user.name=t','-c','user.email=t@example.invalid','commit','-qm','base');
+    writeFileSync(join(sandbox,'em-edicao.txt'),'sujo antes');
+    mkdirSync(join(sandbox,'tmp'));mkdirSync(join(sandbox,'base'));
+    const env:Record<string,string|undefined>={...cleanEnv(),AC_TEST_DATABASE_URL:'postgresql://unused@127.0.0.1:1/ac_unused',
+      AC_DOCKER_REFS_DIR:join(sandbox,'refs'),AC_CI_LEAK_TMP_DIRS:join(sandbox,'tmp'),TMPDIR:join(sandbox,'base')};
+    delete env.NODE_TEST_CONTEXT;
+    const run=spawnSync(process.execPath,[join(sandbox,'scripts','test-ci.mjs')],{cwd:sandbox,encoding:'utf8',env});
+    assert.equal(run.status,0,run.stdout+run.stderr);
+    assert.match(run.stdout,/AVISO arquivos versionados mudaram[^]*editor\.test\.ts: git docs\/ESTADO\.md/);
+    assert.match(run.stdout,/editor\.test\.ts: git em-edicao\.txt/);
+    assert.doesNotMatch(run.stderr,/deixou resíduos/);
   }finally{rmSync(sandbox,{recursive:true,force:true});}
 });

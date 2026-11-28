@@ -4,7 +4,7 @@
 // Laboratory files drive Docker or SSH and belong to their own compose profiles.
 import {spawn,spawnSync} from 'node:child_process';
 import pg from 'pg';
-import {lstatSync,readdirSync} from 'node:fs';
+import {lstatSync,readFileSync,readdirSync} from 'node:fs';
 import {mkdir,mkdtemp,rm,symlink,writeFile} from 'node:fs/promises';
 import {homedir,tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -122,6 +122,23 @@ export function leakSnapshot(locations){
 export function leakDiff(before,after){
   return [...after].filter(([key,state])=>before.get(key)!==state).map(([key])=>key).sort();
 }
+/**
+ * Mudança no checkout que o arquivo de teste não fez com certeza: o caminho já estava sujo quando a suíte começou,
+ * ou é documentação viva (docs/ ou um .md da raiz, fora de docs/validation/evidence, onde scripts gravam) que o
+ * fonte do teste nem cita pelo nome. É o caso de quem edita o checkout durante a suíte. Vira aviso, não reprova;
+ * um teste que grava qualquer outro arquivo versionado, ou um arquivo limpo no início, continua reprovando.
+ */
+export function foreignGitChange(item,{dirtyAtStart,source}){
+  if(!item.startsWith('git '))return false;
+  const path=item.slice(4);
+  if(dirtyAtStart.has(path))return true;
+  const documentation=(path.startsWith('docs/')||/^[^/]+\.md$/u.test(path))&&!path.startsWith('docs/validation/evidence/');
+  return documentation&&!source.includes(path.split('/').at(-1));
+}
+export function foreignGitReport(leaks){
+  return ['AVISO arquivos versionados mudaram durante estes arquivos, mas já estavam sujos no início ou são documentação que o teste não cita; provavelmente foram editados à mão:',
+    ...leaks.map(({file,item})=>`  ${file}: ${item}`)].join('\n');
+}
 export function leakReport(leaks){
   return ['A suíte deixou resíduos (cada teste deve apagar o que cria; AC_CI_LEAK_GUARD=0 desliga a guarda só para depuração):',
     ...leaks.map(({file,item})=>`  ${file}: ${item}`)].join('\n');
@@ -179,13 +196,16 @@ async function main(){
   const locations=leakLocations(root);
   if(logDir)locations.ignored.push(logDir);
   const leaks=[],sandboxes=[];
+  // O que já estava sujo antes do primeiro arquivo não é de nenhum teste.
+  const dirtyAtStart=guard?new Set(gitChanges(locations.root,locations.ignored).keys()):new Set();
   for(const name of included){
     const before=guard?leakSnapshot(locations):null;
     const sandbox=guard?await fileSandbox(tmpdir()):null;
     if(sandbox)sandboxes.push(sandbox);
     const started=Date.now(),result=await runFile(name,sandbox);
     if(guard){
-      for(const item of leakDiff(before,leakSnapshot(locations)))leaks.push({file:name,item});
+      const source=readFileSync(join(root,'tests',name),'utf8');
+      for(const item of leakDiff(before,leakSnapshot(locations)))leaks.push({file:name,item,foreign:foreignGitChange(item,{dirtyAtStart,source})});
       for(const item of sandboxLeftovers(sandbox))leaks.push({file:name,item});
     }
     const status=fileVerdict(result),summary=tapSummary(result.output);
@@ -211,8 +231,10 @@ async function main(){
     for(const sandbox of sandboxes)for(const directory of [sandbox.tmp,sandbox.refs])await rm(directory,{recursive:true,force:true});
   }
   const shared=left.filter(({item})=>sharedLeak(item)&&!sandboxes.some(sandbox=>item.includes(sandbox.tmp+'/')||item.includes(sandbox.refs+'/')));
-  const own=left.filter(leak=>!shared.includes(leak));
+  const foreign=left.filter(leak=>leak.foreign&&!shared.includes(leak));
+  const own=left.filter(leak=>!shared.includes(leak)&&!foreign.includes(leak));
   if(shared.length)console.log(sharedLeakReport(shared));
+  if(foreign.length)console.log(foreignGitReport(foreign));
   if(own.length)console.error(leakReport(own));
   process.exitCode=failures.length||own.length?1:0;
 }
