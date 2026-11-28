@@ -314,7 +314,7 @@ test('a gateway stopped with exit 78 gets the personal:update notice and is neve
  const units:string[]=[];
  try{
   const run=()=>runPersonalWatch([env.file],{...quiet,probe:async()=>false,gatewayUnit:async unit=>{units.push(unit);return {activeState:'failed',exitStatus:78};},
-   restartGateway:async unit=>{restarts.push(unit);},notify:async(_dir,body)=>{sent.push(body);}});
+   migrations:async()=>'MIGRATIONS_PENDING',restartGateway:async unit=>{restarts.push(unit);},notify:async(_dir,body)=>{sent.push(body);}});
   assert.equal(await run(),'watch gateway=down failures=1 images=ok notice=migrations');
   assert.deepEqual(sent,[migrationsNotice(env.file)]);
   assert.match(sent[0]!,new RegExp(`rode npm run personal:update -- ${env.file.replace(/[.*+?^${}()|[\]\\/]/g,'\\$&')}$`,'i'));
@@ -454,10 +454,18 @@ test('a gateway systemd gave up on is restarted at most every 15 minutes, never 
   assert.equal(await run(),'watch gateway=down failures=4 images=ok restart=waiting');
   migrations=async()=>'MIGRATIONS_PENDING';
   assert.equal(await run(),'watch gateway=down failures=5 images=ok restart=skipped notice=migrations');
-  // Exit 78 and a unit stopped on purpose are left alone.
-  migrations=async()=>null;now+=GATEWAY_RESTART_EVERY_MS;
+  // Exit 78 with the schema still pending and a unit stopped on purpose are left alone.
+  now+=GATEWAY_RESTART_EVERY_MS;
   for(const state of [stopped(78),stopped(1,'inactive')]){unit=state;await run();}
   assert.equal(restarts.length,2);
+  assert.equal(sent.filter(body=>body===migrationsNotice(env.file)).length,1);
+  // The owner applied the migrations by hand (initialize): exit 78 with nothing pending is recovered, without the notice.
+  migrations=async()=>null;unit=stopped(78);
+  assert.equal(await run(),'watch gateway=down failures=8 images=ok restart=done');
+  assert.equal(restarts.length,3);
+  now+=60_000;
+  assert.equal(await run(),'watch gateway=down failures=9 images=ok');
+  assert.equal(restarts.length,3);
   assert.equal(sent.filter(body=>body===migrationsNotice(env.file)).length,1);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });

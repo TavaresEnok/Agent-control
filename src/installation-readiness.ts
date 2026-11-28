@@ -86,7 +86,7 @@ export async function assertInstallationMigrations(ledger:Ledger){
 /** Exit status for a refusal code: 78 (EX_CONFIG) for a schema that does not match the code, 1 otherwise. */
 export const MIGRATION_EXIT_STATUS=78;
 export function migrationExitCode(code:string){return /^MIGRATIONS?_/.test(code)?MIGRATION_EXIT_STATUS:1;}
-export const migrationsPendingText='Há migrações pendentes. Faça um backup com npm run personal:backup -- <instalação.json> /caminho/vazio e depois execute node --import tsx src/server-main.ts initialize <instalação.json>.';
+export const migrationsPendingText='Há migrações pendentes. Rode npm run personal:update -- <instalação.json>: ela faz o backup, aplica as migrações e reinicia o gateway.';
 
 function filesystemStatus(fn:()=>Promise<boolean>):Promise<Status>{return timed(fn()).then(ok=>ok?'ok':'blocked',error=>{
  const code=(error as NodeJS.ErrnoException).code;

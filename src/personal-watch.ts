@@ -284,7 +284,8 @@ export async function defaultSpace(config:Installation,installationFile:string,n
 }
 
 /** One check. Two health failures notify; recovery notifies once. At most one image rebuild per hour.
- * A gateway stopped on exit 78 or a schema that does not match the code is reported, never restarted.
+ * A gateway stopped on exit 78 or a schema that does not match the code is reported, never restarted; once the schema
+ * matches again (migrations applied by hand), a gateway left failed on exit 78 is recovered like any other.
  * Retention has its own hourly timer; the watch runs it only when the last measurement puts the AC over its budget. */
 export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
  const [installationArg]=argv;
@@ -328,13 +329,20 @@ export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
  }else{
   state.consecutiveFailures+=1;
   if(state.consecutiveFailures>=2&&!state.downNotified)healthNotice=gatewayDownNotice;
-  // systemd does not restart exit 78 (RestartPreventExitStatus); only personal:update fixes the schema.
+  // systemd does not restart exit 78 (RestartPreventExitStatus): the schema must be fixed first.
   let unitState:GatewayUnitState|null=null;
   try{unitState=await (deps.gatewayUnit??defaultGatewayUnit)(unit);}catch{/* unknown, like a running unit */}
   const stopped=unitState!==null&&['failed','inactive'].includes(unitState.activeState);
-  if(stopped&&unitState!.exitStatus===MIGRATION_EXIT_STATUS){health.push(migrationNotice());migrationWarned=true;}
+  let schemaFixed=false;
+  if(stopped&&unitState!.exitStatus===MIGRATION_EXIT_STATUS){
+   // The owner may have applied the migrations by hand (initialize): with nothing pending the gateway is recovered below.
+   let pending:string|null|undefined;
+   try{pending=await (deps.migrations??defaultMigrations)(config);}catch{pending=undefined;/* database unreachable: still reported */}
+   schemaFixed=pending===null;
+   if(!schemaFixed){health.push(migrationNotice());migrationWarned=true;}
+  }
   // Any other failure that made systemd give up (StartLimitBurst) is retried here, spaced out. An inactive unit was stopped on purpose.
-  else if(unitState?.activeState==='failed'&&due(state.lastGatewayRestartAt,now,GATEWAY_RESTART_EVERY_MS))recover=true;
+  if((schemaFixed||!migrationWarned)&&unitState?.activeState==='failed'&&due(state.lastGatewayRestartAt,now,GATEWAY_RESTART_EVERY_MS))recover=true;
  }
  if(healthNotice===gatewayDownNotice)state.downNotified=true;
  if(healthNotice===gatewayUpNotice)state.downNotified=false;
