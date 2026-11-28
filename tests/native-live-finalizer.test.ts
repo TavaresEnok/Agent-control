@@ -15,7 +15,7 @@ import {isolatedDatabase} from './fixtures/isolated-database.ts';
 for(const namespace of ['same','different','legacy','otherboot','controllercrash','rubycrash','rubywriting'] as const)test(`native finalizer remains conservative with ${namespace} process identity`, {timeout:60000},async()=>{
  const baseUrl=process.env.AC_TEST_DATABASE_URL;if(!baseUrl)throw Error('ISOLATED_DATABASE_REQUIRED');
  const fixture=await isolatedDatabase(baseUrl,'livefinalizer'),db=new Ledger(fixture.url),area=await mkdtemp(join(tmpdir(),'ac-finalizer-live-'));
- let child:ChildProcess|undefined,orphanPid:number|undefined,orphanStart:string|undefined;
+ let child:ChildProcess|undefined,orphanPid:number|undefined,orphanStart:string|undefined,rubyPid:number|undefined;
  try{
   await db.migrate();const project=randomUUID(),principal='live-finalizer-'+randomUUID(),account=randomUUID(),profile=randomUUID();
   const repo=join(area,'repo'),spool=join(area,'spool'),accounts=join(area,'accounts');for(const p of [spool,accounts])await mkdir(p,{mode:0o700});
@@ -66,6 +66,7 @@ for(const namespace of ['same','different','legacy','otherboot','controllercrash
    if(!orphanPid)throw Error('SYNTHETIC_FINALIZER_PID_MISSING');
   }
   const finalizerPid=orphanPid??child.pid;
+  if(namespace==='rubycrash'||namespace==='rubywriting')rubyPid=finalizerPid;
   const proc=await readFile(`/proc/${finalizerPid}/stat`,'utf8'),startTime=proc.slice(proc.lastIndexOf(')')+2).split(' ')[19];
   if(orphanPid)orphanStart=startTime;
   if(namespace==='rubywriting'){
@@ -134,6 +135,8 @@ for(const namespace of ['same','different','legacy','otherboot','controllercrash
  }finally{
   if(orphanPid&&orphanStart)try{const stat=await readFile(`/proc/${orphanPid}/stat`,'utf8');if(stat.slice(stat.lastIndexOf(')')+2).split(' ')[19]===orphanStart)process.kill(-orphanPid,'SIGKILL');}catch{}
   if(child?.pid&&child.exitCode===null&&child.signalCode===null)try{if(namespace==='controllercrash'||namespace==='rubycrash'||namespace==='rubywriting')child.kill('SIGKILL');else process.kill(-child.pid,'SIGKILL');}catch{}
+  // O Ruby morto por SIGKILL não roda o ensure do Dir.mktmpdir: o teste recolhe o diretório dele (ac-safe-git-<data>-<pid>-*).
+  if(rubyPid)for(const name of await readdir(tmpdir()))if(new RegExp(`^ac-safe-git-\\d{8}-${rubyPid}-`).test(name))await rm(join(tmpdir(),name),{recursive:true,force:true});
   await db.close();await fixture.close();await rm(area,{recursive:true,force:true});
  }
 });
