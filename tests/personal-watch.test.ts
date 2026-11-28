@@ -7,7 +7,7 @@ import {test} from 'node:test';
 import {Refusal} from '../src/contracts.ts';
 import {loadInstallation, type Installation} from '../src/installation.ts';
 import {readSpaceVerdict,SPACE_RECORD_MAX_AGE_MS,SPACE_REFRESH_MS} from '../src/personal-disk.ts';
-import {defaultSpace,GATEWAY_RESTART_EVERY_MS,gatewayDownNotice,gatewayUpNotice,imagesRebuiltNotice,migrationsNotice,personalWatchImages,runPersonalWatch,spaceOverBudget,staleGrokLogin,staleLoginNotices} from '../src/personal-watch.ts';
+import {defaultSpace,GATEWAY_RESTART_EVERY_MS,retentionNotices,RETENTION_STALE_MS,gatewayDownNotice,gatewayUpNotice,imagesRebuiltNotice,migrationsNotice,personalWatchImages,runPersonalWatch,spaceOverBudget,staleGrokLogin,staleLoginNotices} from '../src/personal-watch.ts';
 
 const digest=(char:string)=>'sha256:'+char.repeat(64);
 /** No journal, a roomy disk and no login problem, unless a test says otherwise. */
@@ -539,5 +539,31 @@ test('until the hourly retention timer is installed the watch keeps running the 
   assert.equal(await run(),'watch gateway=up failures=0 images=ok');
   assert.equal(runs,2);
   assert.equal(timers.at(-1),'agent-control-retention-ispagent.timer');
+ }finally{await rm(env.root,{recursive:true,force:true});}
+});
+
+test('o vigia avisa quando a última retenção falhou ou não termina há mais de 3 h',async()=>{
+ const env=await fixture();
+ try{
+  const now=new Date('2026-11-28T12:00:00Z');
+  const report=(finishedAt:Date,outcome:'ok'|'failed',failures:{stage:string;label:string;code:string}[]=[])=>writeFile(join(env.data,'retention-last.json'),
+   JSON.stringify({schemaVersion:1,startedAt:finishedAt.toISOString(),finishedAt:finishedAt.toISOString(),apply:true,outcome,failures,lines:[]}),{mode:0o600});
+  // Sem relatório (instalação nova): nada.
+  assert.deepEqual(await retentionNotices(env.data,env.file,now),[]);
+  await report(new Date(now.getTime()-60*60_000),'ok');
+  assert.deepEqual(await retentionNotices(env.data,env.file,now),[]);
+  await report(new Date(now.getTime()-RETENTION_STALE_MS-60_000),'ok');
+  const stale=await retentionNotices(env.data,env.file,now);
+  assert.deepEqual(stale.map(item=>item.key),['retention:stale']);
+  assert.match(stale[0]!.text,/agent-control-retention-ispagent\.service/);
+  await report(new Date(now.getTime()-60_000),'failed',[{stage:'docker',label:'Docker',code:'erro'}]);
+  const failed=await retentionNotices(env.data,env.file,now);
+  assert.deepEqual(failed.map(item=>item.key),['retention:failed']);
+  assert.match(failed[0]!.text,/Docker: erro/);
+  // E entra na lista de saúde do vigia.
+  const sent:string[]=[];
+  const status=await runPersonalWatch([env.file],{...quiet,now:()=>now,probe:async()=>true,images:()=>[],notify:async(_dir,body)=>{sent.push(body);}});
+  assert.match(status,/notice=retention/);
+  assert.equal(sent.length,1);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });

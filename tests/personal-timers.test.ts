@@ -63,6 +63,8 @@ test('timer units schedule the watch every two minutes, the retention hourly and
   assert.match(watchService,/^SyslogLevel=notice$/m);
   assert.match(watchService,/^LogLevelMax=notice$/m);
   for(const text of [backupService,maintenanceService,restoreService,retentionService])assert.equal(text.includes('LogLevelMax'),false);
+  // A hung watch, retention or maintenance is stopped by systemd instead of blocking its timer forever.
+  for(const text of [watchService,retentionService,maintenanceService])assert.match(text,/^TimeoutStartSec=45min$/m);
   for(const text of [watchService,retentionService,backupService,maintenanceService,restoreService]){
    assert.match(text,/Type=oneshot/);
    assert.equal(text.includes('Restart=always'),false);

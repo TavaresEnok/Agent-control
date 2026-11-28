@@ -33,6 +33,9 @@ ${extra}UMask=0077
 /** The watch runs every 2 minutes: its own summary goes out at notice and systemd's Starting/Finished/Consumed lines (info) are dropped,
  * so each pass leaves one journal line. Failures (warning and above) still show. */
 const quietWatch='SyslogLevel=notice\nLogLevelMax=notice\n';
+/** A oneshot that hangs (a stuck Docker or database call) is stopped by systemd, so the next run of its timer can start and the
+ * watch sees the stale retention report. */
+export const ONESHOT_TIMEOUT='TimeoutStartSec=45min\n';
 
 function timerUnit(description:string,name:string,unit:string,schedule:string){
  return `[Unit]
@@ -69,13 +72,13 @@ export function personalTimerUnits(input:{name:string;root:string;installationFi
  const retentionTimer=`agent-control-retention-${name}.timer`;
  const retentionExec=`${execPath} ${join(root,'scripts/personal-maintenance.mjs')} ${installationFile} --retencao-agendada`;
  const units:PersonalTimerUnit[]=[
-  {file:watchService,text:serviceUnit('Agent Control: watch',name,root,execPath,watchExec,quietWatch)},
+  {file:watchService,text:serviceUnit('Agent Control: watch',name,root,execPath,watchExec,quietWatch+ONESHOT_TIMEOUT)},
   {file:watchTimer,text:timerUnit('Agent Control: watch',name,watchService,'OnBootSec=2min\nOnUnitActiveSec=2min')},
-  {file:retentionService,text:serviceUnit('Agent Control: retention',name,root,execPath,retentionExec)},
+  {file:retentionService,text:serviceUnit('Agent Control: retention',name,root,execPath,retentionExec,ONESHOT_TIMEOUT)},
   {file:retentionTimer,text:timerUnit('Agent Control: retention',name,retentionService,'OnCalendar=hourly\nRandomizedDelaySec=5min')},
   {file:backupService,text:serviceUnit('Agent Control: backup',name,root,execPath,backupExec)},
   {file:backupTimer,text:timerUnit('Agent Control: backup',name,backupService,'OnCalendar=*-*-* 03:30:00\nAccuracySec=1min')},
-  {file:maintenanceService,text:serviceUnit('Agent Control: maintenance',name,root,execPath,maintenanceExec)},
+  {file:maintenanceService,text:serviceUnit('Agent Control: maintenance',name,root,execPath,maintenanceExec,ONESHOT_TIMEOUT)},
   {file:maintenanceTimer,text:timerUnit('Agent Control: maintenance',name,maintenanceService,'OnCalendar=Sun *-*-* 04:00:00\nAccuracySec=1min')},
   {file:restoreService,text:serviceUnit('Agent Control: restore proof',name,root,execPath,restoreExec)},
   {file:restoreTimer,text:timerUnit('Agent Control: restore proof',name,restoreService,'OnCalendar=*-*-01 04:30:00\nAccuracySec=1min')},

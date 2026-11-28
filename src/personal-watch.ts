@@ -1,7 +1,7 @@
 import {DISK_BLOCK_PERCENT,diskUsedPercent,installationVolumes,readSpaceVerdict,SPACE_REFRESH_MS} from './personal-disk.ts';
 import {measureSpace,writeSpaceRecord} from './personal-space.ts';
 import {PERSONAL_EGRESS_DISABLED,PERSONAL_EGRESS_DISABLED_MESSAGE} from './personal-egress.ts';
-import {runPersonalMaintenance} from './personal-maintenance.ts';
+import {readRetentionReport,runPersonalMaintenance} from './personal-maintenance.ts';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {chmod, readFile, rename, stat, writeFile} from 'node:fs/promises';
@@ -271,6 +271,24 @@ function due(at:string|null,now:Date,every=hourMs){
  return now.getTime()-then>=every;
 }
 
+/** The hourly retention is late once its last report finished this long ago. */
+export const RETENTION_STALE_MS=3*hourMs;
+
+/** Notices from <dataDirectory>/retention-last.json: the last run failed, or no run finished for {@link RETENTION_STALE_MS}
+ * (a hung or stopped timer). No report at all (a new installation) says nothing yet. */
+export async function retentionNotices(dataDirectory:string,installationFile:string,now:Date):Promise<HealthNotice[]>{
+ const report=await readRetentionReport(dataDirectory);
+ if(!report)return [];
+ const notices:HealthNotice[]=[];
+ const service=`agent-control-retention-${personalServiceName(installationFile)}.service`;
+ if(report.outcome==='failed')notices.push({key:'retention:failed',repeatMs:6*hourMs,
+  text:`A última retenção do Agent Control falhou (${report.failures.map(item=>`${item.label}: ${item.code}`).join('; ').slice(0,300)}). Veja ${join(dataDirectory,'retention-last.json')} e rode npm run personal:maintenance -- ${installationFile} --retencao-automatica.`});
+ const finished=Date.parse(report.finishedAt);
+ if(!Number.isFinite(finished)||now.getTime()-finished>RETENTION_STALE_MS)notices.push({key:'retention:stale',repeatMs:6*hourMs,
+  text:`A retenção do Agent Control não termina desde ${Number.isFinite(finished)?new Date(finished).toISOString():'(data ilegível)'}. Confira systemctl --user status ${service}.`});
+ return notices;
+}
+
 /** Keeps <dataDirectory>/space-last.json fresh for the launch gate and turns its verdict into a notice. */
 export async function defaultSpace(config:Installation,installationFile:string,now:Date,measure=(c:Installation)=>measureSpace(c,{now:()=>now})):Promise<HealthNotice[]>{
  let verdict=await readSpaceVerdict(config.dataDirectory,now.getTime());
@@ -402,6 +420,7 @@ export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
  }catch{/* no log, no notice */}
  if(usedPercent!==undefined){const disk=diskNotice(usedPercent);if(disk)health.push(disk);}
  try{health.push(...await (deps.space??defaultSpace)(config,installationFile,now));}catch{/* a failed measurement leaves the last reading; the gate only warns once it expires */}
+ if((config.retention?.automatic??'preview')!=='off')try{health.push(...await retentionNotices(config.dataDirectory,installationFile,now));}catch{/* unreadable report: nothing to say */}
  try{health.push(...await (deps.logins??defaultLogins)(config,installationFile,now));}catch{/* database or files unavailable */}
  const planned=dueNotices(health,state.sent,now);
  state.sent=planned.sent;
