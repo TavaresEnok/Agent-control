@@ -170,7 +170,7 @@ test('repeated errors, a full disk and an expiring login notify at their own pac
  const env=await fixture();
  const sent:string[]=[];
  let now=new Date('2026-11-16T12:00:00Z'),log='',disk=50,logins:{key:string;text:string;repeatMs:number}[]=[];
- const run=()=>runPersonalWatch([env.file],{retention:async()=>{},retentionTimerEnabled:async()=>true,now:()=>now,probe:async()=>true,notify:async(_dir,body)=>{sent.push(body);},images:()=>[],
+ const run=()=>runPersonalWatch([env.file],{migrations:async()=>null,retention:async()=>{},retentionTimerEnabled:async()=>true,now:()=>now,probe:async()=>true,notify:async(_dir,body)=>{sent.push(body);},images:()=>[],
   recentLog:async()=>log,diskUsedPercent:async()=>disk,logins:async()=>logins,space:async()=>[]});
  try{
   const line='RECONCILIATION_FAILED NATIVE_JOB_RECONCILIATION_FAILED: d766dbd8-ebb9-4eb1-9c66-4445bdfd4481 NATIVE_EXECUTION_SUPERVISOR_UNAVAILABLE';
@@ -194,7 +194,7 @@ test('repeated errors, a full disk and an expiring login notify at their own pac
   // A notice that could not be sent is tried again on the next check.
   logins=[{key:'login:def',text:'O Grok está sem login válido.',repeatMs:24*3600_000}];
   let failing=true;
-  const flaky=()=>runPersonalWatch([env.file],{retention:async()=>{},retentionTimerEnabled:async()=>true,now:()=>now,probe:async()=>true,notify:async(_dir,body)=>{if(failing)throw new Error('push down');sent.push(body);},images:()=>[],
+  const flaky=()=>runPersonalWatch([env.file],{migrations:async()=>null,retention:async()=>{},retentionTimerEnabled:async()=>true,now:()=>now,probe:async()=>true,notify:async(_dir,body)=>{if(failing)throw new Error('push down');sent.push(body);},images:()=>[],
    recentLog:async()=>'',diskUsedPercent:async()=>50,logins:async()=>logins,space:async()=>[]});
   assert.equal(await flaky(),'watch gateway=up failures=0 images=ok');
   failing=false;
@@ -605,5 +605,18 @@ test('the watch warns once every 6 h when the live checkout differs from the pro
   // A git failure only skips the comparison.
   assert.equal(await runPersonalWatch([env.file],{...quiet,probe:async()=>true,images:()=>[],notify:async()=>{assert.fail('no notice');},
    promotedCode:async()=>{throw new Error('git');}}),'watch gateway=up failures=0 images=ok');
+ }finally{await rm(env.root,{recursive:true,force:true});}
+});
+
+test('with the gateway up but the schema behind the checkout the watch says so and skips its own retention',async()=>{
+ const env=await fixture();
+ try{
+  await overBudget(env.data);
+  const sent:string[]=[];let retention=0;
+  const status=await runPersonalWatch([env.file],{...quiet,probe:async()=>true,images:()=>[],migrations:async()=>'MIGRATIONS_PENDING',
+   retention:async()=>{retention++;},notify:async(_dir,body)=>{sent.push(body);}});
+  assert.equal(status,'watch gateway=up failures=0 images=ok retention=schema notice=migrations');
+  assert.deepEqual(sent,[migrationsNotice(env.file)]);
+  assert.equal(retention,0);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });

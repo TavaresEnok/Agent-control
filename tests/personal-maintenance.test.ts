@@ -41,6 +41,12 @@ test('scheduled retention and maintenance skip, with one line, while the schema 
    assert.ok(lines[0]!.startsWith(`${label} pulada`));
    assert.match(lines[0]!,/MIGRATIONS_PENDING.*personal:update/);
   }
+  // The manual retention the watch runs: applying skips the same way; a preview still runs.
+  const applied=await runPersonalMaintenance([file,'--retencao-automatica','--aplicar'],deps as never);
+  assert.ok(applied.length===1&&applied[0]!.startsWith('Retenção com --aplicar pulada'));
+  let reached=false;
+  await runPersonalMaintenance([file,'--retencao-automatica'],{...deps,jobRetention:async()=>{reached=true;return [];}} as never).catch(()=>{/* the other fakes refuse */});
+  assert.ok(reached,'a preview is not gated');
  }finally{await rm(root,{recursive:true,force:true});}
 });
 

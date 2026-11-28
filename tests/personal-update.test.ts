@@ -117,7 +117,7 @@ async function checkout(t:TestContext){
 }
 
 
-type Fake={calls:string[];busy?:Set<string>;disabled?:Set<string>;fail?:string};
+type Fake={calls:string[];busy?:Set<string>;disabled?:Set<string>;missing?:Set<string>;fail?:string;logs?:string[];signal?:()=>void;exits?:number[];onWait?:()=>Promise<void>};
 /** systemctl, backup, initialize and the timer rewrite as fakes; calls records what touched the units, in order. */
 function promotionDeps(repo:string,file:string,fake:Fake,overrides:Record<string,unknown>={}){
  let elapsed=0;
@@ -128,19 +128,24 @@ function promotionDeps(repo:string,file:string,fake:Fake,overrides:Record<string
   backup:async()=>step('backup'),
   initialize:async()=>step('initialize'),
   timers:async()=>step('timers'),
+  examsRunning:async()=>[],
+  log:(line:string)=>{(fake.logs??=[]).push(line);},
+  onSignal:(handler:()=>void)=>{fake.signal=handler;return ()=>{fake.signal=undefined;};},
+  exit:(code:number)=>{(fake.exits??=[]).push(code);},
   systemctl:async(argv:string[])=>{
    const [action,unit,property]=argv;
    if(action==='show'){
     if(property?.includes('ExecStart'))return `WorkingDirectory=${repo}\nLoadState=loaded\nExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node --import tsx ${join(repo,'src/server-main.ts')} serve ${file} ; ignore_errors=no ; pid=1 }\n`;
     if(property==='--property=ActiveState')return `ActiveState=${fake.busy?.has(unit!)?'active':'inactive'}\n`;
-    if(property==='--property=UnitFileState')return `UnitFileState=${fake.disabled?.has(unit!)?'disabled':'enabled'}\n`;
+    if(property==='--property=LoadState,UnitFileState')return fake.missing?.has(unit!)?'LoadState=not-found\nUnitFileState=\n'
+     :`LoadState=loaded\nUnitFileState=${fake.disabled?.has(unit!)?'disabled':'enabled'}\n`;
     return active;
    }
    if(action==='reset-failed')return '';
    step(`${action} ${argv.slice(1).map(item=>item.replace(/^agent-control-/,'').replace(`-${name}.`,'.')).join(' ')}`);
    return '';
   },
-  now:()=>elapsed,wait:async(ms:number)=>{elapsed+=ms;},panel:async()=>true,
+  now:()=>elapsed,wait:async(ms:number)=>{elapsed+=ms;await fake.onWait?.();},panel:async()=>true,
   ...overrides,
  };
 }
@@ -165,7 +170,7 @@ test('--para stops the timers before the fast-forward, restarts what changed and
   initialize:async()=>{assert.equal(git('rev-parse','HEAD'),target);fake.calls.push('initialize');},
  }));
  // First promotion (no promoted.json): the timer units are rewritten and the gateway unit hint is printed anyway.
- assert.deepEqual(fake.calls,['backup',`stop ${allTimers}`,'initialize','restart docker-filter.service','restart gateway.service','timers',
+ assert.deepEqual(fake.calls,['backup',`stop ${allTimers}`,'initialize','restart docker-filter.service','restart gateway.service','timers','disable --now restore-proof.timer',
   'start watch.timer retention.timer backup.timer maintenance.timer']);
  assert.equal(git('rev-parse','HEAD'),target);
  assert.equal(git('rev-parse','--abbrev-ref','HEAD'),'vivo');
@@ -253,4 +258,76 @@ test('a failure after the fast-forward leaves the timers stopped, says how to go
   assert.equal(git('rev-parse','HEAD'),target);
   await assert.rejects(readFile(join(data,'promoted.json')),{code:'ENOENT'});
  }
+});
+
+test('a signal while the timers are stopped brings them back before the fast-forward, or prints the way back after it',async t=>{
+ const {file,repo,git,data}=await checkout(t);
+ const live=git('rev-parse','HEAD');
+ const target=await commitOn(git,repo,'nova',{'src/d.ts':'d\n'});
+ const name=basename(dirname(file));
+ // During the drain: nothing moved, the enabled timers start again, exit 1.
+ const before:Fake={calls:[],busy:new Set([`agent-control-watch-${name}.service`]),disabled:new Set([`agent-control-backup-${name}.timer`])};
+ let interrupted=false;
+ before.onWait=async()=>{if(!interrupted){interrupted=true;before.signal!();await new Promise(resolve=>setTimeout(resolve,20));}before.busy!.clear();};
+ // The fake exit does not end the process, so the run goes on; only what the handler did matters here.
+ await runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,before)).catch(()=>{});
+ assert.deepEqual(before.exits,[1]);
+ assert.ok(before.calls.includes('start watch.timer retention.timer maintenance.timer restore-proof.timer'));
+ assert.ok(before.logs!.some(line=>line.startsWith('Timers da instalação parados durante a promoção')&&line.includes('systemctl --user start agent-control-watch-')));
+ assert.ok(before.logs!.some(line=>line.startsWith('Esperando agent-control-watch-')));
+ assert.ok(before.logs!.some(line=>line.includes('interrompida antes do avanço: nada foi movido')));
+ // During initialize, after the fast-forward: the way back and the retry are printed, the timers stay stopped.
+ if(git('rev-parse','HEAD')!==live)git('reset','-q','--hard',live);
+ await rm(join(data,'promoted.json'),{force:true});
+ const after:Fake={calls:[]};
+ await runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,after,{
+  initialize:async()=>{after.calls.push('initialize');after.signal!();await new Promise(resolve=>setTimeout(resolve,20));},
+ }));
+ assert.deepEqual(after.exits,[1]);
+ const line=after.logs!.find(item=>item.startsWith('Promoção interrompida depois do avanço'))!;
+ assert.ok(line.includes(`reset --hard ${live}`)&&line.includes('promoted.json não foi gravado')&&line.includes(`--para ${target} --aceitar-head --desde ${live}`),line);
+ // The handler is gone once the promotion ends.
+ assert.equal(after.signal,undefined);
+});
+
+test('--para skips timers that are not loaded, keeps disabled ones disabled, refuses under an exam and names the filter after a rollback',async t=>{
+ const {file,repo,git}=await checkout(t);
+ const name=basename(dirname(file));
+ const live=git('rev-parse','HEAD');
+ const target=await commitOn(git,repo,'nova',{'src/docker-filter.ts':'novo\n'});
+ const exam:Fake={calls:[]};
+ await assert.rejects(runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,exam,{examsRunning:async()=>['segurança em P']})),/exame em andamento \(segurança em P\).*Nada foi movido/);
+ assert.deepEqual(exam.calls,[]);
+ // The filter already runs the new code when the gateway restart fails: the message says to restart it after going back.
+ const failing:Fake={calls:[],fail:'restart gateway.service'};
+ await assert.rejects(runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,failing)),
+  (error:Error)=>error.message.includes(`systemctl --user restart agent-control-docker-filter-${name}.service`)&&error.message.includes(`reset --hard ${live}`));
+ git('reset','-q','--hard',live);
+ const fake:Fake={calls:[],missing:new Set([`agent-control-restore-proof-${name}.timer`]),disabled:new Set([`agent-control-backup-${name}.timer`])};
+ await runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,fake));
+ // First promotion: personal:timers rewrites and enables all; the one the owner disabled is disabled again.
+ assert.deepEqual(fake.calls,['backup','stop watch.timer retention.timer backup.timer maintenance.timer','initialize','restart docker-filter.service',
+  'restart gateway.service','timers','disable --now backup.timer','start watch.timer retention.timer maintenance.timer']);
+});
+
+test('without movement --desde gives the baseline; without it a first promotion says which checks were not done',async t=>{
+ const {file,repo,git}=await checkout(t);
+ const base=git('rev-parse','HEAD');
+ const target=await commitOn(git,repo,'nova',{'src/docker-filter.ts':'novo\n','package-lock.json':'{}\n'});
+ git('merge','-q','--ff-only','nova');
+ const fake:Fake={calls:[]};
+ await assert.rejects(runPersonalUpdate([file,'--desde',base],promotionDeps(repo,file,fake)),/Uso:/);
+ await assert.rejects(runPersonalUpdate([file,'--para',target,'--desde','nao-existe'],promotionDeps(repo,file,fake)),/--desde não existe/);
+ const side=await commitOn(git,repo,'lado',{'src/x.ts':'x\n'});
+ await assert.rejects(runPersonalUpdate([file,'--para',target,'--desde',side],promotionDeps(repo,file,fake)),/não é ancestral/);
+ const blind=await runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,fake));
+ assert.match(blind,/não foram feitas.*diff --name-only <antes> HEAD -- package-lock\.json .*--desde <antes>/);
+ assert.ok(!fake.calls.includes('restart docker-filter.service'));
+ const seen:Fake={calls:[]};
+ const output=await runPersonalUpdate([file,'--para',target,'--aceitar-head','--desde',base],promotionDeps(repo,file,seen));
+ assert.ok(seen.calls.includes('restart docker-filter.service'));
+ assert.match(output,/mudaram package-lock\.json: confirme que já fez: rode npm ci/);
+ // --desde with a moving checkout is refused: the baseline of a fast-forward is HEAD itself.
+ const later=await commitOn(git,repo,'depois',{'src/y.ts':'y\n'});
+ await assert.rejects(runPersonalUpdate([file,'--para',later,'--desde',base],promotionDeps(repo,file,{calls:[]})),/--desde só vale/);
 });

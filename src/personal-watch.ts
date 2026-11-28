@@ -326,12 +326,12 @@ export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
  const migrationNotice=():HealthNotice=>({key:'migrations',text:migrationsNotice(installationFile),repeatMs:hourMs});
  const overBudget=spaceOverBudget(await lastMeasuredSpace(config.dataDirectory),storageSettings(config).budgetGB);
  const retentionTimer=`agent-control-retention-${personalServiceName(installationFile)}.timer`;
- let migrationWarned=false;
+ let migrationWarned=false,schemaMismatch=false;
  let loaded:WatchState|undefined;
  // Sampled first: a full disk can break every write below, and the figure must predate the cleanup.
  let usedPercent:number|undefined;
  try{usedPercent=await (deps.diskUsedPercent?.()??diskUsedPercent(installationVolumes(config)));}catch{/* health checks can continue while a volume is unavailable */}
- let retentionFailed=false,retentionRan=false,stateUnsaved=false,summary='',tail='';
+ let retentionFailed=false,retentionRan=false,retentionSkipped=false,stateUnsaved=false,summary='',tail='';
  // A failed write (ENOSPC included) must not stop alerts or the cleanup that frees the space.
  const persist=async(value:WatchState)=>{try{await writeState(statePath,value);return true;}catch{stateUnsaved=true;return false;}};
  try{
@@ -413,6 +413,10 @@ export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
    }catch{restartStatus='failed';}
   }
  }
+ // While the schema does not match this checkout (a promotion half done), the scheduled retention and maintenance skip their runs
+ // and the watch skips its own retention: the owner hears it here instead of from a silent journal.
+ if(health.some(item=>item.key==='migrations'))schemaMismatch=true;
+ else try{if(await (deps.migrations??defaultMigrations)(config)){schemaMismatch=true;health.push(migrationNotice());}}catch{/* database unreachable: unknown, not a mismatch */}
  // Repeated errors, a full disk and logins about to expire. Each notice repeats at most at its own pace.
  health.push(...dependencies.notices);
  try{
@@ -448,12 +452,16 @@ export async function runPersonalWatch(argv:string[],deps:PersonalWatchDeps={}){
    const spacing=overBudget?RETENTION_REPEAT_MS:hourMs;
    if(automatic&&(!loaded||due(loaded.lastRetentionAt,now,spacing))
     &&(overBudget||!await (deps.retentionTimerEnabled??defaultRetentionTimerEnabled)(retentionTimer).catch(()=>false/* timer state unknown: treat it as disabled so retention still runs */))){
-    if(loaded){loaded.lastRetentionAt=now.toISOString();await persist(loaded);}
-    retentionRan=true;
-    if(deps.retention)await deps.retention(installationFile,config.retention?.automatic==='apply');
-    else await runPersonalMaintenance([installationFile,'--retencao-automatica',...(config.retention?.automatic==='apply'?['--aplicar']:[])]);
+    // Not on a schema this checkout does not match (the notice above already told the owner).
+    if(schemaMismatch)retentionSkipped=true;
+    else{
+     if(loaded){loaded.lastRetentionAt=now.toISOString();await persist(loaded);}
+     retentionRan=true;
+     if(deps.retention)await deps.retention(installationFile,config.retention?.automatic==='apply');
+     else await runPersonalMaintenance([installationFile,'--retencao-automatica',...(config.retention?.automatic==='apply'?['--aplicar']:[])]);
+    }
    }
   }catch{retentionFailed=true;}
  }
- return `${summary}${retentionRan?` retention=${retentionFailed?'failed':overBudget?'over-budget':'no-timer'}`:''}${stateUnsaved?' state=unsaved':''}${tail}`;
+ return `${summary}${retentionRan?` retention=${retentionFailed?'failed':overBudget?'over-budget':'no-timer'}`:retentionSkipped?' retention=schema':''}${stateUnsaved?' state=unsaved':''}${tail}`;
 }

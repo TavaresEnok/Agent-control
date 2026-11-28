@@ -738,7 +738,9 @@ export async function runPersonalMaintenance(argv:string[],deps:MaintenanceDeps=
  if(parsed.artifactArgs)return runArtifactCommand(config,parsed.artifactArgs);
  if(parsed.recoverExamJobId)return recoverInterruptedExamFromInstallation(config,parsed.recoverExamJobId,true);
  if(parsed.releaseExamWork)return releaseExamWorkFromInstallation(config,parsed.releaseExamWork);
- if(parsed.jobRetention)return runRetentionStages(config,parsed.jobRetention.apply,{...deps,installationFile:file});
+ // Applying removes things with this checkout's SQL: not on a schema it does not match. A preview may still run.
+ if(parsed.jobRetention)return (parsed.jobRetention.apply?await scheduledSchemaSkip(config,file,deps,'Retenção com --aplicar'):null)
+  ??runRetentionStages(config,parsed.jobRetention.apply,{...deps,installationFile:file});
  if(parsed.recoverModuleExamJobId)return recoverNeverStartedModuleExamFromInstallation(config,parsed.recoverModuleExamJobId);
  if(parsed.accountConcurrency){
   const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);

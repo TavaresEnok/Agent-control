@@ -32,7 +32,24 @@ type UpdateDeps={
  git?:GitRunner;
  /** Rewrites the timer units (personal:timers) after a promotion that changed their template. */
  timers?:(file:string)=>Promise<void>;
+ /** Progress lines while the promotion runs (stderr by default, so the outcome stays the last stdout line). */
+ log?:(line:string)=>void;
+ /** Installs the handler for SIGINT, SIGTERM and SIGHUP while the timers are stopped; returns its removal. */
+ onSignal?:(handler:()=>void)=>()=>void;
+ /** Ends the process after a signal (process.exit by default). */
+ exit?:(code:number)=>void;
+ /** Exams in progress on this installation (personal:status); a promotion does not start under one. */
+ examsRunning?:(file:string)=>Promise<string[]>;
 };
+const signals=['SIGINT','SIGTERM','SIGHUP'] as const;
+const defaultOnSignal=(handler:()=>void)=>{
+ for(const signal of signals)process.on(signal,handler);
+ return ()=>{for(const signal of signals)process.off(signal,handler);};
+};
+async function defaultExamsRunning(file:string){
+ const {runPersonalStatus}=await import('./personal-status-cli.ts');
+ return (await runPersonalStatus([file])).rows.filter(row=>row.state==='em-andamento').map(row=>`${row.module} em ${row.projectLabel}`);
+}
 /** Runtime lockfiles: a change needs npm ci by hand before the promoted code can run. */
 const runtimeLockfiles=new Set(['package-lock.json','upstream/cezar/package-lock.json']);
 /** Sources of the upstream packages the gateway imports from their git-ignored `dist`: a change needs the upstream build by hand. */
@@ -97,40 +114,57 @@ async function stage(action:()=>Promise<unknown>,failure:string){
  try{await action();}catch{throw new Error(failure);}
 }
 
-/** `changed`: files that differ between the last promoted commit (or HEAD, before the first promotion) and the target, which
- * decide the unit rewrites; `first`: no promoted.json yet, so the units are rewritten anyway. */
-type Promotion={previous:string;target:string;changed:string[];first:boolean};
+/** `changed`: files that differ between the baseline (the last promoted commit, `--desde`, or HEAD when the checkout moves) and the
+ * target, which decide the unit rewrites; `first`: no promoted.json yet, so the units are rewritten anyway; `notes`: what the
+ * operator must confirm or inspect because the checkout did not move. */
+type Promotion={previous:string;target:string;changed:string[];first:boolean;notes:string[]};
 
 const ask=(git:GitRunner,root:string,args:string[],failure:string)=>git(root,args).then(out=>out.trim(),()=>{throw new Error(failure);});
 const trackedChanges=(git:GitRunner,root:string)=>ask(git,root,['--no-optional-locks','status','--porcelain','--untracked-files=no'],`Não foi possível ler o estado do checkout ${root}.`);
+const inspected=['package-lock.json','upstream/cezar/package-lock.json','upstream/cezar/packages','src/docker-filter.ts','web'];
 
 /** Refuses unless the live checkout is clean, its HEAD is the promoted commit (or --aceitar-head) and `ref` is a fast-forward of
  * it; a runtime lockfile or an upstream source change stops before anything moves. */
-async function planPromotion(root:string,ref:string,file:string,git:GitRunner,promoted:string|undefined,acceptHead:boolean,timers:readonly string[]):Promise<Promotion>{
+async function planPromotion(root:string,ref:string,file:string,git:GitRunner,promoted:string|undefined,acceptHead:boolean,timers:readonly string[],since:string|undefined):Promise<Promotion>{
  if(await trackedChanges(git,root))throw new Error(`O checkout vivo ${root} tem alterações não commitadas. A instalação viva só avança por commit revisado: descarte ou leve as alterações para o worktree de integração e rode de novo.`);
  const previous=await ask(git,root,['rev-parse','--verify','HEAD^{commit}'],`Não foi possível ler o HEAD de ${root}.`);
  if(promoted&&previous!==promoted&&!acceptHead)throw new Error(`O HEAD do checkout vivo (${previous.slice(0,8)}) não é o commit promovido (${promoted.slice(0,8)}). Um commit feito no checkout vivo não é promovido em silêncio: confira-o e repita com --aceitar-head, ou volte o checkout ao commit promovido.`);
  const target=await ask(git,root,['rev-parse','--verify','--end-of-options',`${ref}^{commit}`],`O commit ou ramo ${ref} não existe em ${root}.`);
  await ask(git,root,['merge-base','--is-ancestor',previous,target],`${ref} (${target.slice(0,8)}) não é avanço rápido do HEAD do checkout vivo (${previous.slice(0,8)}). Integre no worktree de integração a partir dele e promova o resultado.`);
  const diff=(from:string)=>ask(git,root,['diff','--name-only',from,target],'Não foi possível comparar os dois commits.').then(out=>out.split('\n').filter(Boolean));
- const moving=await diff(previous);
+ const moves=previous!==target;
+ let baseline:string|undefined;
+ if(since!==undefined){
+  if(moves)throw new Error(`--desde só vale quando o checkout vivo já está em ${ref}: a base de um avanço é o próprio HEAD (${previous.slice(0,8)}).`);
+  baseline=await ask(git,root,['rev-parse','--verify','--end-of-options',`${since}^{commit}`],`O commit ${since} de --desde não existe em ${root}.`);
+  await ask(git,root,['merge-base','--is-ancestor',baseline,target],`O commit ${since} de --desde não é ancestral de ${target.slice(0,8)}.`);
+ }
+ const moving=await diff(moves?previous:baseline??promoted??previous);
  const locks=moving.filter(path=>runtimeLockfiles.has(path)),sources=moving.filter(path=>upstreamSource.test(path));
+ const notes:string[]=[];
  if(locks.length||sources.length){
   const steps=[...(locks.length?['rode npm ci no checkout vivo (e npm --prefix upstream/cezar ci, se o lockfile do upstream mudou)']:[]),
    ...(sources.length?['rode o build do upstream (npm --prefix upstream/cezar run build:server), porque o gateway importa o dist']:[])];
   const what=[...locks,...(sources.length?[`fontes do upstream (${sources[0]}${sources.length>1?` e mais ${sources.length-1}`:''})`]:[])];
-  throw new Error(`Entre ${previous.slice(0,8)} e ${target.slice(0,8)} mudaram ${what.join(', ')}. Nada foi movido. `
-   +`Faça o backup (npm run personal:backup -- ${file}), pare os timers (systemctl --user stop ${timers.join(' ')}), avance à mão com git -C ${root} merge --ff-only ${target}, ${steps.join(' e ')}, e depois rode npm run personal:update -- ${file} --para ${target} --aceitar-head (o HEAD avançado à mão é esse mesmo commit).`);
+  // Already at the target (advanced by hand): the manual steps were the operator's; say what they had to cover.
+  if(!moves)notes.push(`desde ${(baseline??promoted??previous).slice(0,8)} mudaram ${what.join(', ')}: confirme que já fez: ${steps.join(' e ')}`);
+  else throw new Error(`Entre ${previous.slice(0,8)} e ${target.slice(0,8)} mudaram ${what.join(', ')}. Nada foi movido. `
+   +`Faça o backup (npm run personal:backup -- ${file}), pare os timers (systemctl --user stop ${timers.join(' ')}), avance à mão com git -C ${root} merge --ff-only ${target}, ${steps.join(' e ')}, e depois rode npm run personal:update -- ${file} --para ${target} --aceitar-head --desde ${previous} (o HEAD avançado à mão é esse mesmo commit).`);
  }
- // After a manual advance HEAD already is the target: what changed since the last promotion still decides the unit rewrites.
- const changed=promoted&&promoted!==previous?await diff(promoted).catch(()=>moving):moving;
- return {previous,target,changed,first:!promoted};
+ // After a manual advance HEAD already is the target: what changed since the baseline still decides the unit rewrites.
+ const from=baseline??(promoted&&promoted!==previous?promoted:undefined);
+ const changed=from?await diff(from).catch(()=>moving):moving;
+ if(!moves&&!baseline&&!promoted)notes.push(`o checkout já estava em ${target.slice(0,8)} e não há commit promovido nem --desde: as conferências de lockfile, fontes do upstream, filtro do Docker e painel não foram feitas. `
+  +`Confira com git -C ${root} diff --name-only <antes> HEAD -- ${inspected.join(' ')} ou repita com --desde <antes>`);
+ return {previous,target,changed,first:!promoted,notes};
 }
 
-/** Waits until none of the scheduled oneshots is running; returns true, or the name of the one still running at the deadline. */
-async function drainScheduled(services:readonly string[],control:typeof systemctl,deps:UpdateDeps):Promise<true|string>{
+/** Waits until none of the scheduled oneshots is running; returns true, or the name of the one still running at the deadline.
+ * Says which one it waits for at least once a minute. */
+async function drainScheduled(services:readonly string[],control:typeof systemctl,deps:UpdateDeps,log:(line:string)=>void):Promise<true|string>{
  const now=deps.now??(()=>performance.now()),wait=deps.wait??sleep;
- const deadline=now()+SCHEDULED_DRAIN_MS;
+ const start=now(),deadline=start+SCHEDULED_DRAIN_MS;
+ let said=-Infinity;
  for(;;){
   let busy:string|undefined;
   for(const item of services){
@@ -139,29 +173,43 @@ async function drainScheduled(services:readonly string[],control:typeof systemct
   }
   if(!busy)return true;
   if(now()>=deadline)return busy;
+  if(now()-said>=60_000){said=now();log(`Esperando ${busy} terminar (${Math.floor((now()-start)/60_000)} de ${SCHEDULED_DRAIN_MS/60_000} min).`);}
   await wait(5000);
  }
 }
 
+async function timerStates(timers:readonly string[],control:typeof systemctl){
+ const states=new Map<string,{loaded:boolean;enabled:boolean}>();
+ for(const timer of timers){
+  const row=await gatewayProperties(timer,'LoadState,UnitFileState',control).catch(()=>new Map<string,string>());
+  states.set(timer,{loaded:row.get('LoadState')==='loaded',enabled:row.get('UnitFileState')==='enabled'});
+ }
+ return states;
+}
+
 /** Only the timers enabled for this installation come back after a promotion; one the owner disabled stays off. */
 async function enabledTimers(timers:readonly string[],control:typeof systemctl){
- const enabled:string[]=[];
- for(const timer of timers)
-  if((await gatewayProperties(timer,'UnitFileState',control).catch(()=>new Map<string,string>())).get('UnitFileState')==='enabled')enabled.push(timer);
- return enabled;
+ return [...(await timerStates(timers,control))].filter(([,state])=>state.enabled).map(([timer])=>timer);
 }
 
 export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
  const acceptHead=argv.includes('--aceitar-head');
- const rest=argv.filter(arg=>arg!=='--aceitar-head');
- const at=rest.indexOf('--para');
- const ref=at<0?undefined:rest[at+1];
- if((at>=0&&(!ref||ref.startsWith('-')))||(acceptHead&&at<0))throw new Error(usage);
- const args=at<0?rest:[...rest.slice(0,at),...rest.slice(at+2)];
+ let rest=argv.filter(arg=>arg!=='--aceitar-head');
+ const take=(flag:string)=>{
+  const at=rest.indexOf(flag);if(at<0)return undefined;
+  const value=rest[at+1];
+  if(!value||value.startsWith('-'))throw new Error(usage);
+  rest=[...rest.slice(0,at),...rest.slice(at+2)];
+  return value;
+ };
+ const ref=take('--para'),since=take('--desde');
+ if((acceptHead||since!==undefined)&&ref===undefined)throw new Error(usage);
+ const args=rest;
  const [installation,name]=args;
  if(!installation||installation.startsWith('-')||args.length>2||(name!==undefined&&(!name||name.startsWith('-'))))throw new Error(usage);
  const checkout=deps.root??root;
  const git=deps.git??runGit;
+ const log=deps.log??(line=>console.error(line));
  const file=resolve(installation);
  const config=await loadInstallation(file).catch(()=>{throw new Error('Instalação inválida. Confira o caminho, o JSON e as permissões do arquivo.');});
  if(config.activation!=='personal')throw new Error('A atualização exige uma instalação pessoal.');
@@ -181,57 +229,97 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
   const dirty=await trackedChanges(git,checkout);
   if(head!==promoted||dirty)throw new Error(`O checkout vivo (${head.slice(0,8)}${dirty?' com alterações':''}) difere do commit promovido (${promoted.slice(0,8)}). Sem --para a atualização só reaplica o código promovido: promova com npm run personal:update -- ${file} --para <commit>, ou volte o checkout ao commit promovido.`);
  }
- const promotion=ref===undefined?undefined:await planPromotion(checkout,ref,file,git,promoted,acceptHead,timers);
+ const promotion=ref===undefined?undefined:await planPromotion(checkout,ref,file,git,promoted,acceptHead,timers,since);
+ if(promotion){
+  // The old gateway keeps serving until its restart; an exam running across the switch would mix code and schema.
+  const exams=await (deps.examsRunning??defaultExamsRunning)(file).catch(()=>[] as string[]);
+  if(exams.length)throw new Error(`Há exame em andamento (${exams.join('; ')}). Nada foi movido. Espere com npm run personal:status -- ${file} --esperar e promova depois.`);
+  for(const note of promotion.notes)log(`Atenção: ${note}.`);
+ }
+ // Before any rewrite: a timer the owner disabled stays disabled.
+ const before=promotion?await timerStates(timers,control):new Map<string,{loaded:boolean;enabled:boolean}>();
  await stage(()=> (deps.backup??(path=>run('npm',['run','personal:backup','--',path],checkout)))(file),
   'Backup ou restore-check falhou. Confira o diagnóstico acima, o destino do backup e o acesso ao banco, depois rode personal:update novamente.');
  const moved=promotion!==undefined&&promotion.previous!==promotion.target;
  const startTimers=`systemctl --user start ${timers.join(' ')}`;
- if(moved){
-  // The timers start fresh processes from the checkout's files: none may run between the fast-forward and the migrated restart.
-  await stage(()=>control(['stop',...timers]),`Não foi possível parar os timers da instalação; nada foi movido. Confira systemctl --user list-timers e, se algum ficou parado, rode ${startTimers}.`);
-  const drained=await drainScheduled(scheduled,control,deps);
-  if(drained!==true){
-   await control(['start',...await enabledTimers(timers,control)]).catch(()=>{/* the message says how */});
-   throw new Error(`O serviço agendado ${drained} ainda roda depois de ${SCHEDULED_DRAIN_MS/60_000} min; nada foi movido e os timers foram religados (confira com systemctl --user list-timers). Espere ele terminar e rode de novo.`);
-  }
-  // Stays on its branch: only a fast-forward, checked above.
-  await stage(()=>git(checkout,['merge','--ff-only','--end-of-options',promotion.target]),
-   `O avanço rápido de ${checkout} para ${promotion.target.slice(0,8)} falhou e os timers estão parados. Confira git -C ${checkout} status e religue os timers com ${startTimers}.`);
- }
- const recovery=moved?` O checkout já está em ${promotion.target.slice(0,8)}; para voltar ao código anterior rode git -C ${checkout} reset --hard ${promotion.previous} (decisão do gerente). ${config.dataDirectory}/promoted.json não foi gravado. Os timers ficaram parados: religue-os com ${startTimers} só quando o gateway rodar o código certo.`:'';
- const changed=promotion?.changed??[];
+ const retry=promotion?` Para repetir: npm run personal:update -- ${file}${name?` ${name}`:''} --para ${promotion.target} --aceitar-head${moved?` --desde ${promotion.previous}`:''}.`:'';
+ let fastForwarded=false,filterRestarted=false;
  const filter=`agent-control-docker-filter-${service}.service`;
- const gatewayFailure=`O gateway não ficou estável após a migração. Rode ${journal}, corrija a falha e confira a unidade antes de usar o painel.`;
- const url=`http://${config.http.listen}:${config.http.port}/`;
+ const recovery=()=>!promotion?'':(fastForwarded
+  ?` O checkout já está em ${promotion.target.slice(0,8)}; para voltar ao código anterior rode git -C ${checkout} reset --hard ${promotion.previous} (decisão do gerente).`
+  :'')+` ${config.dataDirectory}/promoted.json não foi gravado.`
+  +(filterRestarted?` O filtro do Docker (${filter}) já roda o código novo: depois de voltar o checkout, reinicie-o com systemctl --user restart ${filter}.`:'')
+  +(moved?` Os timers ficaram parados: religue-os com ${startTimers} só quando o gateway rodar o código certo.`:` Se os timers foram parados à mão, religue-os com ${startTimers} só quando o gateway rodar o código certo.`)
+  +retry;
+ let removeSignal:(()=>void)|undefined;
  try{
-  await stage(()=> (deps.initialize??(path=>run(process.execPath,['--import','tsx','src/server-main.ts','initialize',path],checkout)))(file),
-   'Initialize falhou. Confira o erro da migração e o acesso ao banco. O backup foi conferido. Corrija a causa antes de tentar novamente.');
-  await checkTarget();
-  // The gateway reaches Docker only through the filter (Requires=): new filter code needs its own restart.
-  if(changed.includes('src/docker-filter.ts'))await stage(()=>control(['restart',filter]),
-   `O reinício do filtro do Docker (${filter}) falhou após a migração. Rode journalctl --user -u ${filter} -n 80.`);
-  // Right after systemd hit StartLimitBurst a plain restart is refused; clearing the failed state also zeroes NRestarts.
-  await control(['reset-failed',unit]).catch(()=>{/* not failed: nothing to clear */});
-  await stage(()=>control(['restart',unit]),
-   `O reinício de ${unit} falhou após a migração. Confira a unidade instalada e rode ${journal}.`);
-  const checkStable=await waitForGateway(unit,deps).catch(()=>{throw new Error(gatewayFailure);});
-  await stage(async()=>{
-   if(!await (deps.panel??panelResponds)(url))throw new Error('PANEL_UNAVAILABLE');
-  },`O painel não serviu HTML em ${url}. Confira o build do painel e rode ${journal}.`);
-  await stage(checkStable,gatewayFailure);
- }catch(error){throw new Error((error as Error).message+recovery);}
- if(!promotion)return `Atualização concluída. Gateway estável e painel disponível em ${url}.`;
- const notes:string[]=[];
- if(promotion.first||changed.some(path=>timerTemplates.has(path)))await stage(()=> (deps.timers??(path=>run(process.execPath,['scripts/personal-timers.mjs',path],checkout)))(file),
-  `O gateway foi promovido, mas a regravação dos timers falhou e eles podem estar parados. Rode npm run personal:timers -- ${file}.`);
- else notes.push('timers sem mudança');
- const enabled=await enabledTimers(timers,control);
- if(enabled.length)await stage(()=>control(['start',...enabled]),`O gateway foi promovido, mas os timers não religaram. Rode ${startTimers}.`);
- if(promotion.first||changed.some(path=>serviceTemplates.has(path)))notes.push(`${promotion.first?'primeira promoção':'o modelo da unidade do gateway mudou'}: rode npm run personal:services -- ${file}${name?` ${name}`:''}`);
- if(changed.some(path=>panelSource.test(path)))notes.push('o painel mudou: construa com npm run personal:painel (primeiro numa pasta temporária)');
- await stage(()=>writePromoted(config.dataDirectory,promotion.target,new Date()),
-  `O gateway foi promovido, mas ${config.dataDirectory}/promoted.json não foi gravado; o vigia vai avisar até a próxima atualização.`);
- return `Atualização concluída em ${promotion.target.slice(0,8)} (antes ${promotion.previous.slice(0,8)}). Gateway estável e painel disponível em ${url}.${notes.length?` ${notes.join('; ')}.`:''}`;
+  if(moved){
+   const loaded=timers.filter(timer=>before.get(timer)?.loaded);
+   log(`Timers da instalação parados durante a promoção. Se ela for interrompida, religue-os com: ${startTimers}`);
+   // Leaves with the timers as they were before the fast-forward, or with the way back after it.
+   removeSignal=(deps.onSignal??defaultOnSignal)(()=>{
+    void (async()=>{
+     if(!fastForwarded){
+      await control(['start',...timers.filter(timer=>before.get(timer)?.enabled)]).catch(()=>{/* the line below says how */});
+      log(`Promoção interrompida antes do avanço: nada foi movido e os timers habilitados foram religados (confira com systemctl --user list-timers; se faltar algum: ${startTimers}).`);
+     }else log(`Promoção interrompida depois do avanço.${recovery()}`);
+     (deps.exit??(code=>process.exit(code)))(1);
+    })();
+   });
+   // The timers start fresh processes from the checkout's files: none may run between the fast-forward and the migrated restart.
+   // A timer that is not loaded is already stopped.
+   if(loaded.length)await stage(()=>control(['stop',...loaded]),`Não foi possível parar os timers da instalação; nada foi movido. Confira systemctl --user list-timers e, se algum ficou parado, rode ${startTimers}.`);
+   const drained=await drainScheduled(scheduled,control,deps,log);
+   if(drained!==true){
+    await control(['start',...timers.filter(timer=>before.get(timer)?.enabled)]).catch(()=>{/* the message says how */});
+    throw new Error(`O serviço agendado ${drained} ainda roda depois de ${SCHEDULED_DRAIN_MS/60_000} min; nada foi movido e os timers foram religados (confira com systemctl --user list-timers). Espere ele terminar e rode de novo.`);
+   }
+   // Stays on its branch: only a fast-forward, checked above.
+   await stage(()=>git(checkout,['merge','--ff-only','--end-of-options',promotion.target]),
+    `O avanço rápido de ${checkout} para ${promotion.target.slice(0,8)} falhou e os timers estão parados. Confira git -C ${checkout} status e religue os timers com ${startTimers}.`);
+   fastForwarded=true;
+  }
+  const changed=promotion?.changed??[];
+  const gatewayFailure=`O gateway não ficou estável após a migração. Rode ${journal}, corrija a falha e confira a unidade antes de usar o painel.`;
+  const url=`http://${config.http.listen}:${config.http.port}/`;
+  try{
+   await stage(()=> (deps.initialize??(path=>run(process.execPath,['--import','tsx','src/server-main.ts','initialize',path],checkout)))(file),
+    'Initialize falhou. Confira o erro da migração e o acesso ao banco. O backup foi conferido. Corrija a causa antes de tentar novamente.');
+   await checkTarget();
+   // The gateway reaches Docker only through the filter (Requires=): new filter code needs its own restart.
+   if(changed.includes('src/docker-filter.ts')){
+    filterRestarted=true;
+    await stage(()=>control(['restart',filter]),`O reinício do filtro do Docker (${filter}) falhou após a migração. Rode journalctl --user -u ${filter} -n 80.`);
+   }
+   // Right after systemd hit StartLimitBurst a plain restart is refused; clearing the failed state also zeroes NRestarts.
+   await control(['reset-failed',unit]).catch(()=>{/* not failed: nothing to clear */});
+   await stage(()=>control(['restart',unit]),
+    `O reinício de ${unit} falhou após a migração. Confira a unidade instalada e rode ${journal}.`);
+   const checkStable=await waitForGateway(unit,deps).catch(()=>{throw new Error(gatewayFailure);});
+   await stage(async()=>{
+    if(!await (deps.panel??panelResponds)(url))throw new Error('PANEL_UNAVAILABLE');
+   },`O painel não serviu HTML em ${url}. Confira o build do painel e rode ${journal}.`);
+   await stage(checkStable,gatewayFailure);
+  }catch(error){throw new Error((error as Error).message+recovery());}
+  if(!promotion)return `Atualização concluída. Gateway estável e painel disponível em ${url}.`;
+  removeSignal?.();removeSignal=undefined;
+  const notes:string[]=[...promotion.notes];
+  if(promotion.first||changed.some(path=>timerTemplates.has(path))){
+   await stage(()=> (deps.timers??(path=>run(process.execPath,['scripts/personal-timers.mjs',path],checkout)))(file),
+    `O gateway foi promovido, mas a regravação dos timers falhou e eles podem estar parados. Rode npm run personal:timers -- ${file}.`);
+   // personal:timers enables every timer: one that was installed but disabled goes back to disabled.
+   const disabled=timers.filter(timer=>before.get(timer)?.loaded&&!before.get(timer)?.enabled);
+   if(disabled.length)await stage(()=>control(['disable','--now',...disabled]),
+    `O gateway foi promovido, mas os timers que estavam desabilitados (${disabled.join(' ')}) ficaram habilitados. Rode systemctl --user disable --now ${disabled.join(' ')}.`);
+  }else notes.push('timers sem mudança');
+  const enabled=await enabledTimers(timers,control);
+  if(enabled.length)await stage(()=>control(['start',...enabled]),`O gateway foi promovido, mas os timers não religaram. Rode ${startTimers}.`);
+  if(promotion.first||changed.some(path=>serviceTemplates.has(path)))notes.push(`${promotion.first?'primeira promoção':'o modelo da unidade do gateway mudou'}: rode npm run personal:services -- ${file}${name?` ${name}`:''}`);
+  if(changed.some(path=>panelSource.test(path)))notes.push('o painel mudou: construa com npm run personal:painel (primeiro numa pasta temporária)');
+  await stage(()=>writePromoted(config.dataDirectory,promotion.target,new Date()),
+   `O gateway foi promovido, mas ${config.dataDirectory}/promoted.json não foi gravado; o vigia vai avisar até a próxima atualização.`);
+  return `Atualização concluída em ${promotion.target.slice(0,8)} (antes ${promotion.previous.slice(0,8)}). Gateway estável e painel disponível em ${url}.${notes.length?` ${notes.join('; ')}.`:''}`;
+ }finally{removeSignal?.();}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
