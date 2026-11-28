@@ -1,5 +1,6 @@
 import {readFileSync} from 'node:fs';
-import {resolve} from 'node:path';
+import {stat} from 'node:fs/promises';
+import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {Refusal} from './contracts.ts';
 import {loadInstallation} from './installation.ts';
@@ -13,6 +14,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const WAIT_BASE_MS = 5_000;
 const WAIT_MAX_MS = 60_000;
 const DEFAULT_WAIT_MINUTES = 24 * 60;
+/** With no progress row in the scope after this long, the exam was refused before it began: `--esperar` gives up. */
+export const APPEAR_WAIT_MS = 10 * 60_000;
+/** A `running` row without a PID whose file has not changed for this long is abandoned. */
+export const STALE_WITHOUT_PID_MS = 6 * 60 * 60_000;
 
 export type StatusArgs = {installationPath: string; target?: string; wait: boolean; untilMinutes: number; json: boolean};
 
@@ -60,9 +65,10 @@ export function processStartedAt(pid: number): number | null {
   } catch { return null; }
 }
 
-function stateOf(row: VerificationProgress, alive: (pid: number) => boolean, startOf: (pid: number) => number | null): ExamState {
+function stateOf(row: VerificationProgress, alive: (pid: number) => boolean, startOf: (pid: number) => number | null,
+  now: number, updatedAt: number | null): ExamState {
   if (row.status === 'running') {
-    if (row.pid === undefined) return 'em-andamento';
+    if (row.pid === undefined) return updatedAt !== null && now - updatedAt > STALE_WITHOUT_PID_MS ? 'abandonado' : 'em-andamento';
     if (!alive(row.pid)) return 'abandonado';
     const processStart = startOf(row.pid);
     const examStart = Date.parse(row.startedAt);
@@ -75,8 +81,10 @@ function stateOf(row: VerificationProgress, alive: (pid: number) => boolean, sta
 }
 
 export function examStatusRow(project: {id: string; label: string}, row: VerificationProgress, now: number,
-  alive: (pid: number) => boolean = processAlive, startOf: (pid: number) => number | null = processStartedAt): ExamStatusRow {
-  const state = stateOf(row, alive, startOf);
+  alive: (pid: number) => boolean = processAlive, startOf: (pid: number) => number | null = processStartedAt,
+  /** Last change of the progress file (ms), read only for a running row without a PID. */
+  updatedAt: number | null = null): ExamStatusRow {
+  const state = stateOf(row, alive, startOf, now, updatedAt);
   const started = Date.parse(row.startedAt);
   const elapsedMs = row.durationMs ?? (Number.isFinite(started) ? Math.max(0, now - started) : 0);
   const judged = row.judged ?? null;
@@ -101,7 +109,8 @@ export function formatStatusRow(row: ExamStatusRow): string {
   if (row.msPerJob !== null) parts.push(`média ${minutes(row.msPerJob)} por item`);
   if (row.etaAt) parts.push(`previsão de fim ${row.etaAt}`);
   if (row.pid !== null) parts.push(`pid ${row.pid}`);
-  if (row.state === 'abandonado') parts.push('o processo morreu sem resultado; rode o exame de novo');
+  if (row.state === 'abandonado') parts.push(row.pid === null ? 'o andamento não muda há mais de 6 h; rode o exame de novo'
+    : 'o processo morreu sem resultado; rode o exame de novo');
   return parts.join(', ') + '.';
 }
 
@@ -120,7 +129,13 @@ async function loadProjects(path: string): Promise<{dataDirectory: string; proje
   return {dataDirectory: config.dataDirectory, projects: [config.project, ...config.projects].map(item => ({id: item.id, label: item.label}))};
 }
 
-type Row = (project: Project, row: VerificationProgress) => ExamStatusRow;
+type Row = (project: Project, row: VerificationProgress, updatedAt: number | null) => ExamStatusRow;
+
+/** Modification time of a running row's file when it has no PID to check; null otherwise or when unreadable. */
+async function updatedAtWithoutPid(dataDirectory: string, projectId: string, row: VerificationProgress): Promise<number | null> {
+  if (row.status !== 'running' || row.pid !== undefined || !/^[A-Za-z0-9_-]{1,80}$/u.test(row.id)) return null;
+  try { return (await stat(join(dataDirectory, 'verificacoes', projectId, 'andamento', `${row.id}.json`))).mtimeMs; } catch { return null; }
+}
 
 /** Every row of the scope: the run named, the project named, or all projects. */
 async function scoped(dataDirectory: string, projects: readonly Project[], target: string | undefined, toRow: Row): Promise<ExamStatusRow[]> {
@@ -129,7 +144,7 @@ async function scoped(dataDirectory: string, projects: readonly Project[], targe
   const rows: ExamStatusRow[] = [];
   for (const item of project ? [project] : projects) {
     const progress = await readVerificationProgress(dataDirectory, item.id, {all: true}).catch(() => [] as VerificationProgress[]);
-    for (const row of progress) rows.push(toRow(item, row));
+    for (const row of progress) rows.push(toRow(item, row, await updatedAtWithoutPid(dataDirectory, item.id, row)));
   }
   return target && !project ? rows.filter(row => row.runId === target) : rows;
 }
@@ -158,7 +173,8 @@ const keyOf = (row: ExamStatusRow) => `${row.projectId}/${row.runId}`;
  * `personal:status`. Without `--esperar` it shows and leaves (0). With `--esperar` it blocks in this process, with a growing
  * wait and no pgrep, until every exam it follows ends: 0 when at least one was followed and all finished, 2 when one stopped,
  * failed, came out incomplete or was abandoned, 3 when `--ate` ran out first. With nothing running yet (an exam just launched
- * in the background, whose progress file comes after the lease) it waits for one to appear in the scope, never exiting 0.
+ * in the background, whose progress file comes after the lease) it waits for one to appear in the scope, never exiting 0;
+ * when none appears within 10 minutes (the exam was refused before it began) it exits 3.
  */
 export async function runPersonalStatus(argv: readonly string[], deps: StatusDeps = {}): Promise<StatusOutcome> {
   const args = parseStatusArgs(argv);
@@ -167,7 +183,7 @@ export async function runPersonalStatus(argv: readonly string[], deps: StatusDep
   const startOf = deps.startedAt ?? processStartedAt;
   const sleep = deps.sleep ?? (ms => new Promise<void>(done => setTimeout(done, ms)));
   const {dataDirectory, projects} = await (deps.load ?? loadProjects)(args.installationPath);
-  const toRow: Row = (project, row) => examStatusRow(project, row, now(), alive, startOf);
+  const toRow: Row = (project, row, updatedAt) => examStatusRow(project, row, now(), alive, startOf, updatedAt);
   const runTarget = Boolean(args.target && UUID.test(args.target) && !projects.some(item => item.id === args.target));
   if (!args.wait) {
     const rows = await collect(dataDirectory, projects, args.target, toRow);
@@ -184,8 +200,10 @@ export async function runPersonalStatus(argv: readonly string[], deps: StatusDep
   const initial = await scoped(dataDirectory, projects, args.target, toRow);
   const known = new Set(initial.map(keyOf));
   const followed = new Set((runTarget ? initial : initial.filter(row => row.state === 'em-andamento')).map(keyOf));
-  while (followed.size === 0 && now() < deadline) {
-    await pause();
+  // An exam refused before its progress file existed never appears: give up after APPEAR_WAIT_MS, not after `--ate`.
+  const appearDeadline = Math.min(deadline, now() + APPEAR_WAIT_MS);
+  while (followed.size === 0 && now() < appearDeadline) {
+    await sleep(Math.min(schedule.waitMs(attempt++), Math.max(0, appearDeadline - now())));
     for (const row of await scoped(dataDirectory, projects, args.target, toRow)) if (runTarget || !known.has(keyOf(row))) followed.add(keyOf(row));
   }
   let watched = initial.filter(row => followed.has(keyOf(row)));
@@ -202,7 +220,9 @@ export async function runPersonalStatus(argv: readonly string[], deps: StatusDep
   }
   const code: StatusOutcome['code'] = watched.length === 0 || watched.some(row => row.state === 'em-andamento') ? 3
     : watched.some(row => row.state !== 'concluido') ? 2 : 0;
-  const lines = watched.length ? watched.map(formatStatusRow) : [`Nenhum exame apareceu para esperar em ${args.untilMinutes} min.`];
+  const appearMinutes = Math.min(args.untilMinutes, APPEAR_WAIT_MS / 60_000);
+  const lines = watched.length ? watched.map(formatStatusRow) : [`Nenhum exame apareceu para esperar em ${appearMinutes} min.`
+    + (args.untilMinutes > appearMinutes ? ' O exame provavelmente foi recusado antes de começar: confira a saída do comando que o lançou.' : '')];
   if (code === 3 && watched.length) lines.push(`Tempo de espera esgotado (${args.untilMinutes} min); o exame segue rodando.`);
   return {code, rows: watched, lines, ...(args.json ? {json: JSON.stringify({code, exames: watched})} : {})};
 }

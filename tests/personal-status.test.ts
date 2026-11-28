@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, realpath, rm} from 'node:fs/promises';
+import {mkdtemp, realpath, rm, utimes} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {parseStatusArgs, processStartedAt, runPersonalStatus} from '../src/personal-status-cli.ts';
@@ -145,4 +145,38 @@ test('--esperar sem nenhum exame no prazo sai 3, nunca 0', async t => {
   const outcome = await runPersonalStatus(['inst.json', '--esperar', '--ate', '1'], {load, startedAt, now: () => clock, sleep: async ms => { clock += ms; }});
   assert.equal(outcome.code, 3);
   assert.match(outcome.lines[0]!, /Nenhum exame apareceu/);
+});
+
+test('--esperar sem nenhum arquivo de andamento desiste em 10 min, sem esperar as 24 h padrão', async t => {
+  const {load, startedAt} = await setup(t);
+  let clock = now();
+  const outcome = await runPersonalStatus(['inst.json', 'chatisp', '--esperar'], {load, startedAt, now: () => clock, sleep: async ms => { clock += ms; }});
+  assert.equal(outcome.code, 3);
+  assert.equal(clock - now(), 10 * 60_000);
+  assert.match(outcome.lines[0]!, /Nenhum exame apareceu para esperar em 10 min\. O exame provavelmente foi recusado antes de começar/);
+  // An exam that appears inside the 10 minutes is followed until `--ate`, past the 10 minutes.
+  const {root} = await setup(t);
+  const local = {load: async () => ({dataDirectory: root, projects: [{id: projectId, label: 'chatisp'}]}), startedAt};
+  clock = now();
+  let step = 0;
+  const followed = await runPersonalStatus(['inst.json', 'chatisp', '--esperar', '--ate', '60'], {...local, now: () => clock, sleep: async ms => {
+    clock += ms; step++;
+    if (step === 3) await writeExamProgress(root, projectId, running(runA));
+    if (clock - now() > 30 * 60_000 && step < 1000) { step = 1000; await writeExamProgress(root, projectId, {...running(runA), status: 'done', phase: 'done'}); }
+  }});
+  assert.equal(followed.code, 0);
+  assert.ok(clock - now() > 30 * 60_000);
+});
+
+test('linha running sem PID com o arquivo parado há mais de 6 h é abandonada', async t => {
+  const {root, load, startedAt} = await setup(t);
+  const stale = await writeExamProgress(root, projectId, running(runA, {pid: undefined}));
+  const fresh = await writeExamProgress(root, projectId, running(runB, {pid: undefined}));
+  await utimes(stale, new Date(now() - 7 * 3600_000), new Date(now() - 7 * 3600_000));
+  await utimes(fresh, new Date(now() - 3600_000), new Date(now() - 3600_000));
+  const outcome = await runPersonalStatus(['inst.json', 'chatisp'], {load, now, startedAt});
+  assert.deepEqual(outcome.rows.map(row => [row.runId, row.state]), [[runA, 'abandonado'], [runB, 'em-andamento']]);
+  assert.match(outcome.lines[0]!, /não muda há mais de 6 h/);
+  const waited = await runPersonalStatus(['inst.json', runA, '--esperar'], {load, now, startedAt, sleep: async () => assert.fail('não devia esperar')});
+  assert.equal(waited.code, 2);
 });
