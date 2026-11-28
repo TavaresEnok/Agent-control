@@ -373,7 +373,10 @@ export async function runDesignModule(input: DesignModuleInput): Promise<DesignM
     ...(brand.comparison && brand.comparison.categories.length > 0 ? [BRAND_TOOL] : []),
   ]);
   const raw = {...designRawDocument(target.origin, findings), ferramentas: ranTools};
-  const note = [input.note, ...notes].filter(part => part && part.trim().length > 0).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+  // A lacuna de sessão vem primeiro, para o corte de 500 caracteres não a levar.
+  const sessionGap = (image?.notes ?? []).find(isSessionGapNote);
+  const note = [sessionGap, input.note, ...notes.filter(part => part !== sessionGap)]
+    .filter(part => part && part.trim().length > 0).join(' ').replace(/\s+/g, ' ').trim().slice(0, 500)
     || 'Verificação de design somente leitura concluída.';
   const referenceMarkdown = referenceSection(reference?.note, staged.references);
   const extras = reportExtras(
@@ -403,6 +406,7 @@ export async function runDesignModule(input: DesignModuleInput): Promise<DesignM
     visualMissing: examined.visualMissing,
     rawFindings: findings,
     screenFiles: chosen.screens.map(screen => screen.file),
+    imageNotes: image?.notes ?? [],
   });
   assertPasswordAbsent(input.login?.password, {
     gaps,
@@ -609,6 +613,9 @@ function stateName(state: unknown): string {
   return 'padrao';
 }
 
+/** Nota da imagem: login configurado e nenhuma célula salva com sessão. */
+const isSessionGapNote = (note: string) => note.startsWith('logado não capturado:');
+
 const ROUTE_DOWN = (finding: DesignRawFinding) => finding.tool === 'navegacao' && finding.rule === 'DESIGN-ROTA-INDISPONIVEL';
 
 /**
@@ -625,8 +632,11 @@ export function collectDesignGaps(input: {
   visualMissing: readonly {file: string; route: string}[];
   rawFindings: readonly DesignRawFinding[];
   screenFiles: readonly string[];
+  imageNotes?: readonly string[];
 }): DesignReportGap[] {
   const gaps: DesignReportGap[] = [];
+  // Login configurado e nenhuma célula com sessão: o exame só viu telas sem login.
+  if ((input.imageNotes ?? []).some(isSessionGapNote)) gaps.push({kind: 'estado', item: 'sessão', reason: 'logado não capturado'});
   if (!input.imageRan) gaps.push({kind: 'ferramenta', item: 'imagem', reason: 'não executada'});
   if (input.imageRan && input.plan !== undefined) {
     const shot = new Set(input.shots.map(item => `${item.route}\u001f${item.viewport}\u001f${item.theme}\u001f${item.state}`));
@@ -678,7 +688,7 @@ const COVERAGE_TOOL: Record<string, string> = {'axe-core': 'axe'};
 /** Notas da imagem que vão para a seção Estados: rota indisponível e rota que redirecionou. */
 export function imageStateNotes(notes: readonly string[]): string[] {
   // A lacuna de sessão da imagem (login configurado e nenhuma célula com sessão) também vai para Estados.
-  return notes.filter(note => note.includes('indisponível') || note.includes('redirecionou') || note.startsWith('logado não capturado:'));
+  return notes.filter(note => note.includes('indisponível') || note.includes('redirecionou') || isSessionGapNote(note));
 }
 
 /** Ferramentas que rodaram nesta rodada. A próxima rodada só compara o que as duas mediram. */

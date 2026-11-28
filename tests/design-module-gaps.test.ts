@@ -91,6 +91,18 @@ test('rota sem captura dá uma linha e nenhuma de largura; estado e largura falt
   ]);
 });
 
+test('login configurado sem nenhuma célula com sessão vira lacuna, não só nota', () => {
+  const capturedOnlyLogin = {
+    ...base,
+    plan: {routes: [{route: '/', themes: ['claro'], states: ['padrao']}], viewports: [375]},
+    shots: [shot('/', 375, 'claro', 'padrao')],
+  };
+  assert.deepEqual(collectDesignGaps({...capturedOnlyLogin, imageNotes: ['rota / redirecionou para /entrar', 'logado não capturado: nenhuma rota abriu com sessão']}),
+    [{kind: 'estado', item: 'sessão', reason: 'logado não capturado'}]);
+  assert.deepEqual(collectDesignGaps({...capturedOnlyLogin, imageNotes: ['logado não capturado']}), [],
+    'a nota antiga sem login configurado continua só nota');
+});
+
 test('sem imagem há uma linha só, e a imagem que rodou não gera essa linha', () => {
   assert.deepEqual(collectDesignGaps({...base, imageRan: false, plan}), [{kind: 'ferramenta', item: 'imagem', reason: 'não executada'}]);
   const full = collectDesignGaps({

@@ -562,9 +562,11 @@ export function redirectedTo(requested, landed) {
 /**
  * Com login configurado, a célula que abriu outro caminho não é a rota pedida (403, onboarding,
  * escolha de conta). Valem só: a raiz que leva aonde o login levou (landing) ou a um destino
- * declarado (successRoutes), e um prefixo de um segmento só na frente do caminho pedido
- * (/painel → /pt/painel, middleware de idioma). A rota do login nunca vale.
+ * declarado (successRoutes), e um prefixo de idioma na frente do caminho pedido (/painel → /pt/painel;
+ * na raiz, /pt e /pt + landing). A rota do login nunca vale.
  */
+const LOCALE_PREFIX = /^\/[a-z]{2,3}(?:[-_][A-Za-z]{2,4})?$/u;
+
 export function landedElsewhere(requested, landed, designLogin) {
   const moved = redirectedTo(requested, landed);
   if (moved === null) return null;
@@ -581,8 +583,16 @@ export function landedElsewhere(requested, landed, designLogin) {
   const to = plainPath(landed);
   const targets = [...(Array.isArray(designLogin?.successRoutes) ? designLogin.successRoutes : []),
     ...(typeof designLogin?.landing === 'string' ? [designLogin.landing] : [])];
-  if (from === '/' && targets.includes(route)) return null;
-  if (from !== '/' && to.endsWith(from) && /^\/[^/]+$/u.test(to.slice(0, to.length - from.length))) return null;
+  // Prefixo de idioma (/pt, /pt-BR, /en_us), nunca o primeiro segmento do caminho do login.
+  const loginHead = path === undefined ? undefined : `/${path.split('/')[1] ?? ''}`;
+  const locale = prefix => LOCALE_PREFIX.test(prefix) && prefix !== loginHead;
+  if (from === '/') {
+    if (targets.includes(route)) return null;
+    const head = `/${to.split('/')[1] ?? ''}`;
+    if (locale(head) && (to === head || targets.includes(to.slice(head.length)))) return null;
+    return moved;
+  }
+  if (to.endsWith(from) && locale(to.slice(0, to.length - from.length))) return null;
   return moved;
 }
 

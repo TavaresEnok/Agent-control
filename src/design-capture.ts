@@ -56,9 +56,6 @@ export const DESIGN_CAPTURE_HEIGHT: Record<DesignViewport, number> = {
 
 export const DESIGN_CAPTURE_METADATA_FILE = 'capturas.json';
 
-/** Tela cujo id diz que é a de login. Só ela recebe a captura sem sessão da raiz. */
-const LOGIN_SCREEN = /(?:login|entrar|signin|sign-in|acesso|auth)/iu;
-
 const SAFE_PNG = /^[A-Za-z0-9][A-Za-z0-9._-]*\.png$/;
 
 export type DesignCaptureDriver = {
@@ -266,11 +263,13 @@ export async function captureScreens(
   }
   await authenticate();
   // A página de login que abriu pode ser outra (a URL pedida redirecionou): essa sai num contexto novo.
-  // Na raiz compartilhável, só a tela do login vai sem sessão; outra tela em "/" não recebe a imagem do formulário.
+  // Login em "/" que sai dela (shared: false): sem sessão, "/" é o formulário por construção, então a tela
+  // em "/" é a de login. Com mais de uma tela em "/" não dá para saber qual é: nenhuma sai sem sessão.
   const loginPage = login === undefined || driver.resetSession === undefined ? undefined : driver.loginPage?.();
+  const rootScreens = new Set(entries.filter(entry => entry.prepared.ok && routeOf(entry.prepared.url) === '/').map(entry => entry.plan.screenId));
   const late = loginPage === undefined ? [] : entries.filter(entry => entry.prepared.ok && !anonymous.has(entry)
     && publicRoute(entry.prepared.url, loginPage) === true
-    && (routeOf(entry.prepared.url) !== '/' || LOGIN_SCREEN.test(entry.plan.screenId)));
+    && (routeOf(entry.prepared.url) !== '/' || rootScreens.size === 1));
   if (late.length > 0 && driver.resetSession !== undefined) {
     await driver.resetSession();
     for (const entry of late) {

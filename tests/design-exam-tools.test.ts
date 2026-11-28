@@ -105,6 +105,19 @@ test('redirecionamentos normais depois do login continuam medidos; login e camin
   assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/pt/br/dashboard', a), '/pt/br/dashboard', 'um segmento só');
   assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/xdashboard', a), '/xdashboard');
   assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/login/dashboard', {path: '/login/dashboard'}), '/login/dashboard');
+  assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/en_us/dashboard', a), null);
+  // Só a forma de idioma vale: administração, escolha de conta, onboarding e o login ficam fora.
+  for (const [requested, landed] of [['/users', '/admin/users'], ['/dashboard', '/select/dashboard'],
+    ['/dashboard', '/onboarding/dashboard'], ['/users', '/login/users']]) {
+    assert.equal(tools.landedElsewhere(`http://lab.local${requested}`, `http://lab.local${landed}`, a), landed, landed);
+  }
+  assert.equal(tools.landedElsewhere('http://lab.local/users', 'http://lab.local/en/users', {path: '/en/entrar'}), '/en/users',
+    'prefixo igual ao primeiro segmento do login');
+  // Na raiz: /<idioma> e /<idioma> + landing.
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/pt', a), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/pt-BR/dashboard', a), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/pt/onboarding', a), '/pt/onboarding');
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/admin', a), '/admin');
 });
 
 test('login configurado sem nenhuma célula com sessão deixa a lacuna registrada', () => {
