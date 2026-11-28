@@ -72,6 +72,12 @@ export function writePin({dataDirectory,image,builder,now=new Date()}){
  }finally{rmSync(temporary,{force:true});}
 }
 
+/** The launch check of exams and workers (disk at 95%, AC over storage.budgetGB), before any build. Throws when it refuses. */
+export function assertBuildSpace({run=defaultRun,productRoot=root,installationFile}){
+ const result=run(process.execPath,['--import','tsx','src/personal-build-gate.ts',installationFile],{cwd:productRoot,stdio:['ignore','inherit','inherit']});
+ if(!ok(result))throw new Error('BUILD_SPACE_REFUSED');
+}
+
 /** Records an image as a retention candidate through the product's own command. A failure is reported, never fatal. */
 export function registerCandidate({run=defaultRun,productRoot=root,installationFile,projectId,module,image}){
  const result=run(process.execPath,['--import','tsx','src/personal-maintenance-cli.ts',installationFile,'--registrar-imagem','--projeto',projectId,'--modulo',module,'--imagem',image],{cwd:productRoot,stdio:'ignore'});
@@ -90,6 +96,7 @@ export function buildCommonImage({run=defaultRun,installationFile,productRoot=ro
  const dataDirectory=config?.dataDirectory,projectId=config?.project?.id;
  if(typeof dataDirectory!=='string'||!dataDirectory.startsWith('/'))throw new Error('DATA_DIRECTORY_MISSING');
  const installation=installationName(dataDirectory),builder=builderName(file),tag=candidateTag(file);
+ assertBuildSpace({run,productRoot,installationFile:file});
  ensureBuilder({run,builder});
  const previous=readPin(dataDirectory);
  let image,failures;

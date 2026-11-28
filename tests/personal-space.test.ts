@@ -5,7 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Refusal} from '../src/contracts.ts';
-import {assertDiskSpaceForLaunch, assertSpaceBudgetForLaunch, launchDataDirectory, readSpaceVerdict, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useSpaceRemeasureForTests} from '../src/personal-disk.ts';
+import {assertDiskSpaceForLaunch, assertSpaceBudgetForLaunch, launchDataDirectory, readSpaceVerdict, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useDiskMeasureForTests, useSpaceRemeasureForTests} from '../src/personal-disk.ts';
+import {assertBuildSpace} from '../src/personal-build-gate.ts';
 import {moduleCliFailureText} from '../src/personal-module-cli.ts';
 import {spaceNotice} from '../src/personal-health.ts';
 import {alignLayers, dedicatedBuilder, GB, layerUnion, measureDocker, measureSpace, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
@@ -307,4 +308,25 @@ test('dependências Docker da instalação e o builder dedicado contam no AC, co
   assert.equal(space.containers, 3000);
   assert.equal(space.volumes, 12e6);
   assert.ok(problems.some(problem => /1 volume\(s\) sem nome nem rótulo do AC/.test(problem)), problems.join('; '));
+});
+
+test('o build de imagem passa pelo mesmo portão dos exames: disco e orçamento', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'personal-space-build-'));
+  const restoreDisk = useDiskMeasureForTests(async () => 50);
+  try {
+    const data = join(root, 'inst'), repo = join(root, 'repo');
+    await mkdir(data, {recursive: true, mode: 0o700});
+    await mkdir(repo, {recursive: true});
+    const file = join(data, 'installation.json');
+    await writeFile(file, JSON.stringify({schemaVersion: 1, mode: 'administration-only', activation: 'personal', databaseUrl: 'postgresql://ac:x@127.0.0.1:1/none',
+      dataDirectory: data, project: {id: randomUUID(), label: 'P', repo, owner: 'o@example.com'}, projects: [],
+      http: {listen: '127.0.0.1', port: 8765, publicOrigin: 'http://127.0.0.1:8765'}}) + '\n', {mode: 0o600});
+    await writeSpaceRecord(data, record(5 * GB, new Date()));
+    await assertBuildSpace(file);
+    await writeSpaceRecord(data, record(25 * GB, new Date()));
+    await assert.rejects(assertBuildSpace(file), {code: 'PERSONAL_SPACE_BUDGET_EXCEEDED'});
+    restoreDisk();
+    const full = useDiskMeasureForTests(async () => 96);
+    try { await assert.rejects(assertBuildSpace(file), {code: 'PERSONAL_DISK_FULL'}); } finally { full(); }
+  } finally { restoreDisk(); await rm(root, {recursive: true, force: true}); }
 });

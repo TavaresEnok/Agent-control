@@ -11,6 +11,7 @@ import {readFile} from 'node:fs/promises';
 import {basename,dirname,resolve,sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {installationName,ownerLabelArgs} from './ac-labels.mjs';
+import {assertBuildSpace} from './personal-tools-image.mjs';
 
 const root=resolve(import.meta.dirname,'..');
 const contextName=/^native-(planning|execution|tools)-image-[A-Za-z0-9]+$/;
@@ -81,6 +82,8 @@ async function main(){
  const elf=execFileSync('find',[npmRoot+'/@openai','-type','f','-name','codex','-size','+1M'],{encoding:'utf8'}).split('\n').map(line=>line.trim()).find(Boolean);
  if(!elf)throw Error('CODEX_ELF_NOT_FOUND');
  const sha=createHash('sha256').update(await readFile(elf)).digest('hex');
+ // The same check as a new exam or worker, before the contexts (hundreds of MB) and the builds.
+ try{assertBuildSpace({installationFile:file});}catch{console.error('Imagens não reconstruídas: espaço insuficiente (disco ou orçamento do Agent Control).');process.exit(2);}
  const prepare=(script)=>{
   const result=spawnSync(process.execPath,[resolve(import.meta.dirname,script),elf,sha],{env,encoding:'utf8',stdio:['inherit','pipe','inherit']});
   if(result.error||result.status)process.exit(result.status??1);

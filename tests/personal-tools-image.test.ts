@@ -114,6 +114,24 @@ test('a failed build pins nothing and still prunes only the dedicated builder',(
  }finally{l.cleanup();}
 });
 
+test('the build runs the launch space check first, and a refusal builds nothing',()=>{
+ const l=layout(),{run,calls}=daemon();
+ const gate=(call:Call)=>call.command===process.execPath&&call.args.includes('src/personal-build-gate.ts');
+ try{
+  assert.equal(buildCommonImage({run,installationFile:l.file,productRoot:l.product}).pinned,true);
+  const first=calls.findIndex(gate);
+  assert.ok(first>=0&&first<calls.findIndex(call=>call.command==='docker'),'the check precedes every docker call');
+  assert.deepEqual(calls[first]!.args.slice(-1),[l.file]);
+  calls.length=0;
+  const refusing=(command:string,args:string[],opts?:{env?:Record<string,string|undefined>})=>gate({command,args})?(calls.push({command,args}),{status:2,stdout:''}):run(command,args,opts);
+  assert.throws(()=>buildCommonImage({run:refusing,installationFile:l.file,productRoot:l.product}),/BUILD_SPACE_REFUSED/);
+  assert.equal(calls.filter(call=>call.command==='docker').length,0);
+  // personal:images (also the watch's automatic rebuild) runs the same check before preparing its contexts.
+  const images=readFileSync(join(import.meta.dirname,'..','scripts','personal-images.mjs'),'utf8');
+  assert.ok(images.indexOf('assertBuildSpace({installationFile:file})')>0&&images.indexOf('assertBuildSpace({installationFile:file})')<images.indexOf("prepare('prepare-native-planning-image.mjs')"));
+ }finally{l.cleanup();}
+});
+
 test('--manter-cache keeps the dedicated cache; a rebuild registers the previous common pin',()=>{
  const l=layout(),{run,calls}=daemon({builderExists:true});
  try{

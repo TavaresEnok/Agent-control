@@ -8,5 +8,6 @@ export function ensureBuilder(input:{run?:Run;builder:string}):'existing'|'creat
 export function proveImage(input:{run?:Run;image:string;installation:string}):string[];
 export function readPin(dataDirectory:string):string|undefined;
 export function writePin(input:{dataDirectory:string;image:string;builder:string;now?:Date}):void;
+export function assertBuildSpace(input:{run?:Run;productRoot?:string;installationFile:string}):void;
 export function registerCandidate(input:{run?:Run;productRoot?:string;installationFile:string;projectId:string;module:string;image:string}):boolean;
 export function buildCommonImage(input:{run?:Run;installationFile:string;productRoot?:string;keepCache?:boolean;now?:Date}):{pinned:boolean;image:string;builder:string;failures:string[];registered:string[];unregistered:string[]};
