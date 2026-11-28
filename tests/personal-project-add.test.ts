@@ -82,6 +82,22 @@ test('adding a repository registers it once, shares accounts and publishes polic
   await assert.rejects(()=>addPersonalProject(file,foreign,'Alheio'),/REPOSITORY_OF_ANOTHER_INSTALLATION/);
   await assert.rejects(()=>addPersonalProject(file,dbonly,'Banco'),/REPOSITORY_OF_ANOTHER_INSTALLATION/);
 
+  // Primary still without a conversation and on a detached HEAD: refused before any write (the connect would fail after them).
+  {
+   const pendingFile=join(data,'installation-pending.json');
+   await writeFile(pendingFile,JSON.stringify({...installation,managerTransport:undefined},null,2)+'\n',{mode:0o600});
+   const pendingBefore=await readFile(pendingFile);
+   execFileSync('git',['-C',primary,'checkout','-q','--detach'],{stdio:'ignore'});
+   try{
+    await assert.rejects(()=>addPersonalProject(pendingFile,secondary,'Segundo'),/REPOSITORY_BRANCH_REQUIRED/);
+   }finally{execFileSync('git',['-C',primary,'checkout','-q','main'],{stdio:'ignore'});}
+   assert.deepEqual(await readFile(pendingFile),pendingBefore);
+   await assert.rejects(()=>stat(join(data,'installation.json.before-add-Segundo')),{code:'ENOENT'});
+   const probe=new Ledger(fixture.url);
+   try{assert.equal((await probe.pool.query('SELECT 1 FROM ac_project_repositories WHERE repo=$1',[secondary])).rowCount,0);}
+   finally{await probe.close();}
+   await rm(pendingFile);
+  }
   // repo com modo 0775 é recusado com o código novo e nada é gravado (installation.json igual byte a byte e nenhum projeto novo no banco)
   const beforeFile=await readFile(file);
   check=new Ledger(fixture.url);

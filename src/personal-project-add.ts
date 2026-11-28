@@ -216,7 +216,7 @@ export async function addPersonalProject(installationPath:string,repository:stri
   if(options?.insideRoot)await assertRepositoryInsideRoot(options.insideRoot,repo);
   // Before any write: the connect step must be able to give each pending project its first policies.
   // Otherwise the project would sit half-added in installation.json and the ledger, and every retry would fail.
-  await assertConnectReady(ledger,config,project.id);
+  await assertConnectReady(ledger,config,project.id,project.repo);
   try{
    await projectRepositoryIdentity(repo);
   }catch{
@@ -239,7 +239,7 @@ export async function addPersonalProject(installationPath:string,repository:stri
 /** Read-only. Mirrors what personalConnect needs for the projects it will connect (the primary when it has no
  * conversation yet, and the one being added): an existing capacity revision or accounts for the first combo, and an
  * existing quality revision or one it can copy (the primary's, or the native bootstrap default). */
-async function assertConnectReady(ledger:Ledger,config:Installation,projectId:string){
+async function assertConnectReady(ledger:Ledger,config:Installation,projectId:string,repo:string){
  const listed=new Set((config.managerTransport?.contexts??[]).map(item=>item.projectId));
  const boot=Boolean(config.nativeBootstrap&&config.nativeBootstrap.state!=='disabled'&&config.nativeBootstrap.state!=='bench');
  const has=async(table:'ac_policy_revisions'|'ac_quality_policies',id:string)=>
@@ -247,6 +247,10 @@ async function assertConnectReady(ledger:Ledger,config:Installation,projectId:st
  const primary=config.project.id;
  const pending=[...(listed.has(primary)?[]:[primary]),...(projectId===primary?[]:[projectId])];
  for(const id of pending){
+  // personalConnect publishes the template on the checked-out branch: a detached HEAD would fail after the writes.
+  const checkout=id===primary?config.project.repo:repo;
+  try{execFileSync('/usr/bin/git',['-C',checkout,'symbolic-ref','--short','HEAD'],{stdio:['ignore','pipe','pipe']});}
+  catch{throw new Error('REPOSITORY_BRANCH_REQUIRED');}
   // A new project inherits the primary's accounts, so the combo is checked against them.
   if(!await has('ac_policy_revisions',id))await assertPersonalComboAccounts(ledger.pool,config.project.owner,primary,PERSONAL_FIRST_COMBO,config.dataDirectory);
   if(!await has('ac_quality_policies',id)&&!await has('ac_quality_policies',primary)&&!boot)throw new Refusal('QUALITY_POLICY_REQUIRED',409);
