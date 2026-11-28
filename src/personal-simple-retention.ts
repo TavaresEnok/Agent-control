@@ -162,8 +162,9 @@ async function trimJobDirectories(config:JobInstallation&{storage?:unknown},appl
  const lines:string[]=[];
  for(const name of names){
   if(!condemnedJob.test(name))continue;
-  const path=join(root,name),info=await lstat(path,{bigint:true});
-  if(!info.isDirectory())continue;
+  const path=join(root,name),info=await lstat(path,{bigint:true}).catch((error:NodeJS.ErrnoException)=>{if(error.code!=='ENOENT')throw error;});
+  // Finished by another pass meanwhile.
+  if(!info?.isDirectory())continue;
   if(apply)await releaseRegisteredDirectory(path,{dev:String(info.dev),ino:String(info.ino)}).then(()=>lines.push('Pasta de job removida (retomada) '+name),()=>lines.push('Pasta de job em remoção preservada (falha ao remover) '+name));
   else lines.push('Pasta de job em remoção, será concluída '+name);
  }
@@ -273,8 +274,8 @@ async function archivedQaCacheRetention(config:Pick<Installation,'dataDirectory'
  let names:string[];
  try{names=await readdir(root);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return lines;throw error;}
  for(const name of names.filter(item=>condemnedJob.test(item))){
-  const path=join(root,name),info=await lstat(path,{bigint:true});
-  if(!info.isDirectory())continue;
+  const path=join(root,name),info=await lstat(path,{bigint:true}).catch((error:NodeJS.ErrnoException)=>{if(error.code!=='ENOENT')throw error;});
+  if(!info?.isDirectory())continue;
   if(apply)await releaseRegisteredDirectory(path,{dev:String(info.dev),ino:String(info.ino)}).then(()=>lines.push('qa-cache removido (retomado) '+name),()=>lines.push('qa-cache em remoção preservado (falha ao remover) '+name));
   else lines.push('qa-cache em remoção, será concluído '+name);
  }
