@@ -213,9 +213,11 @@ test('notas de rota redirecionada e indisponível vão para Estados; as outras n
     'rota /conta redirecionou para /entrar',
     'rota indisponível (tela de erro do servidor de desenvolvimento) / 375 claro padrao',
     'O contêiner saiu com código 1.',
+    'logado não capturado: nenhuma rota abriu com sessão',
   ]), [
     'rota /conta redirecionou para /entrar',
     'rota indisponível (tela de erro do servidor de desenvolvimento) / 375 claro padrao',
+    'logado não capturado: nenhuma rota abriu com sessão',
   ]);
 });
 

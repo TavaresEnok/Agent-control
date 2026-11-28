@@ -128,14 +128,16 @@ test('o login grava o caminho da página que abriu, não o da URL pedida, e se a
   const state = await submitLogin(redirected.page, redirected.context, login, 'https://a.local', 'https://a.local/');
   assert.equal(state.designLogin.path, '/auth/entrar');
   assert.equal(state.designLogin.shared, false);
+  assert.equal(state.designLogin.landing, '/painel', 'aonde a entrada levou');
   const spa = loginFixture('https://a.local/', 'https://a.local/');
   const same = await submitLogin(spa.page, spa.context, login, 'https://a.local', 'https://a.local/');
   assert.equal(same.designLogin.path, '/');
   assert.equal(same.designLogin.shared, true);
+  assert.equal(same.designLogin.landing, undefined);
   assert.equal(publicRoute('https://a.local/', same.designLogin), false, 'login e painel no mesmo "/"');
 });
 
-test('rota pública que mostra o formulário ou cai no login não conta como capturada; a tela de login conta', async () => {
+test('rota pública que cai no login ou em outro origin pediu login; formulário parecido não conta', async () => {
   const login = {path: '/entrar', usernameSelector: '#u', passwordSelector: '#p', submitSelector: '#s'};
   const shown = new Set<string>();
   const frame = {
@@ -148,8 +150,10 @@ test('rota pública que mostra o formulário ou cai no login não conta como cap
   assert.equal(await check('https://a.local/sobre', 'https://a.local/entrar?volta=%2Fsobre'), true);
   assert.equal(await check('https://a.local/sobre', 'https://sso.local/login'), true);
   for (const selector of ['#u', '#p', '#s']) shown.add(selector);
-  assert.equal(await check('https://a.local/sobre', 'https://a.local/sobre'), true);
+  assert.equal(await check('https://a.local/cadastro', 'https://a.local/cadastro'), false,
+    'cadastro, esqueci a senha ou home com caixa de login continuam disponíveis');
   assert.equal(await check('https://a.local/entrar', 'https://a.local/entrar'), false, 'a própria tela de login');
+  assert.equal(await check('https://a.local/sobre', 'https://a.local/sobre'), false, 'formulário visível na página pública não basta');
 });
 
 test('login.path com barra final ainda reconhece a perda de sessão; a própria tela de login não conta', async () => {

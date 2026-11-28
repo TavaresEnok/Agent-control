@@ -6,7 +6,7 @@ import {publicLoginRecord, type DesignLogin, type PublicLoginRecord} from './des
 import {isDesignStatePath, parseDesignActionStep, type DesignActionStep} from './design-project-config.ts';
 import {DESIGN_VIEWPORTS, type DesignViewport} from './design-types.ts';
 // @ts-expect-error módulo da imagem, em JavaScript puro
-import {publicRoute} from '../deploy/design-tools/login-decision.mjs';
+import {loginRoute, publicRoute} from '../deploy/design-tools/login-decision.mjs';
 
 export type {DesignLogin, PublicLoginRecord};
 
@@ -55,6 +55,9 @@ export const DESIGN_CAPTURE_HEIGHT: Record<DesignViewport, number> = {
 };
 
 export const DESIGN_CAPTURE_METADATA_FILE = 'capturas.json';
+
+/** Tela cujo id diz que é a de login. Só ela recebe a captura sem sessão da raiz. */
+const LOGIN_SCREEN = /(?:login|entrar|signin|sign-in|acesso|auth)/iu;
 
 const SAFE_PNG = /^[A-Za-z0-9][A-Za-z0-9._-]*\.png$/;
 
@@ -179,7 +182,6 @@ export async function captureScreens(
       throw new Refusal('DESIGN_CAPTURE_LOGIN_FAILED');
     }
   };
-  await authenticate();
   const captures: DesignCaptureRecord[] = [];
   const skipped: DesignCaptureSkip[] = [];
   const files: {fileName: string; bytes: Buffer}[] = [];
@@ -244,20 +246,42 @@ export async function captureScreens(
     }
   };
   const entries = plans.map(plan => ({plan, prepared: preparePlan(driver, baseUrl, plan)}));
-  // Logada, a tela de login pode redirecionar para o painel e ser salva como login. Ela sai antes,
-  // num contexto novo sem sessão; depois a sessão é aberta de novo para as outras rotas.
+  const anonymous = new Set<(typeof entries)[number]>();
+  const routeOf = (url: string): string | undefined => {
+    try {
+      return loginRoute(new URL(url)) as string;
+    } catch {
+      return undefined;
+    }
+  };
+  // Logada, a tela de login pode redirecionar para o painel e ser salva como login. Ela sai sem sessão.
+  // Com o caminho do login já na configuração (fora da raiz), sai antes da primeira entrada, no contexto novo.
+  const configured = login === undefined ? undefined : routeOf(options?.loginUrl ?? baseUrl);
+  if (configured !== undefined && configured !== '/') {
+    for (const entry of entries) {
+      if (!entry.prepared.ok || routeOf(entry.prepared.url) !== configured) continue;
+      anonymous.add(entry);
+      await runPlan(entry.plan, entry.prepared, true);
+    }
+  }
+  await authenticate();
+  // A página de login que abriu pode ser outra (a URL pedida redirecionou): essa sai num contexto novo.
+  // Na raiz compartilhável, só a tela do login vai sem sessão; outra tela em "/" não recebe a imagem do formulário.
   const loginPage = login === undefined || driver.resetSession === undefined ? undefined : driver.loginPage?.();
-  const anonymous = loginPage === undefined
-    ? []
-    : entries.filter(entry => entry.prepared.ok && publicRoute(entry.prepared.url, loginPage) === true);
-  if (anonymous.length > 0 && driver.resetSession !== undefined) {
+  const late = loginPage === undefined ? [] : entries.filter(entry => entry.prepared.ok && !anonymous.has(entry)
+    && publicRoute(entry.prepared.url, loginPage) === true
+    && (routeOf(entry.prepared.url) !== '/' || LOGIN_SCREEN.test(entry.plan.screenId)));
+  if (late.length > 0 && driver.resetSession !== undefined) {
     await driver.resetSession();
-    for (const entry of anonymous) await runPlan(entry.plan, entry.prepared, true);
+    for (const entry of late) {
+      anonymous.add(entry);
+      await runPlan(entry.plan, entry.prepared, true);
+    }
     await driver.resetSession();
     await authenticate();
   }
   for (const entry of entries) {
-    if (!anonymous.includes(entry)) await runPlan(entry.plan, entry.prepared, false);
+    if (!anonymous.has(entry)) await runPlan(entry.plan, entry.prepared, false);
   }
   const order = new Map(plans.map((plan, index) => [plan.fileName, index]));
   const byPlan = (a: {fileName: string}, b: {fileName: string}) => (order.get(a.fileName) ?? 0) - (order.get(b.fileName) ?? 0);

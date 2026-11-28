@@ -560,42 +560,62 @@ export function redirectedTo(requested, landed) {
 }
 
 /**
- * Com login configurado, a célula que abriu outra página não é a rota pedida (403, onboarding,
- * escolha de conta). Só vale a raiz que leva ao destino declarado do login (successRoutes).
+ * Com login configurado, a célula que abriu outro caminho não é a rota pedida (403, onboarding,
+ * escolha de conta). Valem só: a raiz que leva aonde o login levou (landing) ou a um destino
+ * declarado (successRoutes), e um prefixo de um segmento só na frente do caminho pedido
+ * (/painel → /pt/painel, middleware de idioma). A rota do login nunca vale.
  */
 export function landedElsewhere(requested, landed, designLogin) {
   const moved = redirectedTo(requested, landed);
   if (moved === null) return null;
-  const targets = Array.isArray(designLogin?.successRoutes) ? designLogin.successRoutes : [];
+  let url;
   try {
-    if (plainPath(requested) === '/' && targets.includes(loginRoute(new URL(landed)))) return null;
+    url = new URL(landed);
   } catch {
-    /* URL inválida: fica fora */
+    return moved;
   }
+  const route = loginRoute(url);
+  const path = loginPath(designLogin, url.origin);
+  if (path !== undefined && route === path) return moved;
+  const from = plainPath(requested);
+  const to = plainPath(landed);
+  const targets = [...(Array.isArray(designLogin?.successRoutes) ? designLogin.successRoutes : []),
+    ...(typeof designLogin?.landing === 'string' ? [designLogin.landing] : [])];
+  if (from === '/' && targets.includes(route)) return null;
+  if (from !== '/' && to.endsWith(from) && /^\/[^/]+$/u.test(to.slice(0, to.length - from.length))) return null;
   return moved;
 }
 
 /**
  * A tela de login que o host abriu entra no plano como pública, mesmo sem a descoberta no código
- * (página do servidor, outro app). A raiz só entra quando publicRoute a aceita.
+ * (página do servidor, outro app). A raiz só entra quando publicRoute a aceita. Quando a raiz vira
+ * pública (login em "/" que leva a outra rota), aonde o login levou entra como rota com sessão.
  */
 export function withLoginRoute(routes, designLogin, origin) {
   const path = loginPath(designLogin, origin);
   if (path === undefined || !publicRoute(new URL(path, origin).href, designLogin)) return routes;
-  const same = route => {
+  const planned = target => routes.some(route => {
     try {
-      return loginRoute(new URL(route.route, origin)) === path;
+      return loginRoute(new URL(route.route, origin)) === target;
     } catch {
       return false;
     }
-  };
-  if (routes.some(same)) return routes;
-  return [...routes, {
-    route: path,
+  });
+  const entry = (route, isPublic) => ({
+    route,
     themes: routes[0]?.themes ?? ['claro'],
     states: normalizeRouteStates(origin, ['padrao']).states,
-    public: true,
-  }];
+    public: isPublic,
+  });
+  const out = planned(path) ? [...routes] : [...routes, entry(path, true)];
+  const landing = typeof designLogin.landing === 'string' && designLogin.landing.startsWith('/') ? designLogin.landing : undefined;
+  if (path === '/' && landing !== undefined && landing !== '/' && !planned(landing)) out.push(entry(landing, false));
+  return out.length === routes.length ? routes : out;
+}
+
+/** Login configurado e nenhuma célula salva com sessão: o exame só viu telas abertas sem login. */
+export function sessionGapNote(loginConfigured, authCaptured) {
+  return loginConfigured && !authCaptured ? 'logado não capturado: nenhuma rota abriu com sessão' : null;
 }
 
 function writtenHost(value) {
@@ -1428,7 +1448,8 @@ async function main() {
         return;
       }
       if (login !== null && isPublic && await publicPageShowsLogin(page, url, login.designLogin)) {
-        markUnavailable(cell, 401, 'rota pública pediu login');
+        // Status 0: não é sessão perdida (o 401 marcaria DESIGN_CAPTURE_LOGIN_FAILED no host).
+        markUnavailable(cell, 0, 'rota pública levou ao login');
         return;
       }
       const overlay = () => probe(page, overlayProbe, [], DEV_OVERLAY, renderFailures, label);
@@ -1482,7 +1503,10 @@ async function main() {
         if (wide && cell.state === 'padrao') render.states = await probeStates(page, label);
         if (await lostSession()) return 'login';
       }
-      if (login !== null) saveShot();
+      if (login !== null) {
+        saveShot();
+        if (!isPublic) authCaptured = true;
+      }
       if (measureCell) {
         rememberStyles(styles);
         computed.push({route: cell.route, viewport: cell.viewport, theme: cell.theme, state: cell.state, samples});
@@ -1514,6 +1538,7 @@ async function main() {
   };
 
   let axeFinished = 0;
+  let authCaptured = false;
   let axeFindings = 0;
   if (browser || authenticated) {
     try {
@@ -1554,6 +1579,8 @@ async function main() {
     renderFailures.push('DESIGN_RENDER_FAILED sem navegador');
     keyboardFailures.push('DESIGN_KEYBOARD_FAILED sem navegador');
   }
+  const gap = sessionGapNote(login !== null, authCaptured);
+  if (gap) note(gap);
   let pa11yFindings = 0;
   let pa11yCells = 0;
   const pa11yFailures = [];

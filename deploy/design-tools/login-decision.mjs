@@ -118,17 +118,16 @@ export async function pageShowsLogin(page, requestedUrl, login, sessionRequired 
 
 /**
  * Célula pública (aberta sem sessão) que caiu no login: a rota declarada pública pede sessão.
- * A própria tela de login fica de fora. Outro origin também conta como login.
+ * Só conta a troca de origin ou a chegada na rota do login. Um formulário parecido (cadastro,
+ * esqueci a senha, caixa de login na home) não conta. A própria tela de login fica de fora.
  */
 export async function publicPageShowsLogin(page, requestedUrl, login) {
   const final = new URL(page.url());
   const requested = new URL(requestedUrl);
   if (final.origin !== requested.origin) return true;
   const path = loginPath(login, final.origin);
-  if (path !== undefined && loginRoute(requested) === path) return false;
-  if (path !== undefined && loginRoute(final) === path) return true;
-  const selectors = [login.usernameSelector, login.passwordSelector, login.submitSelector].filter(Boolean);
-  return selectors.length > 0 && await formVisible(page.mainFrame(), selectors);
+  if (path === undefined || loginRoute(requested) === path) return false;
+  return loginRoute(final) === path;
 }
 
 /** A resposta pode chegar durante ações ou auditorias, depois de goto. */
@@ -202,7 +201,8 @@ export async function submitLogin(page, context, login, origin, loginUrl) {
           successVisible,
         })) return {...state, designLogin: {
           // shared: a entrada ficou na mesma rota do login, que então também é a tela logada.
-          ...selectors, path: loginRoute(loginPage), shared: !left, sessionStorage,
+          // landing: aonde a entrada levou, quando saiu da tela de login.
+          ...selectors, path: loginRoute(loginPage), shared: !left, ...(left ? {landing: loginRoute(new URL(href))} : {}), sessionStorage,
         }};
       }
       await page.waitForTimeout(250);

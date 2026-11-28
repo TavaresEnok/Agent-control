@@ -17,6 +17,7 @@ const {classifyPa11yRun, coverageRows, failureText} = await import(new URL('../d
 const tools = await import(new URL('../deploy/design-tools/run-exam.mjs', import.meta.url).href) as {
   redirectedTo: (requested: string, landed: string) => string | null;
   landedElsewhere: (requested: string, landed: string, designLogin: unknown) => string | null;
+  sessionGapNote: (loginConfigured: boolean, authCaptured: boolean) => string | null;
   withLoginRoute: (routes: {route: string; themes: string[]; public?: boolean}[], designLogin: unknown, origin: string) =>
     {route: string; themes: string[]; states: {name: string}[]; public?: boolean}[];
   plainPath: (value: string) => string;
@@ -92,6 +93,26 @@ test('com login, a célula que abriu outro caminho fica indisponível; só a rai
   assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/painel', {}), '/painel');
 });
 
+test('redirecionamentos normais depois do login continuam medidos; login e caminho sem relação não', () => {
+  // Cenário A: login em /login, plano só com "/", e "/" logada vai para /dashboard sem successRoutes.
+  const a = {path: '/login', shared: false, landing: '/dashboard'};
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/dashboard', a), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/login?volta=%2F', a), '/login', 'a rota do login nunca vale');
+  assert.equal(tools.landedElsewhere('http://lab.local/', 'http://lab.local/onboarding', a), '/onboarding');
+  // Cenário B: middleware de idioma põe um segmento na frente.
+  assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/pt/dashboard', a), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/relatorios/mes', 'http://lab.local/pt-BR/relatorios/mes/', a), null);
+  assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/pt/br/dashboard', a), '/pt/br/dashboard', 'um segmento só');
+  assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/xdashboard', a), '/xdashboard');
+  assert.equal(tools.landedElsewhere('http://lab.local/dashboard', 'http://lab.local/login/dashboard', {path: '/login/dashboard'}), '/login/dashboard');
+});
+
+test('login configurado sem nenhuma célula com sessão deixa a lacuna registrada', () => {
+  assert.match(String(tools.sessionGapNote(true, false)), /^logado não capturado:/);
+  assert.equal(tools.sessionGapNote(true, true), null);
+  assert.equal(tools.sessionGapNote(false, false), null);
+});
+
 test('a tela de login que abriu entra no plano como pública, sem repetir rota nem tomar a raiz compartilhada', () => {
   const origin = 'http://lab.local';
   const routes = [{route: '/', themes: ['claro', 'escuro']}, {route: '/painel', themes: ['claro', 'escuro']}];
@@ -105,6 +126,13 @@ test('a tela de login que abriu entra no plano como pública, sem repetir rota n
   assert.equal(tools.withLoginRoute(routes, {}, origin), routes);
   const root = tools.withLoginRoute([{route: '/painel', themes: ['claro']}], {path: '/', shared: false}, origin);
   assert.deepEqual(root.map(route => [route.route, route.public]), [['/painel', undefined], ['/', true]]);
+  // Login em "/" que leva a /inicio: "/" fica pública e aonde o login levou entra com sessão.
+  const landing = tools.withLoginRoute([{route: '/', themes: ['claro']}], {path: '/', shared: false, landing: '/inicio'}, origin);
+  assert.deepEqual(landing.map(route => [route.route, route.public]), [['/', undefined], ['/inicio', false]]);
+  assert.equal(tools.withLoginRoute([{route: '/', themes: ['claro']}, {route: '/inicio', themes: ['claro']}],
+    {path: '/', shared: false, landing: '/inicio'}, origin).length, 2, 'landing já planejada não se repete');
+  assert.equal(tools.withLoginRoute([{route: '/', themes: ['claro']}], {path: '/login', shared: false, landing: '/inicio'}, origin).length, 2,
+    'fora da raiz só o login entra');
 });
 
 test('contraste e cor seguem o WCAG', () => {

@@ -677,7 +677,8 @@ const COVERAGE_TOOL: Record<string, string> = {'axe-core': 'axe'};
 
 /** Notas da imagem que vão para a seção Estados: rota indisponível e rota que redirecionou. */
 export function imageStateNotes(notes: readonly string[]): string[] {
-  return notes.filter(note => note.includes('indisponível') || note.includes('redirecionou'));
+  // A lacuna de sessão da imagem (login configurado e nenhuma célula com sessão) também vai para Estados.
+  return notes.filter(note => note.includes('indisponível') || note.includes('redirecionou') || note.startsWith('logado não capturado:'));
 }
 
 /** Ferramentas que rodaram nesta rodada. A próxima rodada só compara o que as duas mediram. */

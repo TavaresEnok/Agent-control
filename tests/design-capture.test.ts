@@ -525,3 +525,68 @@ test('a tela de login sai num contexto novo sem sessão; logada ela redirecionar
     await rm(directory, {recursive: true, force: true});
   }
 });
+
+/** Driver que registra navegação, sessão e verificação, com a página de login que o submit informa. */
+function sessionDriver(loginPage: {path: string; shared?: boolean}) {
+  const driver = fakeDriver();
+  const events: string[] = [];
+  let session = false;
+  const withSession: DesignCaptureDriver = {
+    ...driver,
+    async goto(url) {
+      events.push(`goto ${new URL(url).pathname} ${session ? 'logado' : 'anonimo'}`);
+    },
+    async resetSession() {
+      session = false;
+      events.push('reset');
+    },
+    async submitLogin() {
+      session = true;
+      events.push('login');
+    },
+    loginPage: () => loginPage,
+    async verifyAuthenticated(url) {
+      events.push(`verifica ${new URL(url).pathname}`);
+    },
+  };
+  return {withSession, events};
+}
+
+test('com o caminho do login na configuração, a tela de login sai antes da entrada e o login é um só', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'design-capture-login-first-'));
+  try {
+    const {withSession, events} = sessionDriver({path: '/auth/entrar', shared: false});
+    const plans = ['/painel', '/auth/entrar'].map((route, index): DesignCapturePlan => ({
+      screenId: String(index), route, viewport: 375, theme: 'claro', state: 'padrao', fileName: `tela-${index}.png`,
+    }));
+    const metadata = await captureScreens(withSession, BASE, plans, directory, {login, loginUrl: BASE + '/auth/entrar'});
+    assert.deepEqual(events, [
+      'goto /auth/entrar anonimo',
+      'goto /auth/entrar anonimo', 'login',
+      'goto /painel logado', 'verifica /painel', 'verifica /painel',
+    ]);
+    assert.deepEqual(metadata.captures.map(record => record.route), ['/painel', '/auth/entrar']);
+  } finally {
+    await rm(directory, {recursive: true, force: true});
+  }
+});
+
+test('login em "/" que sai dela: só a tela do login recebe a captura sem sessão da raiz', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'design-capture-login-root-'));
+  try {
+    const {withSession, events} = sessionDriver({path: '/', shared: false});
+    const plans = ['painel', 'entrar'].map((screenId, index): DesignCapturePlan => ({
+      screenId, route: '/', viewport: 375, theme: 'claro', state: 'padrao', fileName: `${screenId}-${index}.png`,
+    }));
+    const metadata = await captureScreens(withSession, BASE, plans, directory, {login, loginUrl: BASE + '/'});
+    assert.deepEqual(events, [
+      'goto / anonimo', 'login',
+      'reset', 'goto / anonimo',
+      'reset', 'goto / anonimo', 'login',
+      'goto / logado', 'verifica /', 'verifica /',
+    ], 'a tela "painel" em "/" sai com sessão, não com a imagem do formulário');
+    assert.deepEqual(metadata.captures.map(record => record.screenId), ['painel', 'entrar']);
+  } finally {
+    await rm(directory, {recursive: true, force: true});
+  }
+});
