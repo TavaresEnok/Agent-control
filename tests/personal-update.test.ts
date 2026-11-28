@@ -34,7 +34,7 @@ test('update waits for the verified backup and migration before restart, then pr
   initialize:async path=>{assert.equal(path,file);calls.push('initialize');},
   systemctl:async([action,unit,property])=>{
    assert.equal(unit,'agent-control-gateway-my-setup.service');
-   if(action==='restart'){calls.push('restart');return '';}
+   if(action==='restart'||action==='reset-failed'){calls.push(action);return '';}
    if(property?.includes('ExecStart')){calls.push('target');return target(file);}
    calls.push('show');
    if(++checks===1)return active.replace('ActiveState=active','ActiveState=activating').replace('SubState=running','SubState=start');
@@ -49,8 +49,8 @@ test('update waits for the verified backup and migration before restart, then pr
    return true;
   },
  });
- assert.deepEqual(calls.slice(0,5),['target','backup','initialize','target','restart']);
- assert(calls.slice(5,-2).every(call=>call==='show'));
+ assert.deepEqual(calls.slice(0,6),['target','backup','initialize','target','reset-failed','restart']);
+ assert(calls.slice(6,-2).every(call=>call==='show'));
  assert.deepEqual(calls.slice(-2),['panel','show']);
  assert.match(output,/Atualização concluída/);
 });
@@ -58,12 +58,13 @@ test('update waits for the verified backup and migration before restart, then pr
 test('update stops at every failure and reports the stage',async t=>{
  const file=await fixture(t);
  const beforeRestart=['target','backup','initialize','target'];
- const afterRestart=[...beforeRestart,'restart'];
+ const afterRestart=[...beforeRestart,'reset-failed','restart'];
  const cases=[
   ['wrongUnit',/confirmar a unidade/,['target']],
   ['backup',/restore-check/,['target','backup']],
   ['initialize',/Initialize falhou/,['target','backup','initialize']],
   ['changedUnit',/confirmar a unidade/,beforeRestart],
+  ['reset-failed',/Atualização concluída/,[...afterRestart,'show','show','panel','show']],
   ['restart',/reinício.*falhou/,afterRestart],
   ['loop',/não ficou estável/,[...afterRestart,'show','show']],
   ['timeout',/não ficou estável/,[...afterRestart,'show','show']],
@@ -74,7 +75,7 @@ test('update stops at every failure and reports the stage',async t=>{
   const calls:string[]=[];
   let elapsed=0,checks=0,targets=0;
   const call=(name:string)=>{calls.push(name);if(name===failed&&name!=='panel')throw Error('synthetic failure');};
-  await assert.rejects(runPersonalUpdate([file],{
+  const update=runPersonalUpdate([file],{
    backup:async()=>call('backup'),
    initialize:async()=>call('initialize'),
    systemctl:async([action,,property])=>{
@@ -84,7 +85,7 @@ test('update stops at every failure and reports the stage',async t=>{
      return target(failed==='wrongUnit'||(failed==='changedUnit'&&targets===2)?file+'.other':file);
     }
     call(action!);
-    if(action==='restart')return '';
+    if(action==='restart'||action==='reset-failed')return '';
     checks++;
     if((failed==='loop'&&checks===2)||(failed==='afterPanel'&&checks===3))return active.replace('NRestarts=0','NRestarts=1');
     if(failed==='timeout')return active.replace('ActiveState=active','ActiveState=activating');
@@ -93,7 +94,9 @@ test('update stops at every failure and reports the stage',async t=>{
    now:()=>elapsed,
    wait:async()=>{elapsed+=failed==='timeout'?30_000:15_000;},
    panel:async()=>{call('panel');return failed!=='panel';},
-  }),message);
+  });
+  // A reset-failed refused (the unit was not failed) does not stop the update.
+  if(failed==='reset-failed')assert.match(await update,message);else await assert.rejects(update,message);
   assert.deepEqual(calls,expected,failed);
  }
 });

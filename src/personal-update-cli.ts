@@ -97,6 +97,8 @@ export async function runPersonalUpdate(args:string[],deps:UpdateDeps={}){
  await stage(()=> (deps.initialize??(path=>run(process.execPath,['--import','tsx','src/server-main.ts','initialize',path])))(file),
   'Initialize falhou. Confira o erro da migração e o acesso ao banco. O backup foi conferido. Corrija a causa antes de tentar novamente.');
  await checkTarget();
+ // Right after systemd hit StartLimitBurst a plain restart is refused; clearing the failed state also zeroes NRestarts.
+ await control(['reset-failed',unit]).catch(()=>{/* not failed: nothing to clear */});
  await stage(()=>control(['restart',unit]),
   `O reinício de ${unit} falhou após a migração. Confira a unidade instalada e rode ${journal}.`);
  const gatewayFailure=`O gateway não ficou estável após a migração. Rode ${journal}, corrija a falha e confira a unidade antes de usar o painel.`;
