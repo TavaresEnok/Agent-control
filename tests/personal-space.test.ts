@@ -272,6 +272,10 @@ test('sem medição válida o portão mede uma vez, com limite de tempo, antes d
   let calls = 0;
   const restore = useSpaceRemeasureForTests(async dir => { calls++; await writeSpaceRecord(dir, record(30 * GB, new Date())); });
   try {
+    // The capacity reservation (inside its transaction) never measures: it only warns, and the launch that follows measures.
+    const warned = await captureWarnings(() => assertDiskSpaceForLaunch([data], async () => 50, data, {remeasure: false}));
+    assert.equal(calls, 0);
+    assert.match(warned.join('|'), /ausente/);
     await assert.rejects(assertDiskSpaceForLaunch([data], async () => 50, data), {code: 'PERSONAL_SPACE_BUDGET_EXCEEDED'});
     assert.equal(calls, 1);
     // A leitura agora é recente: não mede de novo.

@@ -92,15 +92,18 @@ export function launchDataDirectory(source: {launchVolumes?: readonly string[]} 
 }
 
 /** Gate for a new worker or exam only. Replays and reconciliation of existing jobs must not call it.
- * `dataDirectory` is where personal:espaco records its reading; without it the budget is not checked and the gate warns. */
-export async function assertDiskSpaceForLaunch(paths: string | readonly string[], measure: (paths: string | readonly string[]) => Promise<number> = diskUsedPercent, dataDirectory?: string): Promise<void> {
+ * `dataDirectory` is where personal:espaco records its reading; without it the budget is not checked and the gate warns.
+ * `remeasure: false` (the capacity reservation, inside its transaction and the global capacity lock) never measures by itself:
+ * a missing or stale reading only warns there, and the launchers that follow measure outside any transaction. */
+export async function assertDiskSpaceForLaunch(paths: string | readonly string[], measure: (paths: string | readonly string[]) => Promise<number> = diskUsedPercent, dataDirectory?: string,
+  options: {remeasure?: boolean} = {}): Promise<void> {
   // Only configured volumes are measured. A supervisor without a host root (a unit fixture) has nothing to fill.
   const known = (typeof paths === 'string' ? [paths] : paths).filter((path): path is string => typeof path === 'string' && path.length > 0);
   if (!known.length) return;
   const used = await measure(known);
   if (!Number.isFinite(used)) throw new Refusal('PERSONAL_DISK_UNAVAILABLE', 503);
   if (used >= DISK_BLOCK_PERCENT) throw new Refusal('PERSONAL_DISK_FULL', 503);
-  if (dataDirectory) await assertSpaceBudgetForLaunch(dataDirectory);
+  if (dataDirectory) await assertSpaceBudgetForLaunch(dataDirectory, Date.now(), options.remeasure === false ? 0 : SPACE_REMEASURE_TIMEOUT_MS);
   else warnOncePerHour('', 'Orçamento de espaço do Agent Control não conferido: este lançamento não conhece a pasta de dados da instalação.');
 }
 
@@ -170,14 +173,16 @@ function warnOncePerHour(key: string, text: string, now = Date.now()) {
 
 /** How long a launch waits for the measurement it runs itself when the recorded one is not usable. */
 export const SPACE_REMEASURE_TIMEOUT_MS = 60_000;
-type Remeasure = (dataDirectory: string) => Promise<void>;
-/** The installation lives at <dataDirectory>/installation.json (personal mode). Another layout is not guessed: nothing is measured. */
-const defaultRemeasure: Remeasure = async dataDirectory => {
+type Remeasure = (dataDirectory: string, timeoutMs: number) => Promise<void>;
+const productRoot = resolve(import.meta.dirname, '..');
+/** `personal:espaco` in a child process, killed at the timeout: the walk of the disk is synchronous and must not hold the event
+ * loop of the gateway. The installation lives at <dataDirectory>/installation.json (personal mode); another layout is not guessed. */
+const defaultRemeasure: Remeasure = async (dataDirectory, timeoutMs) => {
   const file = join(dataDirectory, 'installation.json');
-  const [{loadInstallation}, {measureSpace, writeSpaceRecord}] = await Promise.all([import('./installation.ts'), import('./personal-space.ts')]);
-  const config = await loadInstallation(file);
-  if (resolve(config.dataDirectory) !== resolve(dataDirectory)) return;
-  await writeSpaceRecord(dataDirectory, await measureSpace(config));
+  if (!(await lstat(file).then(info => info.isFile(), () => false))) return;
+  const {execFile} = await import('node:child_process');
+  await new Promise<void>(done => execFile(process.execPath, ['--import', 'tsx', join(productRoot, 'src', 'personal-space.ts'), file],
+    {cwd: productRoot, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024}, () => done()));
 };
 // Under `node --test` (NODE_TEST_CONTEXT) the gate never measures the real Docker daemon and product repository by itself: a fixture
 // installation would be judged by the machine's real images. A test that wants the measurement installs one with useSpaceRemeasureForTests.
@@ -191,10 +196,10 @@ export function useSpaceRemeasureForTests(fn: Remeasure | undefined): () => void
 const inFlight = new Map<string, Promise<void>>();
 /** One measurement at a time per data directory, bounded by {@link SPACE_REMEASURE_TIMEOUT_MS}; any failure is swallowed. */
 async function remeasureOnce(dataDirectory: string, timeoutMs: number): Promise<void> {
-  if (!remeasure) return;
+  if (!remeasure || timeoutMs <= 0) return;
   let running = inFlight.get(dataDirectory);
   if (!running) {
-    running = remeasure(dataDirectory).catch(() => undefined).finally(() => inFlight.delete(dataDirectory));
+    running = remeasure(dataDirectory, timeoutMs).catch(() => undefined).finally(() => inFlight.delete(dataDirectory));
     inFlight.set(dataDirectory, running);
   }
   let timer: NodeJS.Timeout | undefined;
