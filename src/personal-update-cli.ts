@@ -40,7 +40,38 @@ type UpdateDeps={
  exit?:(code:number)=>void;
  /** Exams in progress on this installation (personal:status); a promotion does not start under one. */
  examsRunning?:(file:string)=>Promise<string[]>;
+ /** Verification rounds: paused (PROMOCAO) before the backup, drained, and resumed once the new gateway is stable. */
+ rounds?:PromotionRounds;
 };
+export type PromotionRounds={
+ /** Writes the promotion marker (the round driver launches nothing) and pauses the open rounds; returns their ids. */
+ pause:()=>Promise<string[]>;
+ /** Round steps whose module child still runs. */
+ running:()=>Promise<string[]>;
+ /** Removes the marker; with `resume`, resumes the rounds the promotion paused. */
+ release:(ids:readonly string[],resume:boolean)=>Promise<void>;
+};
+function defaultRounds(config:Pick<import('./installation.ts').Installation,'databaseUrl'|'dataDirectory'|'installationAuthority'>):PromotionRounds{
+ const withPool=async<T>(body:(pool:import('pg').Pool)=>Promise<T>)=>{
+  const {Ledger}=await import('./ledger.ts');
+  const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);
+  try{return await body(ledger.pool);}finally{await ledger.close();}
+ };
+ const marker=async()=>(await import('./verification-round-driver.ts')).roundPromotionMarker(config.dataDirectory);
+ return {
+  async pause(){
+   const {writeFile}=await import('node:fs/promises');
+   await writeFile(await marker(),JSON.stringify({since:new Date().toISOString(),pid:process.pid})+'\n',{mode:0o600});
+   return withPool(async pool=>(await import('./verification-round.ts')).pauseRoundsForPromotion(pool));
+  },
+  running:()=>withPool(async pool=>(await import('./verification-round.ts')).runningRoundSteps(pool)),
+  async release(ids,resume){
+   if(resume)await withPool(async pool=>(await import('./verification-round.ts')).resumeRoundsAfterPromotion(pool,ids));
+   const {rm}=await import('node:fs/promises');
+   await rm(await marker(),{force:true});
+  },
+ };
+}
 const signals=['SIGINT','SIGTERM','SIGHUP'] as const;
 const defaultOnSignal=(handler:()=>void)=>{
  for(const signal of signals)process.on(signal,handler);
@@ -230,12 +261,46 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
   if(head!==promoted||dirty)throw new Error(`O checkout vivo (${head.slice(0,8)}${dirty?' com alterações':''}) difere do commit promovido (${promoted.slice(0,8)}). Sem --para a atualização só reaplica o código promovido: promova com npm run personal:update -- ${file} --para <commit>, ou volte o checkout ao commit promovido.`);
  }
  const promotion=ref===undefined?undefined:await planPromotion(checkout,ref,file,git,promoted,acceptHead,timers,since);
+ const rounds=deps.rounds??defaultRounds(config);
+ let pausedRounds:string[]=[],roundsHeld=false;
+ const roundsNote=()=>pausedRounds.length?` As rodadas de verificação (${pausedRounds.length}) ficaram pausadas (PROMOCAO): retome cada uma com npm run personal:rodada -- ${file} <projeto> retomar quando o gateway rodar o código certo.`:'';
  if(promotion){
+  // The rounds stop launching and finish what runs before anything moves: no module child may cross the switch.
+  try{pausedRounds=await rounds.pause();roundsHeld=true;}
+  catch{log('Não foi possível pausar as rodadas de verificação (banco indisponível?); a conferência de exames abaixo continua valendo.');}
+  if(roundsHeld){
+   const now=deps.now??(()=>performance.now()),wait=deps.wait??sleep;
+   const start=now();let said=-Infinity;
+   for(;;){
+    const busy=await rounds.running().catch(()=>[] as string[]);
+    if(!busy.length)break;
+    if(now()-start>=SCHEDULED_DRAIN_MS){
+     await rounds.release(pausedRounds,true).catch(()=>{/* the message says how */});
+     throw new Error(`Há etapa de rodada de verificação em andamento depois de ${SCHEDULED_DRAIN_MS/60_000} min (${busy.join('; ')}). Nada foi movido e as rodadas foram retomadas. Promova depois que ela terminar (npm run personal:rodada -- ${file} <projeto> status).`);
+    }
+    if(now()-said>=60_000){said=now();log(`Esperando a etapa da rodada de verificação terminar: ${busy.join('; ')} (${Math.floor((now()-start)/60_000)} de ${SCHEDULED_DRAIN_MS/60_000} min).`);}
+    await wait(5000);
+   }
+  }
   // The old gateway keeps serving until its restart; an exam running across the switch would mix code and schema.
   const exams=await (deps.examsRunning??defaultExamsRunning)(file).catch(()=>[] as string[]);
-  if(exams.length)throw new Error(`Há exame em andamento (${exams.join('; ')}). Nada foi movido. Espere com npm run personal:status -- ${file} --esperar e promova depois.`);
+  if(exams.length){
+   if(roundsHeld)await rounds.release(pausedRounds,true).catch(()=>{/* best effort; the rounds resume by hand otherwise */});
+   throw new Error(`Há exame em andamento (${exams.join('; ')}). Nada foi movido. Espere com npm run personal:status -- ${file} --esperar e promova depois.`);
+  }
   for(const note of promotion.notes)log(`Atenção: ${note}.`);
  }
+ try{
+  const done=await promote();
+  if(roundsHeld)await rounds.release(pausedRounds,true).catch(()=>{log(`O gateway foi promovido, mas as rodadas de verificação não foram retomadas: rode npm run personal:rodada -- ${file} <projeto> retomar.`);});
+  return done;
+ }catch(error){
+  // A failed promotion leaves the rounds paused (the marker goes, so a resumed round can run again on the right code).
+  if(roundsHeld)await rounds.release(pausedRounds,false).catch(()=>{/* the marker stays: personal:rodada retomar and removing it by hand */});
+  const message=error instanceof Error?error.message:'A atualização falhou.';
+  throw new Error(message+roundsNote());
+ }
+ async function promote(){
  // Before any rewrite: a timer the owner disabled stays disabled.
  const before=promotion?await timerStates(timers,control):new Map<string,{loaded:boolean;enabled:boolean}>();
  await stage(()=> (deps.backup??(path=>run('npm',['run','personal:backup','--',path],checkout)))(file),
@@ -320,6 +385,7 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
    `O gateway foi promovido, mas ${config.dataDirectory}/promoted.json não foi gravado; o vigia vai avisar até a próxima atualização.`);
   return `Atualização concluída em ${promotion.target.slice(0,8)} (antes ${promotion.previous.slice(0,8)}). Gateway estável e painel disponível em ${url}.${notes.length?` ${notes.join('; ')}.`:''}`;
  }finally{removeSignal?.();}
+ }
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){

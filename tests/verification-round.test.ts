@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {chmod, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises';
+import {chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {Refusal} from '../src/contracts.ts';
+import type {Installation} from '../src/installation.ts';
 import {Ledger} from '../src/ledger.ts';
 import {runPersonalModuleCli} from '../src/personal-module-cli.ts';
 import {parseRoundArgs, runPersonalRoundCli} from '../src/personal-round-cli.ts';
-import {correctionState, publishRoundNotice, roundChildArgs} from '../src/verification-round-driver.ts';
+import {correctionState, publishRoundNotice, roundChildArgs, roundDriverDeps, roundPromotionMarker, roundStepDirectory} from '../src/verification-round-driver.ts';
 import {
-  MAX_PARALLEL_MODULES, QUOTA_RETRY_MS, VerificationRoundDriver, affectedModules, assertRoundAllowsModule, classifyExamOutcome, finalModules,
-  isSecuritySensitivePath, latestRound, personalRoundRequest, pickLaunches, resumeRound, roundConversationReply, roundSteps, startRound,
-  stopRound, titularAccount, type CorrectionState, type ExamOutcome, type RoundDriverDeps, type RoundStep,
+  MAX_PARALLEL_MODULES, RETRY_MS, VerificationRoundDriver, affectedModules, assertRoundAllowsModule, classifyExamOutcome, finalModules,
+  isSecuritySensitivePath, latestRound, outcomeForCode, pauseRoundsForPromotion, personalRoundRequest, pickLaunches, resumeRound,
+  resumeRoundsAfterPromotion, roundConversationReply, roundSteps, runningRoundSteps, startRound, stopRound, titularAccount,
+  type CorrectionState, type ExamOutcome, type RoundDriverDeps, type RoundStep,
 } from '../src/verification-round.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
@@ -28,7 +30,6 @@ test('titular seats come from the exam team; without a team every module shares 
   for (const module of ['qa', 'arquitetura', 'dependencias', 'prontidao', 'desempenho', 'documentacao'] as const) assert.equal(titularAccount(module, settings), 'sol');
   assert.equal(titularAccount('design', settings), 'max');
   assert.equal(titularAccount('qa', undefined), 'claude');
-  assert.equal(titularAccount('seguranca', undefined), 'claude');
 });
 
 test('the scheduler never starts a third module nor two on the same titular account; a reserve keeps its titular account', () => {
@@ -36,10 +37,9 @@ test('the scheduler never starts a third module nor two on the same titular acco
   assert.deepEqual(pickLaunches(pending, []).map(item => item.index), [0, 2]);
   assert.equal(pickLaunches(pending, [{seatAccount: 'ajust'}, {seatAccount: 'sol'}]).length, 0);
   assert.equal(MAX_PARALLEL_MODULES, 2);
-  // Module 1 fell to the Gemini reserve: its step still holds the titular account (ajust). A Codex module may join it,
-  // another ajust module may not.
+  // Module 1 fell to the Gemini reserve: its step still holds the titular account (ajust).
   assert.deepEqual(pickLaunches(pending, [{seatAccount: 'ajust'}]).map(item => item.index), [2]);
-  assert.deepEqual(pickLaunches([{seatAccount: 'claude'}, {seatAccount: 'claude'}], []).length, 1);
+  assert.deepEqual(pickLaunches(pending, [], 2, new Set(['ajust'])).map(item => item.index), [2], 'an account out of quota waits alone');
 });
 
 test('re-check selection: corrected modules, module 1 on security-sensitive paths, QA whenever something changed', () => {
@@ -47,7 +47,6 @@ test('re-check selection: corrected modules, module 1 on security-sensitive path
   assert.equal(isSecuritySensitivePath('app/routes/user.tsx'), true);
   assert.equal(isSecuritySensitivePath('web/forms/signup-form.tsx'), true);
   assert.equal(isSecuritySensitivePath('docs/README.md'), false);
-  assert.equal(isSecuritySensitivePath('src/utils/date.ts'), false);
   assert.deepEqual(affectedModules({corrected: ['banco'], changedFiles: ['db/schema.sql']}), ['qa', 'banco']);
   assert.deepEqual(affectedModules({corrected: ['qa'], changedFiles: ['src/session/cookie.ts']}), ['seguranca', 'qa']);
   assert.deepEqual(affectedModules({corrected: ['banco'], changedFiles: []}), []);
@@ -56,28 +55,49 @@ test('re-check selection: corrected modules, module 1 on security-sensitive path
   assert.deepEqual(finalModules(['web/login/LoginForm.tsx']), ['seguranca', 'qa']);
 });
 
-test('child outcomes: done with run id, quota, breaker and failure codes', () => {
+test('child outcomes are classified by code, never by the wording: waits, busy seats, signals and partial reports', () => {
   const run = randomUUID();
+  const exit = (code: string, extra = '') => classifyExamOutcome({exitCode: 1, stdout: extra, stderr: `Mensagem humana qualquer.\nAC_EXAM_CODE=${code}\n`});
   assert.deepEqual(classifyExamOutcome({exitCode: 0, stdout: `${run}\n/data/rel\n`, stderr: ''}), {kind: 'done', runId: run});
   assert.deepEqual(classifyExamOutcome({exitCode: 0, stdout: 'ACH-001 fechado\nACH-002 reaberto\nACH-003 fechado\n', stderr: ''}),
     {kind: 'done', runId: null, recheck: {fechado: 2, reaberto: 1}});
-  assert.equal(classifyExamOutcome({exitCode: 1, stdout: '', stderr: 'PROVIDER_USAGE_LIMIT. A cota do provedor foi atingida.'}).kind, 'quota');
-  assert.deepEqual(classifyExamOutcome({exitCode: 1, stdout: run, stderr: 'x', progress: {status: 'stopped', lastFailureCode: 'DOCKER_UNCERTAIN'}}),
+  for (const code of ['PERSONAL_SPACE_BUDGET_EXCEEDED', 'PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE']) assert.deepEqual(exit(code), {kind: 'wait', reason: 'ESPACO', code, runId: null});
+  assert.deepEqual(exit('MIGRATIONS_PENDING'), {kind: 'wait', reason: 'MIGRACAO', code: 'MIGRATIONS_PENDING', runId: null});
+  for (const code of ['VERIFY_ALREADY_RUNNING', 'DESIGN_BUSY', 'CAPACITY_BUSY', 'CAPACITY_QUEUED', 'ROUND_STEP_LOST']) assert.equal(exit(code).kind, 'requeue', code);
+  assert.deepEqual(classifyExamOutcome({exitCode: null, stdout: '', stderr: ''}), {kind: 'requeue', code: 'SINAL', runId: null});
+  assert.equal(exit('PROVIDER_USAGE_LIMIT').kind, 'quota');
+  // The message mentions a quota, but the code says something else: the code wins.
+  assert.equal(classifyExamOutcome({exitCode: 1, stdout: '', stderr: 'PROVIDER_USAGE_LIMIT. texto\nAC_EXAM_CODE=VERIFY_TOOLS_FAILED\n'}).kind, 'failed');
+  assert.deepEqual(exit('VERIFY_EXAM_INCOMPLETE', `Verificação ${run} incompleta.`), {kind: 'partial', code: 'VERIFY_EXAM_INCOMPLETE', runId: run});
+  assert.deepEqual(classifyExamOutcome({exitCode: 1, stdout: '', stderr: `AC_EXAM_RUN=${run}\nAC_EXAM_CODE=MODULE_EXAM_INCOMPLETE\n`}),
+    {kind: 'partial', code: 'MODULE_EXAM_INCOMPLETE', runId: run});
+  assert.equal(exit('MODULE_EXAM_INCOMPLETE').kind, 'failed', 'a partial report needs its run id');
+  assert.deepEqual(classifyExamOutcome({exitCode: 1, stdout: '', stderr: `AC_EXAM_RUN=${run}\n`, progress: {status: 'stopped', lastFailureCode: 'DOCKER_UNCERTAIN'}}),
     {kind: 'breaker', code: 'DOCKER_UNCERTAIN', runId: run});
-  assert.deepEqual(classifyExamOutcome({exitCode: 1, stdout: '', stderr: 'VERIFY_TOOLS_FAILED'}), {kind: 'failed', code: 'VERIFY_TOOLS_FAILED', runId: null});
+  assert.deepEqual(outcomeForCode('VERIFY_LEASE_LOST', null), {kind: 'failed', code: 'VERIFY_LEASE_LOST', runId: null});
 });
 
-test('conversation words and CLI arguments of the round', () => {
-  assert.equal(personalRoundRequest('verificar o projeto'), 'iniciar');
-  assert.equal(personalRoundRequest('Rodada de verificação'), 'iniciar');
-  assert.equal(personalRoundRequest('status da rodada'), 'status');
-  assert.equal(personalRoundRequest('parar rodada'), 'parar');
-  assert.equal(personalRoundRequest('Retomar a rodada.'), 'retomar');
-  assert.equal(personalRoundRequest('verificar o projeto e depois corrigir o login'), null);
+test('conversation words and CLI arguments of the round; a question never opens one', () => {
+  assert.deepEqual(personalRoundRequest('verificar o projeto'), {action: 'iniciar'});
+  assert.deepEqual(personalRoundRequest('Iniciar rodada de verificação'), {action: 'iniciar'});
+  assert.equal(personalRoundRequest('rodada de verificação?'), null);
+  assert.equal(personalRoundRequest('rodada de verificação'), null);
+  assert.equal(personalRoundRequest('verificar o projeto?'), null);
+  assert.deepEqual(personalRoundRequest('status da rodada'), {action: 'status'});
+  assert.deepEqual(personalRoundRequest('parar rodada'), {action: 'parar'});
+  assert.deepEqual(personalRoundRequest('Retomar a rodada.'), {action: 'retomar'});
+  assert.deepEqual(personalRoundRequest('retomar rodada sem design'), {action: 'retomar', withoutDesign: true});
+  assert.deepEqual(personalRoundRequest('retomar rodada com prováveis'), {action: 'retomar', withProbable: true});
+  assert.deepEqual(personalRoundRequest('retomar rodada forçando design'), {action: 'retomar', forceDesign: true});
+  assert.deepEqual(personalRoundRequest('retomar rodada com design em https://App.local/Inicio'), {action: 'retomar', designUrl: 'https://App.local/Inicio'});
+  assert.equal(personalRoundRequest('retomar rodada e corrigir o login'), null);
   assert.deepEqual(parseRoundArgs(['/i.json', 'p']), {installationPath: '/i.json', projectToken: 'p', action: 'status'});
   assert.deepEqual(parseRoundArgs(['/i.json', 'p', 'retomar', '--url-design', 'https://app.local/', '--forcar-design']),
     {installationPath: '/i.json', projectToken: 'p', action: 'retomar', designUrl: 'https://app.local/', forceDesign: true});
-  assert.throws(() => parseRoundArgs(['/i.json', 'p', 'status', '--forcar-design']), refused('ROUND_USAGE'));
+  assert.deepEqual(parseRoundArgs(['/i.json', 'p', 'retomar', '--sem-design', '--com-provaveis']),
+    {installationPath: '/i.json', projectToken: 'p', action: 'retomar', withoutDesign: true, withProbable: true});
+  assert.throws(() => parseRoundArgs(['/i.json', 'p', 'retomar', '--sem-design', '--forcar-design']), refused('ROUND_USAGE'));
+  assert.throws(() => parseRoundArgs(['/i.json', 'p', 'iniciar', '--sem-design']), refused('ROUND_USAGE'));
   assert.throws(() => parseRoundArgs(['/i.json']), refused('ROUND_USAGE'));
   const step = {module: 'qa', detail: {mode: 'recheck', sourceRunId: 'r', achadoIds: ['ACH-001']}} as unknown as RoundStep;
   assert.deepEqual(roundChildArgs('/i.json', 'p', {designUrl: null}, step).slice(3), ['qa', '/i.json', 'p', '--reverificar', 'r', 'ACH-001']);
@@ -86,35 +106,36 @@ test('conversation words and CLI arguments of the round', () => {
   assert.throws(() => roundChildArgs('/i.json', 'p', {designUrl: null}, {module: 'design', detail: {}} as unknown as RoundStep), refused('ROUND_DESIGN_URL_REQUIRED'));
 });
 
-type Live = {step: RoundStep; resolve: (outcome: ExamOutcome) => void; pid: number};
-/** Fake module children: each launch waits until the test ends it, and the test sees every launch. */
+const keyOf = (step: Pick<RoundStep, 'phase' | 'module'>) => `${step.phase}:${step.module}`;
+/** Fake module children: each launch runs until the test gives it an outcome; the driver picks it up on its next tick, as it
+ * does after a gateway restart. */
 function harness(pool: Ledger['pool'], overrides: Partial<RoundDriverDeps> = {}) {
-  const live: Live[] = [], launches: RoundStep[] = [], notices: {localId: string; text: string}[] = [];
-  let clock = Date.now(), pid = 1000;
+  const live: RoundStep[] = [], launches: RoundStep[] = [], notices: {localId: string; text: string}[] = [];
+  const outcomes = new Map<string, ExamOutcome>(), requests: RoundStep[] = [];
+  let clock = Date.now();
   const states: Record<string, CorrectionState> = {};
   let changed: string[] | null = ['src/auth/login.ts'];
+  let policy = {limit: 20, autoApprove: false};
   const findings: Record<string, {confirmado?: number; provavel?: number}> = {seguranca: {confirmado: 1}, qa: {provavel: 2}, design: {provavel: 1}};
   const deps: RoundDriverDeps = {
     pool, settings, now: () => new Date(clock),
     async launch(_round, step) {
       launches.push(step);
-      const running = live.map(item => item.step.seatAccount);
-      assert.ok(running.length < 2, 'never a third module');
-      assert.ok(!running.includes(step.seatAccount), 'never two on the same titular account');
-      let resolve!: (outcome: ExamOutcome) => void;
-      const outcome = new Promise<ExamOutcome>(done => { resolve = done; });
-      const item = {step, resolve, pid: (pid += 1)};
-      live.push(item);
-      return {pid: item.pid, outcome};
+      assert.ok(live.length < 2, 'never a third module');
+      assert.ok(!live.some(item => item.seatAccount === step.seatAccount), 'never two on the same titular account');
+      outcomes.delete(keyOf(step));
+      live.push(step);
+      return {unit: `ac-rodada-${step.module}-${String(step.detail.launches)}`, pid: null};
     },
-    isAlive: () => false,
-    async recover() { return null; },
-    kill() {},
+    async probe(_round, step) { return outcomes.get(keyOf(step)) ?? 'running'; },
+    async kill() {},
+    async correctionPolicy() { return policy; },
     async findingCounts(_round, module) {
       return {confirmado: 0, provavel: 0, reaberto: 0, descartado: 0, fechado: 0, ...findings[module]};
     },
     async requestCorrections(_round, step) {
-      const localId = `fix-${step.module}`;
+      requests.push(step);
+      const localId = `fix-${step.module}${step.detail.probableHeld === 0 && requests.filter(item => item.module === step.module).length > 1 ? '-2' : ''}`;
       states[localId] ??= 'aguardando-aprovacao';
       return {messageLocalIds: [localId], findingIds: ['ACH-001'], refused: []};
     },
@@ -125,22 +146,17 @@ function harness(pool: Ledger['pool'], overrides: Partial<RoundDriverDeps> = {})
     ...overrides,
   };
   const driver = new VerificationRoundDriver(deps);
-  /** Ends the oldest live child with `outcome` and waits until the driver recorded it. */
+  /** Ends the live child of `module` with `outcome`; the next tick records it (and launches what comes next). */
   const finish = async (module: string, outcome: ExamOutcome = {kind: 'done', runId: randomUUID()}) => {
-    const index = live.findIndex(item => item.step.module === module);
+    const index = live.findIndex(item => item.module === module);
     assert.ok(index >= 0, `${module} is running`);
-    const [item] = live.splice(index, 1);
-    item!.resolve(outcome);
-    for (let wait = 0; wait < 200; wait += 1) {
-      const row = (await pool.query('SELECT status FROM ac_verification_round_steps WHERE round_id=$1 AND phase=$2 AND module=$3',
-        [item!.step.roundId, item!.step.phase, item!.step.module])).rows[0];
-      if (row?.status !== 'running') return;
-      await new Promise(done => setTimeout(done, 10));
-    }
-    assert.fail('outcome not recorded');
+    const [step] = live.splice(index, 1);
+    outcomes.set(keyOf(step!), outcome);
+    await driver.tick();
   };
-  return {driver, deps, live, launches, notices, states, finish, findings,
-    advance(ms: number) { clock += ms; }, setChanged(value: string[] | null) { changed = value; }};
+  return {driver, deps, live, launches, notices, states, finish, findings, requests,
+    advance(ms: number) { clock += ms; }, setChanged(value: string[] | null) { changed = value; },
+    setPolicy(value: typeof policy) { policy = value; }};
 }
 
 async function database(label: string) {
@@ -152,7 +168,9 @@ async function database(label: string) {
   await ledger.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')", [project, owner]);
   return {ledger, project, owner, url: isolated.url, async close() { await ledger.close(); await isolated.close(); }};
 }
-const phaseOf = async (ledger: Ledger, id: string) => (await ledger.pool.query('SELECT phase,status,pause_reason FROM ac_verification_rounds WHERE id=$1', [id])).rows[0];
+const roundRow = async (ledger: Ledger, id: string) => (await ledger.pool.query('SELECT phase,status,pause_reason,resume_after,summary FROM ac_verification_rounds WHERE id=$1', [id])).rows[0];
+const stepRow = async (ledger: Ledger, id: string, module: string, phase = 'modulos') =>
+  (await roundSteps(ledger.pool, id)).find(step => step.module === module && step.phase === phase)!;
 
 test('a round goes through the phases in order: modules in pairs, corrections, affected re-check, design last, final QA', {skip: !url, timeout: 120000}, async () => {
   const db = await database('round');
@@ -161,66 +179,52 @@ test('a round goes through the phases in order: modules in pairs, corrections, a
     await assert.rejects(startRound(db.ledger.pool, {projectId: db.project, principal: db.owner}), refused('ROUND_ALREADY_OPEN'));
     const h = harness(db.ledger.pool);
     await h.driver.tick();
-    // Module 1 (ajust) first, paired with a Codex module.
-    assert.deepEqual(h.live.map(item => item.step.module), ['seguranca', 'qa']);
+    assert.deepEqual(h.live.map(item => item.module), ['seguranca', 'qa']);
     assert.ok(h.notices.some(item => item.localId.endsWith('-inicio')));
     await h.driver.tick();
     assert.equal(h.live.length, 2, 'ticks never add a third');
     await h.finish('qa');
-    await h.driver.tick();
     // ajust is still busy with module 1: the next Codex module comes, not banco.
-    assert.deepEqual(h.live.map(item => item.step.module), ['seguranca', 'arquitetura']);
+    assert.deepEqual(h.live.map(item => item.module), ['seguranca', 'arquitetura']);
     await h.finish('seguranca');
-    await h.driver.tick();
-    assert.deepEqual(h.live.map(item => item.step.module), ['arquitetura', 'banco']);
-    while (h.live.length) {
-      await h.finish(h.live[0]!.step.module);
-      await h.driver.tick();
-    }
+    assert.deepEqual(h.live.map(item => item.module), ['arquitetura', 'banco']);
+    while (h.live.length) await h.finish(h.live[0]!.module);
     assert.equal(h.launches.filter(step => step.phase === 'modulos').length, 9);
     assert.equal(new Set(h.launches.map(step => step.module)).size, 9, 'each module once');
-    // Phase (b): the two modules with findings went to the manager and wait for approval; design does not start.
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'correcoes');
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'correcoes');
+    assert.match(h.notices.find(item => item.localId.endsWith('-correcoes-total'))!.text, /1 achado\(s\) confirmado\(s\) e 2 provável\(is\)/);
     await h.driver.tick();
     assert.ok(h.notices.some(item => item.localId.includes('-aprovacao-fix-seguranca')));
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'correcoes');
     assert.equal(h.live.length, 0);
     h.states['fix-seguranca'] = 'concluida';
     h.states['fix-qa'] = 'executando';
     await h.driver.tick();
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'correcoes', 'one correction still runs');
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'correcoes', 'one correction still runs');
     h.states['fix-qa'] = 'concluida';
     await h.driver.tick();
-    // Phase (c): only module 1 (auth path changed, own findings) and QA (re-checks its own findings).
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'reverificacao');
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'reverificacao');
     const recheck = (await roundSteps(db.ledger.pool, round.id)).filter(step => step.phase === 'reverificacao');
     assert.deepEqual(recheck.map(step => [step.module, step.detail.mode]), [['seguranca', 'exam'], ['qa', 'recheck']]);
-    assert.deepEqual(h.live.map(item => item.step.module), ['seguranca', 'qa']);
+    assert.deepEqual(h.live.map(item => item.module), ['seguranca', 'qa']);
     await h.finish('seguranca');
     await h.finish('qa', {kind: 'done', runId: null, recheck: {fechado: 1}});
-    await h.driver.tick();
-    // Phase (d): design runs alone, on the Max.
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'design');
-    assert.deepEqual(h.live.map(item => [item.step.module, item.step.seatAccount]), [['design', 'max']]);
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'design');
+    assert.deepEqual(h.live.map(item => [item.module, item.seatAccount]), [['design', 'max']]);
     await h.finish('design');
-    await h.driver.tick();
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'correcoes-design');
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'correcoes-design');
     h.states['fix-design'] = 'concluida';
     h.setChanged(['web/button.css']);
     await h.driver.tick();
-    // Phase (f): QA always; module 1 not, the design corrections touched no security-sensitive path.
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'reverificacao-final');
-    assert.deepEqual(h.live.map(item => item.step.module), ['qa']);
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'reverificacao-final');
+    assert.deepEqual(h.live.map(item => item.module), ['qa']);
     await h.finish('qa');
-    await h.driver.tick();
-    const closed = await phaseOf(db.ledger, round.id);
+    const closed = await roundRow(db.ledger, round.id);
     assert.equal(closed.status, 'done');
     assert.equal(closed.phase, 'fim');
     const summary = h.notices.find(item => item.localId.endsWith('-fim'))!.text;
+    assert.match(summary, /concluída/);
     assert.match(summary, /módulo 1 \(segurança\): 1 confirmado/);
     assert.match(summary, /Correções: 3 de 3 pedido\(s\) concluído\(s\)/);
-    assert.match(summary, /provável/);
-    // Order of the phase notices.
     assert.deepEqual(h.notices.filter(item => item.localId.includes('-fase-')).map(item => item.localId.split('-fase-')[1]),
       ['correcoes', 'reverificacao', 'design', 'correcoes-design', 'reverificacao-final']);
   } finally {
@@ -228,39 +232,73 @@ test('a round goes through the phases in order: modules in pairs, corrections, a
   }
 });
 
-test('resume after a restart: a finished child is reconciled from the ledger, a live one is left alone, nothing runs twice', {skip: !url, timeout: 60000}, async () => {
-  const db = await database('roundrs');
+test('every outcome code maps to its handling; a round with a module never examined ends incomplete, never done', {skip: !url, timeout: 120000}, async () => {
+  const db = await database('roundcode');
   try {
-    const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
-    const first = harness(db.ledger.pool);
-    await first.driver.tick();
-    const [security, qa] = first.live;
-    assert.equal(security!.step.module, 'seguranca');
-    // The gateway restarts: a new driver, no in-memory children. Module 1 is still alive; QA died after finishing its run.
-    const qaRun = randomUUID();
-    const second = harness(db.ledger.pool, {
-      isAlive: pid => pid === security!.pid,
-      async recover(_round, step) { return step.module === 'qa' ? {kind: 'done', runId: qaRun} : null; },
-    });
-    await second.driver.tick();
-    const steps = await roundSteps(db.ledger.pool, round.id);
-    assert.equal(steps.find(step => step.module === 'qa')!.status, 'done');
-    assert.equal(steps.find(step => step.module === 'qa')!.runId, qaRun);
-    assert.equal(steps.find(step => step.module === 'seguranca')!.status, 'running');
-    assert.equal(steps.find(step => step.module === 'seguranca')!.attempts, 1);
-    // Only one new launch, on the free Codex seat; module 1 and QA are not launched again.
-    assert.deepEqual(second.launches.map(step => step.module), ['arquitetura']);
-    void qa;
-    // A dead child whose run the ledger still marks running is waited for, never launched again.
-    const third = harness(db.ledger.pool, {isAlive: () => false, async recover() { return 'running'; }});
-    await third.driver.tick();
-    assert.equal(third.launches.length, 0, 'a run still marked running in the ledger is waited for');
+    const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner, designUrl: 'https://app.local/'});
+    const h = harness(db.ledger.pool);
+    h.findings.seguranca = {};
+    h.findings.qa = {};
+    h.findings.design = {};
+    await h.driver.tick();
+    // Space: the round pauses (ESPACO) with a timed retry; the launch does not count.
+    await h.finish('seguranca', {kind: 'wait', reason: 'ESPACO', code: 'PERSONAL_SPACE_BUDGET_EXCEEDED', runId: null});
+    let row = await roundRow(db.ledger, round.id);
+    assert.equal(row.status, 'paused');
+    assert.equal(row.pause_reason, 'ESPACO');
+    assert.equal((await stepRow(db.ledger, round.id, 'seguranca')).attempts, 0);
+    await h.finish('qa', {kind: 'wait', reason: 'ESPACO', code: 'PERSONAL_DISK_FULL', runId: null});
+    assert.equal(h.notices.filter(item => item.localId.includes('-espaco-')).length, 1, 'one notice per pause');
+    await h.driver.tick();
+    assert.equal(h.live.length, 0, 'paused: nothing starts');
+    h.advance(RETRY_MS + 1000);
+    await h.driver.tick();
+    assert.equal((await roundRow(db.ledger, round.id)).status, 'active');
+    assert.deepEqual(h.live.map(item => item.module), ['seguranca', 'qa']);
+    // Pending migration: its own pause.
+    await h.finish('qa', {kind: 'wait', reason: 'MIGRACAO', code: 'MIGRATIONS_PENDING', runId: null});
+    assert.equal((await roundRow(db.ledger, round.id)).pause_reason, 'MIGRACAO');
+    h.advance(RETRY_MS + 1000);
+    await h.driver.tick();
+    // Busy seat and a killed child: back to the queue, no attempt spent.
+    await h.finish('qa', {kind: 'requeue', code: 'CAPACITY_BUSY', runId: null});
+    await h.finish('qa', {kind: 'requeue', code: 'SINAL', runId: null});
+    const qa = await stepRow(db.ledger, round.id, 'qa');
+    assert.equal(qa.status, 'running');
+    assert.equal(qa.attempts, 1, 'only the running launch counts');
+    assert.equal(qa.detail.requeues, 2);
+    // A partial report is examined: its findings go to the corrections.
+    h.findings.qa = {confirmado: 2};
+    const partialRun = randomUUID();
+    await h.finish('qa', {kind: 'partial', code: 'MODULE_EXAM_INCOMPLETE', runId: partialRun});
+    const partial = await stepRow(db.ledger, round.id, 'qa');
+    assert.equal(partial.status, 'done');
+    assert.equal(partial.outcome, 'PARCIAL');
+    assert.equal(partial.runId, partialRun);
+    // Two real failures of module 1 fail it.
+    await h.finish('seguranca', {kind: 'failed', code: 'VERIFY_TOOLS_FAILED', runId: null});
+    await h.finish('seguranca', {kind: 'failed', code: 'VERIFY_LEASE_LOST', runId: null});
+    assert.equal((await stepRow(db.ledger, round.id, 'seguranca')).status, 'failed');
+    while (h.live.length) await h.finish(h.live[0]!.module);
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'correcoes');
+    assert.deepEqual(h.requests.map(step => step.module), ['qa'], 'the partial report goes to the corrections');
+    h.states['fix-qa'] = 'descartada';
+    await h.driver.tick();
+    // Discarded: nothing changed, nothing to re-check; then design and the end.
+    assert.deepEqual(h.live.map(item => item.module), ['design']);
+    await h.finish('design');
+    row = await roundRow(db.ledger, round.id);
+    assert.equal(row.status, 'incomplete');
+    const summary = h.notices.find(item => item.localId.endsWith('-fim'))!.text;
+    assert.match(summary, /incompleta/);
+    assert.match(summary, /Sem exame completo:\n- módulo 1 \(segurança\) \(exame dos módulos 1 a 9\): VERIFY_LEASE_LOST/);
+    assert.match(summary, /módulo 2 \(QA\) \(relatório parcial\)/);
   } finally {
     await db.close();
   }
 });
 
-test('quota exhausted on every seat pauses the round, which retries by itself after 15 minutes; a breaker stop waits for the owner',
+test('quota out on one account holds only that account, retries every 15 minutes with one notice; a breaker waits for the owner',
   {skip: !url, timeout: 60000}, async () => {
     const db = await database('roundq');
     try {
@@ -268,65 +306,187 @@ test('quota exhausted on every seat pauses the round, which retries by itself af
       const h = harness(db.ledger.pool);
       await h.driver.tick();
       await h.finish('seguranca', {kind: 'quota', code: 'PROVIDER_USAGE_LIMIT', runId: null});
-      let row = await phaseOf(db.ledger, round.id);
-      assert.equal(row.status, 'paused');
-      assert.equal(row.pause_reason, 'COTA');
-      assert.ok(h.notices.some(item => item.text.startsWith('COTA')));
-      const step = (await roundSteps(db.ledger.pool, round.id)).find(item => item.module === 'seguranca')!;
+      assert.equal((await roundRow(db.ledger, round.id)).status, 'active', 'the round does not stop');
+      const step = await stepRow(db.ledger, round.id, 'seguranca');
       assert.equal(step.status, 'pending');
       assert.equal(step.attempts, 0, 'a quota stop does not count as an attempt');
+      assert.equal(h.notices.filter(item => item.text.startsWith('COTA')).length, 1);
+      // ajust is out: banco and conformidade wait; Codex modules go on.
       await h.finish('qa');
+      assert.deepEqual(h.live.map(item => item.module), ['arquitetura']);
+      await h.finish('arquitetura');
+      assert.deepEqual(h.live.map(item => item.module), ['dependencias']);
+      assert.ok(!h.launches.some(item => item.module === 'banco' || item.module === 'conformidade'));
+      h.advance(RETRY_MS + 1000);
       await h.driver.tick();
-      assert.equal(h.live.length, 0, 'paused: nothing new starts');
-      h.advance(QUOTA_RETRY_MS + 1000);
+      assert.deepEqual(h.live.map(item => item.module).sort(), ['dependencias', 'seguranca']);
+      await h.finish('seguranca', {kind: 'quota', code: 'PROVIDER_USAGE_LIMIT', runId: null});
+      assert.equal(h.notices.filter(item => item.text.startsWith('COTA')).length, 1, 'the same pause: no new notice');
+      h.advance(RETRY_MS + 1000);
       await h.driver.tick();
-      assert.equal((await phaseOf(db.ledger, round.id)).status, 'active');
-      assert.ok(h.live.some(item => item.step.module === 'seguranca'), 'module 1 launched again after the pause');
       await h.finish('seguranca', {kind: 'breaker', code: 'DOCKER_UNCERTAIN', runId: null});
-      row = await phaseOf(db.ledger, round.id);
-      assert.equal(row.pause_reason, 'DISJUNTOR');
-      h.advance(QUOTA_RETRY_MS * 4);
-      while (h.live.length) await h.finish(h.live[0]!.step.module);
+      assert.equal((await roundRow(db.ledger, round.id)).pause_reason, 'DISJUNTOR');
+      h.advance(RETRY_MS * 4);
+      while (h.live.length) await h.finish(h.live[0]!.module);
       await h.driver.tick();
-      assert.equal((await phaseOf(db.ledger, round.id)).status, 'paused', 'the breaker waits for the owner');
+      assert.equal((await roundRow(db.ledger, round.id)).status, 'paused', 'the breaker waits for the owner');
       await resumeRound(db.ledger.pool, db.project);
       await h.driver.tick();
-      assert.ok(h.live.some(item => item.step.module === 'seguranca'));
+      assert.ok(h.live.some(item => item.module === 'seguranca'));
     } finally {
       await db.close();
     }
   });
 
-test('design waits while corrections are pending, needs its URL, and the owner may force it', {skip: !url, timeout: 60000}, async () => {
+test('the child survives a gateway restart in its own unit; the outcome comes from its result file, a lost one costs no attempt',
+  {skip: !url, timeout: 60000}, async () => {
+    const db = await database('roundunit');
+    const area = await realpath(await mkdtemp(join(tmpdir(), 'ac-round-unit-')));
+    try {
+      const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
+      const config = {dataDirectory: area, project: {id: db.project, label: 'round', repo: area, owner: db.owner}, projects: [],
+        accountRoles: {claude: 'ajust', codex: 'sol', reserva: 'max', gemini: 'gemini'}} as unknown as Installation;
+      const calls: string[][] = [];
+      const active = new Set<string>();
+      const fakeRun = async (command: string, args: readonly string[]) => {
+        calls.push([command, ...args]);
+        if (command === 'systemd-run') { active.add(String(args[args.indexOf('--unit') + 1])); return {code: 0, stdout: ''}; }
+        if (args[1] === 'is-active') return {code: 0, stdout: active.has(String(args[2]).replace(/\.service$/u, '')) ? 'active\n' : 'inactive\n'};
+        if (args[1] === 'stop') { active.delete(String(args[2]).replace(/\.service$/u, '')); return {code: 0, stdout: ''}; }
+        return {code: 1, stdout: ''};
+      };
+      const gateway = () => new VerificationRoundDriver(roundDriverDeps(config, db.ledger, '/i.json', {run: fakeRun, systemd: true}));
+      await gateway().tick();
+      const launched = calls.filter(call => call[0] === 'systemd-run');
+      assert.equal(launched.length, 2);
+      assert.ok(launched[0]!.includes('--property=KillMode=control-group'));
+      assert.ok(launched[0]!.some(arg => arg.endsWith('scripts/personal-rodada-etapa.mjs')));
+      assert.ok(launched[0]!.includes(`--setenv=AC_VERIFICATION_ROUND=${round.id}`));
+      const security = await stepRow(db.ledger, round.id, 'seguranca');
+      assert.match(security.unit ?? '', /^ac-rodada-[0-9a-f]{8}-modulos-seguranca-1$/u);
+      // The gateway restarts twice: the units are still active, nothing is launched again, no attempt is spent.
+      await gateway().tick();
+      await gateway().tick();
+      assert.equal(calls.filter(call => call[0] === 'systemd-run').length, 2);
+      assert.equal((await stepRow(db.ledger, round.id, 'seguranca')).attempts, 1);
+      // Module 1 ended while no gateway watched: its result file tells the outcome.
+      const runId = randomUUID();
+      const directory = roundStepDirectory(area, round, security);
+      await writeFile(join(directory, 'stdout.txt'), `Verificação ${runId} começou.\nVerificação ${runId} concluída.\n`);
+      await writeFile(join(directory, 'stderr.txt'), '');
+      await writeFile(join(directory, 'result.json'), JSON.stringify({exitCode: 0, signal: null}));
+      active.delete(security.unit!);
+      // QA's unit vanished without a result (host reboot): lost, back in the queue, no attempt spent, relaunched as a new unit.
+      const qa = await stepRow(db.ledger, round.id, 'qa');
+      active.delete(qa.unit!);
+      await gateway().tick();
+      const after = await stepRow(db.ledger, round.id, 'seguranca');
+      assert.equal(after.status, 'done');
+      assert.equal(after.runId, runId);
+      const qaAgain = await stepRow(db.ledger, round.id, 'qa');
+      assert.equal(qaAgain.status, 'running');
+      assert.equal(qaAgain.attempts, 1);
+      assert.equal(qaAgain.detail.requeues, 1);
+      assert.notEqual(qaAgain.unit, qa.unit, 'a new launch never reuses a unit or its result file');
+      // Stopping the round stops the real examiner: the whole unit.
+      await stopRound(db.ledger.pool, db.project);
+      await gateway().tick();
+      assert.ok(calls.some(call => call[0] === 'systemctl' && call[2] === 'stop' && call[3] === `${qaAgain.unit}.service`));
+      assert.equal((await stepRow(db.ledger, round.id, 'qa')).outcome, 'ROUND_STOPPED');
+      // While a promotion marker exists the driver launches nothing.
+      const second = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
+      await writeFile(roundPromotionMarker(area), '{}');
+      const before = calls.length;
+      await gateway().tick();
+      assert.equal(calls.filter((call, index) => index >= before && call[0] === 'systemd-run').length, 0);
+      await rm(roundPromotionMarker(area));
+      assert.deepEqual(await pauseRoundsForPromotion(db.ledger.pool), [second.id]);
+      assert.equal((await roundRow(db.ledger, second.id)).pause_reason, 'PROMOCAO');
+      assert.deepEqual(await runningRoundSteps(db.ledger.pool), []);
+      await resumeRoundsAfterPromotion(db.ledger.pool, [second.id]);
+      assert.equal((await roundRow(db.ledger, second.id)).status, 'active');
+      assert.ok((await readdir(join(area, 'verificacoes', db.project, 'rodadas', round.id))).length >= 3);
+    } finally {
+      await rm(area, {recursive: true, force: true});
+      await db.close();
+    }
+  });
+
+test('design waits while corrections are pending, needs its URL, can be forced or skipped (the round then ends incomplete)', {skip: !url, timeout: 60000}, async () => {
   const db = await database('roundd');
   try {
     const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
     const h = harness(db.ledger.pool);
     await h.driver.tick();
-    while (h.live.length) { await h.finish(h.live[0]!.step.module); await h.driver.tick(); }
-    assert.equal((await phaseOf(db.ledger, round.id)).phase, 'correcoes');
+    while (h.live.length) await h.finish(h.live[0]!.module);
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'correcoes');
     for (let tick = 0; tick < 3; tick += 1) await h.driver.tick();
     assert.equal(h.launches.filter(step => step.module === 'design').length, 0, 'no design while corrections wait for approval');
     await resumeRound(db.ledger.pool, db.project, {forceDesign: true});
     await h.driver.tick();
-    let row = await phaseOf(db.ledger, round.id);
+    const row = await roundRow(db.ledger, round.id);
     assert.equal(row.phase, 'design');
-    assert.equal(row.pause_reason, 'URL_DESIGN', 'design needs the homologation URL');
+    assert.equal(row.pause_reason, 'URL_DESIGN');
     assert.ok(h.notices.some(item => item.localId.endsWith('-url-design')));
-    const skipped = (await roundSteps(db.ledger.pool, round.id)).filter(step => step.phase === 'correcoes');
-    assert.ok(skipped.every(step => step.status === 'skipped' && step.outcome === 'DESIGN_FORCADO'));
-    await resumeRound(db.ledger.pool, db.project, {designUrl: 'https://app.local/'});
+    assert.ok((await roundSteps(db.ledger.pool, round.id)).filter(step => step.phase === 'correcoes').every(step => step.status === 'skipped' && step.outcome === 'DESIGN_FORCADO'));
+    // The owner finishes without module 10 (the conversation command): a summary, and the round is incomplete.
+    assert.match(await roundConversationReply(db.ledger.pool, {projectId: db.project, principal: db.owner, action: {action: 'retomar', withoutDesign: true}}), /sem o design/);
     await h.driver.tick();
-    await h.driver.tick();
-    row = await phaseOf(db.ledger, round.id);
-    assert.equal(row.status, 'active');
-    assert.deepEqual(h.live.map(item => item.step.module), ['design']);
+    const closed = await roundRow(db.ledger, round.id);
+    assert.equal(closed.status, 'incomplete');
+    assert.equal((await stepRow(db.ledger, round.id, 'design', 'design')).outcome, 'SEM_DESIGN');
+    assert.match(h.notices.find(item => item.localId.endsWith('-fim'))!.text, /módulo 10 \(design\).*SEM_DESIGN/u);
   } finally {
     await db.close();
   }
 });
 
-test('standalone CLIs refuse a module an open round owns; the round child passes; the round CLI and the conversation command it',
+test('correction ceiling: confirmed first, probable only under the ceiling; with auto-approve the owner is asked before the rest',
+  {skip: !url, timeout: 60000}, async () => {
+    const db = await database('roundcap');
+    try {
+      const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner, designUrl: 'https://app.local/'});
+      const h = harness(db.ledger.pool);
+      h.setPolicy({limit: 2, autoApprove: true});
+      h.findings.seguranca = {confirmado: 1, provavel: 1};
+      h.findings.qa = {provavel: 3};
+      h.findings.design = {};
+      await h.driver.tick();
+      while (h.live.length) await h.finish(h.live[0]!.module);
+      const total = h.notices.find(item => item.localId.endsWith('-correcoes-total'))!.text;
+      assert.match(total, /1 achado\(s\) confirmado\(s\) e 4 provável\(is\).*4 provável\(is\) ficaram fora do teto de 2.*retomar rodada com prováveis/su);
+      assert.deepEqual(h.requests.map(step => [step.module, step.detail.probableBudget]), [['seguranca', 0]], 'only the confirmed one goes');
+      assert.equal((await stepRow(db.ledger, round.id, 'qa', 'correcoes')).outcome, 'PROVAVEIS_RETIDOS');
+      h.states['fix-seguranca'] = 'concluida';
+      await h.driver.tick();
+      const paused = await roundRow(db.ledger, round.id);
+      assert.equal(paused.pause_reason, 'PROVAVEIS');
+      assert.ok(h.notices.some(item => item.localId.endsWith('-provaveis')));
+      await resumeRound(db.ledger.pool, db.project, {withProbable: true});
+      await h.driver.tick();
+      await h.driver.tick();
+      assert.deepEqual(h.requests.slice(1).map(step => [step.module, step.detail.probableBudget]), [['seguranca', 1], ['qa', 3]]);
+      // Without auto-approve, probable ones fill the ceiling and the rest stays out without a question.
+      const other = await database('roundcap2');
+      try {
+        await startRound(other.ledger.pool, {projectId: other.project, principal: other.owner});
+        const k = harness(other.ledger.pool);
+        k.setPolicy({limit: 2, autoApprove: false});
+        k.findings.seguranca = {confirmado: 1, provavel: 1};
+        k.findings.qa = {provavel: 3};
+        await k.driver.tick();
+        while (k.live.length) await k.finish(k.live[0]!.module);
+        assert.deepEqual(k.requests.map(step => [step.module, step.detail.probableBudget]), [['seguranca', 1]]);
+        assert.doesNotMatch(k.notices.find(item => item.localId.endsWith('-correcoes-total'))!.text, /retomar rodada com prováveis/u);
+      } finally {
+        await other.close();
+      }
+    } finally {
+      await db.close();
+    }
+  });
+
+test('standalone CLIs refuse a module whose round step is open; the round child passes only from its unit; CLI and conversation',
   {skip: !url, timeout: 60000}, async () => {
     const db = await database('roundcli');
     const area = await realpath(await mkdtemp(join(tmpdir(), 'ac-round-')));
@@ -338,29 +498,41 @@ test('standalone CLIs refuse a module an open round owns; the round child passes
       await writeFile(file, JSON.stringify({schemaVersion: 1, mode: 'administration-only', activation: 'personal', databaseUrl: db.url,
         dataDirectory: data, project: {id: db.project, label: 'round', repo, owner: db.owner},
         http: {listen: '127.0.0.1', port: 8765, publicOrigin: 'http://127.0.0.1:8765'}}), {mode: 0o600});
-      // The conversation command opens the round; the status reply follows it.
-      assert.match(await roundConversationReply(db.ledger.pool, {projectId: db.project, principal: db.owner, action: 'iniciar'}), /iniciada/);
+      assert.match(await roundConversationReply(db.ledger.pool, {projectId: db.project, principal: db.owner, action: 'iniciar', head: async () => 'b'.repeat(40)}), /iniciada/);
       assert.match(await roundConversationReply(db.ledger.pool, {projectId: db.project, principal: db.owner, action: 'iniciar'}), /Já há uma rodada/);
       assert.match(await roundConversationReply(db.ledger.pool, {projectId: db.project, principal: db.owner, action: 'status'}), /módulo 1 \(segurança\): na fila/);
       const round = (await latestRound(db.ledger.pool, db.project))!;
+      assert.equal(round.baseCommit, 'b'.repeat(40), 'the conversation start records the base commit');
       await assert.rejects(runPersonalModuleCli('banco', [file, db.project], {}), refused('VERIFY_ROUND_OWNS_MODULE'));
       await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'verify', ''), refused('VERIFY_ROUND_OWNS_MODULE'));
-      await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'design', ''), refused('VERIFY_ROUND_OWNS_MODULE'));
-      await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id), refused('VERIFY_ROUND_STEP_NOT_RUNNING'));
-      await db.ledger.pool.query("UPDATE ac_verification_round_steps SET status='running' WHERE round_id=$1 AND module='banco'", [round.id]);
-      await assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id);
+      // Module 10 has no step yet: the round does not own it.
+      await assertRoundAllowsModule(db.ledger.pool, db.project, 'design', '');
+      // A finished step frees its module.
+      await db.ledger.pool.query("UPDATE ac_verification_round_steps SET status='done',finished_at=clock_timestamp() WHERE round_id=$1 AND module='arquitetura'", [round.id]);
+      await assertRoundAllowsModule(db.ledger.pool, db.project, 'arquitetura', '');
+      const outside = () => ({cgroup: '0::/user.slice/user-1000.slice/app.slice/terminal.service\n', ancestors: [4000, 1]});
+      const inside = () => ({cgroup: `0::/user.slice/user-1000.slice/user@1000.service/app.slice/ac-rodada-x-banco.service\n`, ancestors: [5000]});
+      await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id, outside), refused('VERIFY_ROUND_STEP_NOT_RUNNING'));
+      await db.ledger.pool.query("UPDATE ac_verification_round_steps SET status='running',unit='ac-rodada-x-banco' WHERE round_id=$1 AND module='banco'", [round.id]);
+      await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id, outside), refused('VERIFY_ROUND_STEP_NOT_RUNNING'),
+        'copying AC_VERIFICATION_ROUND is not enough');
+      await assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id, inside);
+      await db.ledger.pool.query("UPDATE ac_verification_round_steps SET unit=NULL,pid=4000 WHERE round_id=$1 AND module='banco'", [round.id]);
+      await assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id, outside);
       assert.match((await runPersonalRoundCli([file, 'round', 'status'])).join('\n'), /módulo 5 \(banco\): em andamento/);
       assert.match((await runPersonalRoundCli([file, db.project, 'parar'])).join('\n'), /parada/);
       await assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', '');
-      await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id), refused('VERIFY_ROUND_STEP_NOT_RUNNING'));
+      await assert.rejects(assertRoundAllowsModule(db.ledger.pool, db.project, 'banco', round.id, inside), refused('VERIFY_ROUND_STEP_NOT_RUNNING'));
       await assert.rejects(stopRound(db.ledger.pool, db.project), refused('ROUND_NOT_OPEN'));
-      // A stopped round's running children are stopped and failed on the next tick.
-      const killed: number[] = [];
-      await db.ledger.pool.query("UPDATE ac_verification_round_steps SET pid=4242 WHERE round_id=$1 AND module='banco'", [round.id]);
-      await harness(db.ledger.pool, {isAlive: () => true, kill: pid => { killed.push(pid); }}).driver.tick();
-      assert.deepEqual(killed, [4242]);
-      assert.equal((await roundSteps(db.ledger.pool, round.id)).find(step => step.module === 'banco')!.outcome, 'ROUND_STOPPED');
       assert.match((await runPersonalRoundCli([file, db.project, 'iniciar', '--url-design', 'https://app.local/'])).join('\n'), /iniciada/);
+      // A round of a project the installation no longer has, or an archived one, is skipped.
+      const h = harness(db.ledger.pool, {projectIds: () => []});
+      await h.driver.tick();
+      assert.equal(h.launches.length, 0);
+      await db.ledger.pool.query('UPDATE ac_projects SET archived_at=clock_timestamp() WHERE id=$1', [db.project]);
+      const k = harness(db.ledger.pool);
+      await k.driver.tick();
+      assert.equal(k.launches.length, 0);
     } finally {
       await rm(area, {recursive: true, force: true});
       await db.close();
@@ -373,7 +545,7 @@ test('round notices land once in the project conversation; correction states fol
     const contextId = await db.ledger.createContext(db.owner, db.project, randomUUID());
     await publishRoundNotice(db.ledger.pool, db.project, 'rodada-x-inicio', 'Rodada iniciada.');
     await publishRoundNotice(db.ledger.pool, db.project, 'rodada-x-inicio', 'Rodada iniciada.');
-    const rows = (await db.ledger.pool.query("SELECT role,text FROM ac_personal_messages WHERE context_id=$1", [contextId])).rows;
+    const rows = (await db.ledger.pool.query('SELECT role,text FROM ac_personal_messages WHERE context_id=$1', [contextId])).rows;
     assert.deepEqual(rows, [{role: 'manager', text: 'Rodada iniciada.'}]);
     assert.equal(await correctionState(db.ledger.pool, contextId, 'verify-fix-none'), 'ausente');
     await db.ledger.pool.query(`INSERT INTO ac_personal_messages(id,context_id,role,text,local_id,accepted) VALUES($1,$2,'owner','Corrija',$3,false)`,

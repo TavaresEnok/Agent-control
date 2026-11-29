@@ -406,23 +406,39 @@ A rodada é comandada pelo gerente do produto: ele examina os dez módulos de um
 npm run personal:rodada -- <instalação.json> <projeto> iniciar [--url-design <url>] [--forcar-design]
 npm run personal:rodada -- <instalação.json> <projeto> status
 npm run personal:rodada -- <instalação.json> <projeto> parar
-npm run personal:rodada -- <instalação.json> <projeto> retomar [--url-design <url>] [--forcar-design]
+npm run personal:rodada -- <instalação.json> <projeto> retomar [--url-design <url>] [--forcar-design] [--sem-design] [--com-provaveis]
 ```
 
-Na conversa, "verificar o projeto" (ou "rodada de verificação") abre a rodada; "status da rodada", "parar rodada" e "retomar rodada" fazem o resto. O CLI só grava o pedido: quem conduz é o gateway, a cada 30 s (`src/verification-round-driver.ts`), e a rodada continua depois de um reinício.
+Na conversa: "verificar o projeto" (ou "iniciar rodada") abre a rodada; "status da rodada", "parar rodada" e "retomar rodada" fazem o resto, e "retomar rodada com design em <url>", "retomar rodada forçando design", "retomar rodada sem design" e "retomar rodada com prováveis" levam as opções. Pergunta (com "?") nunca abre rodada: vai ao gerente, que responde. O CLI só grava o pedido: quem conduz é o gateway, a cada 30 s (`src/verification-round-driver.ts`).
+
+Cada módulo roda numa unidade transitória do usuário (`ac-rodada-…`, pelo `systemd-run --user`), fora do gateway: um reinício do gateway não mata o exame. A saída e o código de saída ficam em `verificacoes/<projeto>/rodadas/<rodada>/`, e o gateway os lê no tick seguinte, também depois de reiniciar. Parar a rodada para a unidade inteira, inclusive o examinador real do módulo 1.
 
 As fases, nesta ordem:
 
 1. **Módulos 1 a 9.** No máximo dois exames ao mesmo tempo na instalação, e só se a cadeira titular de cada um for de outra conta (`examTeam`/`accountRoles`): o módulo 1 (ajust) começa junto com um módulo do Codex, e depois os módulos do ajust (5 e 9) se alternam com os do Codex (2, 3, 4, 6, 7 e 8). Se um deles caiu para uma reserva (Gemini ou Max), ele continua ao lado do outro: a regra olha a conta titular na partida. Nunca começa um terceiro. Sem equipe de exame, todos os módulos são da mesma conta Claude e rodam um por vez.
-2. **Correções.** Os achados confirmados, reabertos e prováveis de cada módulo viram pedidos normais ao gerente (o mesmo caminho do `--corrigir`; os prováveis vão marcados para confirmar antes de corrigir). Cada pedido segue plano, aprovação do dono (ou `auto_approve_plans`), programadores, QA e revisor. A rodada espera todos terminarem e avisa quando um plano aguarda aprovação.
+2. **Correções.** Os achados confirmados e reabertos vão primeiro ao gerente, como pedidos normais (o mesmo caminho do `--corrigir`); os prováveis vão marcados para confirmar antes de corrigir, só enquanto o total cabe no teto `economy.roundCorrectionLimit` (padrão 20). Um aviso dá o total antes do envio. Com `auto_approve_plans` ligado e o total acima do teto, só os confirmados vão; ao terminarem, a rodada pausa e pergunta ("retomar rodada com prováveis" manda o resto, "retomar rodada" segue sem eles). Cada pedido segue plano, aprovação, programadores, QA e revisor; a rodada espera e avisa quando um plano aguarda aprovação.
 3. **Reverificação do que mudou.** Pelos arquivos alterados desde o começo das correções: o módulo cujos achados foram corrigidos reverifica esses achados (`--reverificar`), o QA roda sempre que algo mudou e o módulo 1 roda de novo só quando um caminho sensível mudou (autenticação, login, sessão, formulários, rotas, middleware, API, segredos). Nada mudou, nada roda.
-4. **Design (módulo 10).** É o último exame e só começa com as fases anteriores concluídas e nenhuma correção pendente. Ele precisa da URL de homologação: sem `--url-design`, a rodada pausa e pede. `--forcar-design` deixa o dono pular a espera (as etapas pendentes ficam como `DESIGN_FORCADO`).
+4. **Design (módulo 10).** É o último exame e só começa com as fases anteriores concluídas e nenhuma correção pendente. Sem URL de homologação, a rodada pausa e pede; `--sem-design` termina sem ele. `--forcar-design` deixa o dono pular a espera (as etapas pendentes ficam como `DESIGN_FORCADO`).
 5. **Correções de design**, pelo mesmo fluxo; front-end vai para o programador delicado (Opus).
 6. **Reverificação final.** QA sempre; o módulo 1 só se as correções de design tocaram caminho sensível.
 
-Cota esgotada em todas as cadeiras pausa a rodada com aviso `COTA` e ela tenta de novo sozinha depois de 15 minutos, sem comprar créditos; a etapa não conta como tentativa. O disjuntor de infraestrutura também pausa, mas espera o dono (`retomar`). Uma etapa que falha duas vezes fica `falhou` e a rodada segue. A conversa recebe os avisos: início, cada fase, correção aguardando aprovação, pausa por cota ou disjuntor e o resumo final (achados por módulo, o que foi corrigido e o que ficou provável ou sem revisão).
+Os resultados são lidos pelo código de recusa (a linha `AC_EXAM_CODE=` que cada CLI escreve, ou o `lastFailureCode` do andamento), nunca pelo texto:
 
-Enquanto a rodada está aberta, ela é dona dos módulos do projeto: `personal:verify`, `personal:<módulo>`, `personal:design` e o botão do painel recusam com `VERIFY_ROUND_OWNS_MODULE`. Pare a rodada para voltar aos exames avulsos.
+| Código | O que a rodada faz |
+|---|---|
+| `PROVIDER_USAGE_LIMIT` | Só os módulos daquela conta titular esperam 15 min (aviso `COTA` uma vez por pausa); a outra conta segue. Não conta tentativa. |
+| `PERSONAL_SPACE_BUDGET_EXCEEDED`, `PERSONAL_DISK_FULL`, `PERSONAL_DISK_UNAVAILABLE` | Pausa `ESPACO`, nova tentativa em 15 min. Não conta tentativa. |
+| `MIGRATIONS_PENDING` | Pausa `MIGRACAO`, nova tentativa em 15 min. Não conta tentativa. |
+| `VERIFY_ALREADY_RUNNING`, `DESIGN_BUSY`, `CAPACITY_BUSY`, `CAPACITY_QUEUED`, morte por sinal, unidade perdida | Volta à fila sem gastar tentativa (no máximo 6 vezes). |
+| Disjuntor (andamento `stopped`) | Pausa `DISJUNTOR` até o dono retomar. |
+| `VERIFY_EXAM_INCOMPLETE`, `MODULE_EXAM_INCOMPLETE`, `VERIFY_TOOLS_FAILED` com relatório | Etapa `PARCIAL`: os achados vão às correções. |
+| Outro código | Conta tentativa; na segunda, a etapa falha e a rodada segue. |
+
+A rodada termina `concluída` só quando todo módulo tem resultado. Um módulo que falhou, foi pulado ou ficou sem design deixa a rodada `incompleta`, e o resumo lista cada um com o motivo. A conversa recebe os avisos: início, cada fase, totais das correções, correção aguardando aprovação, pausas e o resumo final.
+
+Enquanto uma etapa do módulo está na fila ou em andamento, ela é dona dele: `personal:verify`, `personal:<módulo>`, `personal:design` e o botão do painel recusam com `VERIFY_ROUND_OWNS_MODULE`. Módulo já examinado, ou que a rodada ainda não alcançou, fica livre. O filho da rodada só passa da sua própria unidade (ou do PID gravado): copiar `AC_VERIFICATION_ROUND` não basta.
+
+A promoção (`personal:update --para`) pausa as rodadas (`PROMOCAO`) antes do backup, grava o marcador `rodada-promocao.json` (o condutor não lança nada), espera até 15 min o módulo em andamento terminar e retoma as rodadas quando o gateway novo fica estável. Promoção que falha deixa as rodadas pausadas e diz como retomá-las. Remover um projeto é recusado com módulo de rodada em andamento; sem ele, a rodada aberta é encerrada como parada junto com o projeto.
 
 ## Backup
 

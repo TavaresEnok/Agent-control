@@ -149,7 +149,13 @@ const activeSql=`SELECT
  (SELECT count(*)::int FROM ac_native_qa_jobs j JOIN ac_contexts x ON x.id=j.context_id WHERE x.project_id=$1 AND j.state IN ('uncertain','running')) AS qa,
  (SELECT count(*)::int FROM ac_capacity_grants WHERE project_id=$1 AND state<>'released') AS grants,
  (SELECT count(*)::int FROM ac_verify_runs WHERE project_id=$1 AND status='running') AS exams`;
-type Activity={jobs:number;qa:number;grants:number;exams:number;marker:boolean};
+type Activity={jobs:number;qa:number;grants:number;exams:number;marker:boolean;rounds?:number};
+/** Module children of the project's verification round still running (migration 126; none before it). */
+async function runningRoundChildren(db:{query:Ledger['pool']['query']},projectId:string):Promise<number>{
+ if(!(await db.query("SELECT to_regclass('ac_verification_round_steps') IS NOT NULL AS present")).rows[0]?.present)return 0;
+ return Number((await db.query(`SELECT count(*)::int AS n FROM ac_verification_round_steps s JOIN ac_verification_rounds r ON r.id=s.round_id
+  WHERE r.project_id=$1 AND s.status='running' AND s.kind<>'correcao'`,[projectId])).rows[0]?.n??0);
+}
 
 /** Hours a job must exist before the absence of its process can close it: longer than any job timeout. */
 export const STALE_JOB_HOURS=24;
@@ -255,7 +261,7 @@ async function closeStaleJobs(c:pg.PoolClient,ledger:Ledger,projectId:string,job
  return lines;
 }
 const activityText=(a:Activity)=>[a.jobs&&`${a.jobs} job(s) nativo(s) ativo(s)`,a.qa&&`${a.qa} job(s) de QA ativo(s)`,a.grants&&`${a.grants} vaga(s) ou reserva(s) não liberada(s)`,
- a.exams&&`${a.exams} exame(s) em andamento no banco`,a.marker&&'marcador de exame em andamento em verificacoes/<id>/andamento/.running'].filter(Boolean).join('; ');
+ a.exams&&`${a.exams} exame(s) em andamento no banco`,a.rounds&&`${a.rounds} módulo(s) de rodada de verificação em andamento (pare com npm run personal:rodada -- <instalação.json> <projeto> parar)`,a.marker&&'marcador de exame em andamento em verificacoes/<id>/andamento/.running'].filter(Boolean).join('; ');
 
 export async function removePersonalProject(installationPath:string,token:string,options:{apply:boolean;deleteData:boolean;now?:Date;deps?:ProjectRemoveDeps}):Promise<ProjectRemoveResult>{
  const file=resolve(installationPath);
@@ -287,14 +293,15 @@ export async function removePersonalProject(installationPath:string,token:string
   const verifyDir=join(config.dataDirectory,'verificacoes',projectId);
   const markerPath=join(verifyDir,'andamento','.running');
   const markerVerdict=await judgeMarker(config.dataDirectory,projectId,markerPath,deps,(options.now??new Date()).getTime());
-  const counted:Activity={...(db?(await ledger.pool.query<Omit<Activity,'marker'>>(activeSql,[projectId])).rows[0]!:{jobs:0,qa:0,grants:0,exams:0}),marker:markerVerdict.present};
+  const counted:Activity={...(db?(await ledger.pool.query<Omit<Activity,'marker'>>(activeSql,[projectId])).rows[0]!:{jobs:0,qa:0,grants:0,exams:0}),marker:markerVerdict.present,
+   rounds:db?await runningRoundChildren(ledger.pool,projectId):0};
   const boot=config.nativeBootstrap as {execution?:{hostRoot?:string}}|undefined;
   const hostRoot=boot?.execution?.hostRoot??join(config.dataDirectory,'native','execution-host');
   const verdicts=db&&(counted.jobs||counted.qa)?await judgeActiveJobs(ledger,projectId,hostRoot,docker,deps.processPaths??defaultProcessPaths):[];
   const staleJobs=verdicts.filter(item=>item.stale);
   // What still holds the removal once the provably stale jobs and marker are set aside.
   const activity:Activity={jobs:counted.jobs-staleJobs.filter(item=>item.kind==='execution').length,qa:counted.qa-staleJobs.filter(item=>item.kind==='qa').length,
-   grants:Math.max(0,counted.grants-new Set(staleJobs.filter(item=>item.grantState!=='released').map(item=>item.grantId)).size),exams:counted.exams,marker:markerVerdict.present&&!markerVerdict.stale};
+   grants:Math.max(0,counted.grants-new Set(staleJobs.filter(item=>item.grantState!=='released').map(item=>item.grantId)).size),exams:counted.exams,marker:markerVerdict.present&&!markerVerdict.stale,rounds:counted.rounds??0};
   const why=[...verdicts.filter(item=>!item.stale).map(item=>`job ${item.id}: ${item.reason}`),...(activity.marker?[`marcador: ${markerVerdict.reason}`]:[])];
   const busy=activityText(activity)+(activityText(activity)&&why.length?` (${why.join('; ')})`:'');
 
@@ -370,6 +377,7 @@ export async function removePersonalProject(installationPath:string,token:string
   }
   await deps.beforeArchive?.();
   let closed:string[]=[];
+  let closedRound:string|undefined;
   if(db){
    await ledger.tx(async c=>{
     // Same lock as project registration, then the activity is judged again inside the transaction.
@@ -377,13 +385,20 @@ export async function removePersonalProject(installationPath:string,token:string
     await c.query('SELECT 1 FROM ac_projects WHERE id=$1 FOR UPDATE',[projectId]);
     closed=await closeStaleJobs(c,ledger,projectId,staleJobs);
     const again=(await c.query<Omit<Activity,'marker'>>(activeSql,[projectId])).rows[0]!;
-    const late=activityText({...again,marker:false});
+    const late=activityText({...again,marker:false,rounds:await runningRoundChildren(c,projectId)});
     if(late)throw new ActiveProject(late+'.');
+    // An open verification round of the project closes with it (no module child runs: checked just above).
+    if((await c.query("SELECT to_regclass('ac_verification_rounds') IS NOT NULL AS present")).rows[0]?.present){
+     const stopped=(await c.query(`UPDATE ac_verification_rounds SET status='stopped',pause_reason=NULL,resume_after=NULL,finished_at=clock_timestamp(),
+      updated_at=clock_timestamp() WHERE project_id=$1 AND status IN ('active','paused') RETURNING id`,[projectId])).rows;
+     if(stopped.length)closedRound=String(stopped[0].id);
+    }
     await c.query('UPDATE ac_projects SET archived_at=COALESCE(archived_at,clock_timestamp()) WHERE id=$1',[projectId]);
     await c.query('UPDATE ac_contexts SET archived=true WHERE project_id=$1 AND NOT archived',[projectId]);
     await c.query('DELETE FROM ac_account_access WHERE project_id=$1',[projectId]);
    });
    for(const line of closed)say(`Banco: ${line}`);
+   if(closedRound)say(`Banco: rodada de verificação ${closedRound.slice(0,8)} encerrada como parada junto com o projeto.`);
    say(`Banco: projeto arquivado, ${db.contexts} contexto(s) arquivado(s), ${db.access} acesso(s) de conta revogado(s).`);
   }
   if(markerVerdict.stale){

@@ -14,6 +14,7 @@ import {NativeExecutionRequest} from '../src/native-execution-supervisor.ts';
 import {runPersonalArtifactRetention,type CommandResult} from '../src/personal-artifact-retention.ts';
 import {PROJECT_LABEL,personalProjectRemoveFailureText,removePersonalProject,runPersonalProjectRemoveCli} from '../src/personal-project-remove.ts';
 import {OPEN_EXECUTION_JOBS_SQL} from '../src/personal-retired-native-images.ts';
+import {startRound} from '../src/verification-round.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
 const url=process.env.AC_TEST_DATABASE_URL;
@@ -241,6 +242,12 @@ test('removing a project: preview changes nothing, active work refuses, only the
   assert.deepEqual(await snapshot(),before);
   assert.deepEqual(mutating(),[]);
   assert.deepEqual((await readdir(data)).filter(name=>name.startsWith('installation.json.')),[]);
+  // A verification round with a module running refuses; an open round without one closes with the project.
+  const round=await startRound(ledger.pool,{projectId:projects.removed!.id,principal:owner});
+  await ledger.pool.query("UPDATE ac_verification_round_steps SET status='running' WHERE round_id=$1 AND module='qa'",[round.id]);
+  await assert.rejects(()=>removePersonalProject(file,'removed',{apply:true,deleteData:true,deps}),(error:unknown)=>
+   error instanceof Refusal&&error.code==='PROJECT_REMOVE_ACTIVE'&&/rodada de verificação em andamento/.test(personalProjectRemoveFailureText(error)));
+  await ledger.pool.query("UPDATE ac_verification_round_steps SET status='pending' WHERE round_id=$1 AND module='qa'",[round.id]);
 
   // 4. Removal with data: only the chosen project goes.
   const result=await removePersonalProject(file,'removed',{apply:true,deleteData:true,deps,now:new Date('2026-11-28T10:00:00Z')});
@@ -261,6 +268,8 @@ test('removing a project: preview changes nothing, active work refuses, only the
   assert.match(report,new RegExp(`imagem ${moduleImage.slice(0,19)}: preservada \\(digest fixado`));
   assert.match(report,new RegExp(`imagem ${designImage.slice(0,19)}: preservada \\(digest fixado`));
   assert.match(report,new RegExp(`imagem ${pinnedImage.slice(0,19)} \\(qa\\): fica no Docker \\(digest fixado ou referenciado por exame\\); a retenção de imagens a retira quando o pin sair`));
+  assert.equal((await ledger.pool.query('SELECT status FROM ac_verification_rounds WHERE id=$1',[round.id])).rows[0].status,'stopped');
+  assert.ok(result.lines.some(line=>line.includes(`rodada de verificação ${round.id.slice(0,8)} encerrada como parada`)),result.lines.join('\n'));
   const row=(await ledger.pool.query('SELECT archived_at FROM ac_projects WHERE id=$1',[projects.removed!.id])).rows[0];
   assert.ok(row.archived_at instanceof Date);
   assert.equal(await count('SELECT count(*)::int n FROM ac_projects WHERE archived_at IS NOT NULL',[]),1);

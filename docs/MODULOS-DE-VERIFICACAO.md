@@ -53,7 +53,7 @@ A rodada é comandada pelo gerente do produto (`npm run personal:rodada`, ou "ve
 | e. Correções de design | Front-end no programador delicado (Opus). |
 | f. Reverificação final | QA sempre; módulo 1 só com caminho sensível alterado. |
 
-Cada etapa é única por rodada e fase: depois de um reinício, a rodada confere o PID gravado e o `ac_verify_runs` (ou o andamento do design) e nunca roda de novo um módulo já concluído naquela fase. Cota esgotada em todas as cadeiras pausa a rodada (`COTA`, nova tentativa em 15 minutos); o disjuntor pausa para o dono. Com a rodada aberta, os CLIs avulsos recusam o módulo (`VERIFY_ROUND_OWNS_MODULE`). Detalhes de uso em [USO-PESSOAL.md](USO-PESSOAL.md#rodada-de-verificação).
+Cada etapa é única por rodada e fase e roda numa unidade transitória do usuário, fora do gateway: um reinício não mata o exame nem gasta tentativa, e o resultado vem do arquivo da etapa (ou do `ac_verify_runs`). Os desfechos são classificados pelo código (`AC_EXAM_CODE`): cota esgotada segura só a conta titular sem cota (nova tentativa em 15 minutos); espaço e migração pendente pausam com nova tentativa; vaga ocupada e unidade perdida voltam à fila; relatório parcial vale como exame e vai às correções; o disjuntor pausa para o dono. Os achados enviados respeitam o teto `economy.roundCorrectionLimit` (confirmados primeiro). A rodada só termina `concluída` com todo módulo examinado; senão fica `incompleta`, com a lista. Os CLIs avulsos recusam o módulo enquanto a etapa dele está aberta (`VERIFY_ROUND_OWNS_MODULE`). Detalhes de uso em [USO-PESSOAL.md](USO-PESSOAL.md#rodada-de-verificação).
 
 ## Como todo módulo funciona
 

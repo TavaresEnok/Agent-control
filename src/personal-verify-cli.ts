@@ -8,7 +8,7 @@ import {loadInstallation} from './installation.ts';
 import {migrationsPendingText} from './installation-readiness.ts';
 import {beginPersonalVerification,resolvePersonalVerification,type VerifyJobOutcome} from './verify-command.ts';
 import {removeSecurityReport} from './verify-report.ts';
-import {ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
+import {examMachineLine,printExamCode,ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
 import {VERIFY_RECHECK_NEW_EXAM_GUIDANCE,VERIFY_RECHECK_NEW_EXAM_REQUIRED} from './verify-remediate.ts';
 
 const messages:Record<string,string>={
@@ -62,6 +62,7 @@ export function verifyCliExitCode(error:unknown):number{
 
 function fail(error:unknown):never{
  console.error(verifyCliFailureText(error));
+ printExamCode(error);
  process.exit(verifyCliExitCode(error));
  throw error instanceof Error?error:new Error('A verificação falhou.');
 }
@@ -192,6 +193,7 @@ export async function runPersonalVerifySession(
     });
     runId=started.id;
     console.log('Verificação '+started.id+' começou.');
+    if(process.env.AC_VERIFICATION_ROUND)console.error(examMachineLine('run',started.id));
     await Promise.race([job,aborted]);
     // The report is saved either way. Only the job's own outcome says it is complete: without it, the exam is not called done.
     if(outcome?.status!=='done'){

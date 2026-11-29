@@ -25,7 +25,7 @@ import {claudeLimitNotice} from './quota-exhaustion.ts';
 import {decideProposal,proposalStartIntentId,unstartedProposals,type ProposalDecision} from './proposal-decision.ts';
 import {CONVERSATION_CHANNEL,LocalConversationTransport,bindPersonalOwnerMessage,enqueuePersonalOwner,readPersonalOwnerText,type ConversationTransport} from './conversation-transport.ts';
 import {containFailure,logContainedFailure} from './failure-log.ts';
-import {personalRoundRequest,roundConversationReply} from './verification-round.ts';
+import {gitHead,personalRoundRequest,roundConversationReply} from './verification-round.ts';
 
 /** Status, method and path of a failed HTTP call; never the query, headers or body. */
 function httpFailureSuffix(error:Error){
@@ -148,7 +148,7 @@ export class ConversationEndpoint {
      if(comboName){await this.say('combo-'+q.localId,await this.applyComboReply(comboName));return {handled:true,result:{ok:true}};}
      // "verificar o projeto", "status da rodada", "parar rodada", "retomar rodada": the manager commands the verification round.
      const roundAction=personalRoundRequest(q.text);
-     if(roundAction){await this.say('rodada-'+q.localId,await roundConversationReply(this.ledger.pool,{projectId:this.runtime.projectId,principal:this.options.principal,action:roundAction}));return {handled:true,result:{ok:true}};}
+     if(roundAction){await this.say('rodada-'+q.localId,await roundConversationReply(this.ledger.pool,{projectId:this.runtime.projectId,principal:this.options.principal,action:roundAction,head:()=>gitHead(this.runtime.repo)}));return {handled:true,result:{ok:true}};}
      const word=personalControlWord(q.text);
      if(word==='team'){await this.say('team-status-'+q.localId,this.options.teamFeedRoot?await teamStatus(this.ledger.pool,this.options.authority.contextId,{executionHost:this.options.teamFeedRoot,repo:this.runtime.repo}):'O painel da equipe não está configurado nesta instalação.');return {handled:true,result:{ok:true}};}
      if(word==='stop'){await this.stopLatest();return {handled:true,result:{ok:true,canceled:true}};}

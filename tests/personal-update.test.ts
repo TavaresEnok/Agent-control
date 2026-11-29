@@ -117,7 +117,8 @@ async function checkout(t:TestContext){
 }
 
 
-type Fake={calls:string[];busy?:Set<string>;disabled?:Set<string>;missing?:Set<string>;fail?:string;logs?:string[];signal?:()=>void;exits?:number[];onWait?:()=>Promise<void>};
+type Fake={calls:string[];busy?:Set<string>;disabled?:Set<string>;missing?:Set<string>;fail?:string;logs?:string[];signal?:()=>void;exits?:number[];onWait?:()=>Promise<void>;
+ rounds?:string[];paused?:string[];roundsBusy?:string[][];roundsForever?:boolean};
 /** systemctl, backup, initialize and the timer rewrite as fakes; calls records what touched the units, in order. */
 function promotionDeps(repo:string,file:string,fake:Fake,overrides:Record<string,unknown>={}){
  let elapsed=0;
@@ -129,6 +130,11 @@ function promotionDeps(repo:string,file:string,fake:Fake,overrides:Record<string
   initialize:async()=>step('initialize'),
   timers:async()=>step('timers'),
   examsRunning:async()=>[],
+  rounds:{
+   pause:async()=>{(fake.rounds??=[]).push('pause');return fake.paused??[];},
+   running:async()=>fake.roundsForever?['qa em P']:fake.roundsBusy?.shift()??[],
+   release:async(ids:readonly string[],resume:boolean)=>{(fake.rounds??=[]).push(`${resume?'resume':'release'} ${ids.join(',')}`);},
+  },
   log:(line:string)=>{(fake.logs??=[]).push(line);},
   onSignal:(handler:()=>void)=>{fake.signal=handler;return ()=>{fake.signal=undefined;};},
   exit:(code:number)=>{(fake.exits??=[]).push(code);},
@@ -330,4 +336,26 @@ test('without movement --desde gives the baseline; without it a first promotion 
  // --desde with a moving checkout is refused: the baseline of a fast-forward is HEAD itself.
  const later=await commitOn(git,repo,'depois',{'src/y.ts':'y\n'});
  await assert.rejects(runPersonalUpdate([file,'--para',later,'--desde',base],promotionDeps(repo,file,{calls:[]})),/--desde só vale/);
+});
+
+test('--para pauses the verification rounds, waits for their running module, and resumes them only on success',async t=>{
+ const scenario=async(fake:Fake)=>{
+  const {file,repo,git}=await checkout(t);
+  const target=await commitOn(git,repo,'rodada',{'src/r.ts':'r\n'});
+  return runPersonalUpdate([file,'--para',target],promotionDeps(repo,file,fake));
+ };
+ const ok:Fake={calls:[],paused:['round-1'],roundsBusy:[['qa em P'],['qa em P']]};
+ assert.match(await scenario(ok),/Atualização concluída/);
+ assert.deepEqual(ok.rounds,['pause','resume round-1']);
+ assert.ok(ok.logs?.some(line=>/Esperando a etapa da rodada de verificação terminar: qa em P/.test(line)));
+ assert.equal(ok.calls[0],'backup','the backup comes after the round drained');
+ // A failed promotion leaves the rounds paused and says so.
+ const failed:Fake={calls:[],paused:['round-2'],fail:'initialize'};
+ await assert.rejects(scenario(failed),(error:Error)=>/ficaram pausadas \(PROMOCAO\)/.test(error.message));
+ assert.deepEqual(failed.rounds,['pause','release round-2']);
+ // A module that never finishes: nothing moves and the rounds come back.
+ const stuck:Fake={calls:[],paused:['round-3'],roundsForever:true};
+ await assert.rejects(scenario(stuck),/rodada de verificação em andamento.*Nada foi movido e as rodadas foram retomadas/);
+ assert.deepEqual(stuck.calls,[]);
+ assert.deepEqual(stuck.rounds,['pause','resume round-3']);
 });

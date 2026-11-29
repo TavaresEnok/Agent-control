@@ -28,7 +28,7 @@ import {assertInternalDesignNetwork, readDesignTrustCa, stageDesignTrustCa} from
 import {ExamStop, examStopText} from './exam-breaker.ts';
 import {examDependencyText} from './exam-preflight.ts';
 import {trackExamProgress} from './verify-command.ts';
-import {ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
+import {examMachineLine, printExamCode, ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
 
 const messages: Record<string, string> = {
   DESIGN_USAGE: 'Uso: npm run personal:design -- <instalação.json> <projectId> --url <url> [--login-file <arquivo>] [--ca <arquivo.pem>] [--esperar-cota]',
@@ -330,6 +330,7 @@ async function withServedDirectory<T>(
 
 function fail(error: unknown): never {
   console.error(designCliFailureText(error));
+  printExamCode(error);
   process.exit(1);
   throw error instanceof Error ? error : new Error('O exame de design falhou.');
 }
@@ -439,6 +440,7 @@ async function main() {
       async () => {
         const pinnedImage = readPinnedImage();
         const runId = randomUUID();
+        if (process.env.AC_VERIFICATION_ROUND) console.error(examMachineLine('run', runId));
         // andamento/<runId>.json with this node's PID, phase and counts: `personal:status` follows the exam without pgrep.
         const tracked = trackExamProgress(resolved.dataDirectory, resolved.projectId, runId, 'design');
         // On stderr, so the two final stdout lines (runId and report directory) stay as they were for scripts that read them.

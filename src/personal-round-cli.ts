@@ -1,13 +1,12 @@
-import {execFile} from 'node:child_process';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {Refusal} from './contracts.ts';
 import {loadInstallation} from './installation.ts';
 import {assertInstallationMigrations, migrationsPendingText} from './installation-readiness.ts';
 import {Ledger} from './ledger.ts';
-import {latestRound, resumeRound, roundSteps, roundStatusText, startRound, stopRound} from './verification-round.ts';
+import {gitHead, latestRound, resumeRound, roundSteps, roundStatusText, startRound, stopRound} from './verification-round.ts';
 
-const usage = 'Uso: npm run personal:rodada -- <instalação.json> <projeto> [iniciar|status|parar|retomar] [--url-design <url>] [--forcar-design]';
+const usage = 'Uso: npm run personal:rodada -- <instalação.json> <projeto> [iniciar|status|parar|retomar] [--url-design <url>] [--forcar-design] [--sem-design] [--com-provaveis]';
 const messages: Record<string, string> = {
   ROUND_USAGE: usage,
   PERSONAL_ACTIVATION_REQUIRED: 'A rodada de verificação só roda numa instalação pessoal.',
@@ -19,33 +18,27 @@ const messages: Record<string, string> = {
 };
 
 export type ParsedRoundArgs = {installationPath: string; projectToken: string; action: 'iniciar' | 'status' | 'parar' | 'retomar';
-  designUrl?: string; forceDesign?: boolean};
+  designUrl?: string; forceDesign?: boolean; withoutDesign?: boolean; withProbable?: boolean};
 
 export function parseRoundArgs(argv: readonly string[]): ParsedRoundArgs {
   const [installationPath, projectToken, ...rest] = argv;
   if (!installationPath || !projectToken || installationPath.startsWith('--') || projectToken.startsWith('--')) throw new Refusal('ROUND_USAGE', 400);
   let action: ParsedRoundArgs['action'] = 'status';
-  let designUrl: string | undefined, forceDesign = false, actionSeen = false;
+  let designUrl: string | undefined, forceDesign = false, withoutDesign = false, withProbable = false, actionSeen = false;
   for (let index = 0; index < rest.length; index += 1) {
     const arg = rest[index]!;
     if (['iniciar', 'status', 'parar', 'retomar'].includes(arg) && !actionSeen) { action = arg as ParsedRoundArgs['action']; actionSeen = true; continue; }
     if (arg === '--url-design' && designUrl === undefined && rest[index + 1] && !rest[index + 1]!.startsWith('--')) { designUrl = rest[++index]; continue; }
     if (arg === '--forcar-design' && !forceDesign) { forceDesign = true; continue; }
+    if (arg === '--sem-design' && !withoutDesign) { withoutDesign = true; continue; }
+    if (arg === '--com-provaveis' && !withProbable) { withProbable = true; continue; }
     throw new Refusal('ROUND_USAGE', 400);
   }
   if ((designUrl !== undefined || forceDesign) && action !== 'iniciar' && action !== 'retomar') throw new Refusal('ROUND_USAGE', 400);
-  return {installationPath, projectToken, action, ...(designUrl !== undefined ? {designUrl} : {}), ...(forceDesign ? {forceDesign} : {})};
-}
-
-function head(repo: string): Promise<string | null> {
-  return new Promise(resolvePromise => {
-    execFile('/usr/bin/git', ['-C', repo, 'rev-parse', 'HEAD'], {encoding: 'utf8', timeout: 10_000,
-      env: {PATH: '/usr/bin:/bin', HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0'}},
-    (error, stdout) => {
-      const commit = (stdout ?? '').trim();
-      resolvePromise(error || !/^[a-f0-9]{40}$/u.test(commit) ? null : commit);
-    });
-  });
+  if ((withoutDesign || withProbable) && action !== 'retomar') throw new Refusal('ROUND_USAGE', 400);
+  if (withoutDesign && (forceDesign || designUrl !== undefined)) throw new Refusal('ROUND_USAGE', 400);
+  return {installationPath, projectToken, action, ...(designUrl !== undefined ? {designUrl} : {}), ...(forceDesign ? {forceDesign} : {}),
+    ...(withoutDesign ? {withoutDesign} : {}), ...(withProbable ? {withProbable} : {})};
 }
 
 /** Opens, reads, stops or resumes the project's round. The gateway's driver advances it; this CLI runs no module itself. */
@@ -63,7 +56,7 @@ export async function runPersonalRoundCli(argv: readonly string[]): Promise<stri
     const pool = ledger.pool;
     const lines: string[] = [];
     if (parsed.action === 'iniciar') {
-      const round = await startRound(pool, {projectId: project.id, principal: project.owner, baseCommit: await head(project.repo),
+      const round = await startRound(pool, {projectId: project.id, principal: project.owner, baseCommit: await gitHead(project.repo),
         ...(parsed.designUrl !== undefined ? {designUrl: parsed.designUrl} : {}), ...(parsed.forceDesign ? {forceDesign: true} : {})});
       lines.push(`Rodada ${round.id} iniciada. O gateway conduz as fases; acompanhe com ... status.`);
     } else if (parsed.action === 'parar') {
@@ -71,7 +64,8 @@ export async function runPersonalRoundCli(argv: readonly string[]): Promise<stri
       lines.push(`Rodada ${round.id} parada.`);
     } else if (parsed.action === 'retomar') {
       const round = await resumeRound(pool, project.id, {...(parsed.designUrl !== undefined ? {designUrl: parsed.designUrl} : {}),
-        ...(parsed.forceDesign ? {forceDesign: true} : {})});
+        ...(parsed.forceDesign ? {forceDesign: true} : {}), ...(parsed.withoutDesign ? {withoutDesign: true} : {}),
+        ...(parsed.withProbable ? {withProbable: true} : {})});
       lines.push(`Rodada ${round.id} retomada.`);
     }
     const round = await latestRound(pool, project.id);

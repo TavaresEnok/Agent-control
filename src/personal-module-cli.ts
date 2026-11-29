@@ -33,7 +33,7 @@ import {
   type VerificationModuleRunResult,
 } from './verification-modules.ts';
 import {loadExamTeam} from './exam-team.ts';
-import {assertRoundAllowsModule, ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
+import {assertRoundAllowsModule, examMachineLine, printExamCode, ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
 import {composePersonalModuleExamRuntime, createPersonalModuleExam, createPersonalModuleRecheck, type ModuleExamClock, type ModuleExamRuntime} from './module-exam-native.ts';
 import {DEFAULT_MODULE_EXAM_BATCH, type ModuleExamBatch} from './module-exam.ts';
 import {assertPersonalActivation} from './verify-intent.ts';
@@ -387,6 +387,8 @@ export async function runPersonalModuleCli(
 
     let providerLimited = false;
     const runId = randomUUID();
+    // The round reads the run id from this line even when the exam stops before printing it.
+    if (process.env.AC_VERIFICATION_ROUND) console.error(examMachineLine('run', runId));
     const collectorAbort = new AbortController();
     let rejectAbort: (error: unknown) => void = () => {};
     const aborted = new Promise<never>((_, reject) => {
@@ -559,6 +561,7 @@ async function main(): Promise<void> {
     process.exit(0);
   } catch (error) {
     console.error(moduleCliFailureText(error, module));
+    printExamCode(error);
     process.exit(1);
   }
 }

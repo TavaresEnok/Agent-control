@@ -1,6 +1,7 @@
 import {execFile, spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {lstat, mkdir, readFile} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import type pg from 'pg';
 import {digest, Refusal, type Authority} from './contracts.ts';
@@ -14,13 +15,15 @@ import {releasePersonalVerifyLease} from './personal-verify-cli.ts';
 import {readVerificationProgress} from './verify-command.ts';
 import {requestModuleCorrection} from './verification-modules-correction.ts';
 import {
+  DEFAULT_ROUND_CORRECTION_LIMIT,
   VerificationRoundDriver,
   classifyExamOutcome,
+  gitHead,
   type CorrectionRequest,
   type CorrectionState,
   type ExamOutcome,
   type FindingCounts,
-  type LaunchedExam,
+  type LaunchedStep,
   type RoundDriverDeps,
   type RoundModule,
   type RoundRow,
@@ -129,15 +132,59 @@ function designCorrectionText(projectId: string, runId: string, achados: Awaited
   ].join('\n');
 }
 
-/** Real dependencies of the round driver in the gateway: module children, the ledger, git and the conversation. */
-export function roundDriverDeps(config: Installation, ledger: Ledger, installationPath: string, options: {signal?: AbortSignal} = {}): RoundDriverDeps {
+
+/** Marker a promotion (personal:update --para) writes in the data directory: while it exists the driver launches nothing. */
+export function roundPromotionMarker(dataDirectory: string): string {
+  return join(dataDirectory, 'rodada-promocao.json');
+}
+
+/** Folder of one launch of one step: the child's stdout, stderr and result.json. */
+export function roundStepDirectory(dataDirectory: string, round: Pick<RoundRow, 'id' | 'projectId'>, step: Pick<RoundStep, 'phase' | 'module' | 'detail'>): string {
+  return join(dataDirectory, 'verificacoes', round.projectId, 'rodadas', round.id, `${step.phase}-${step.module}-${launchOf(step)}`);
+}
+const launchOf = (step: Pick<RoundStep, 'detail'>) => Number(step.detail.launches ?? 0);
+/** Transient user unit of one launch: the gateway's cgroup is not the child's, so a gateway restart does not kill the exam. */
+export function roundStepUnit(round: Pick<RoundRow, 'id'>, step: Pick<RoundStep, 'phase' | 'module' | 'detail'>): string {
+  return `ac-rodada-${round.id.slice(0, 8)}-${step.phase}-${step.module}-${launchOf(step)}`.replace(/[^a-z0-9-]/gu, '-');
+}
+
+export type CommandRunner = (command: string, args: readonly string[]) => Promise<{code: number; stdout: string}>;
+const defaultRunner: CommandRunner = (command, args) => new Promise(resolvePromise => {
+  execFile(command, [...args], {encoding: 'utf8', timeout: 30_000}, (error, stdout) => {
+    resolvePromise({code: error ? (typeof (error as {code?: unknown}).code === 'number' ? (error as {code: number}).code : 1) : 0, stdout: stdout ?? ''});
+  });
+});
+
+/** Start time of a process (seconds since the epoch), from /proc; null when it is gone. */
+function processStart(pid: number): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+    const boot = Number(/^btime (\d+)$/mu.exec(readFileSync('/proc/stat', 'utf8'))?.[1]);
+    return Number.isFinite(ticks) && Number.isFinite(boot) ? boot + ticks / 100 : null;
+  } catch {
+    return null;
+  }
+}
+
+const tailOf = async (path: string) => (await readFile(path, 'utf8').catch(() => '')).slice(-OUTPUT_LIMIT);
+const SEVERITY_RANK: Record<string, number> = {alta: 0, media: 1, baixa: 2, informativa: 3};
+const bySeverity = <T extends {severity: string}>(items: readonly T[]) => [...items].sort((a, b) => (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9));
+
+/** Real dependencies of the round driver in the gateway: module children in their own units, the ledger, the repository and the
+ * conversation. `run` and `systemd` are for tests (a fake systemd-run). */
+export function roundDriverDeps(config: Installation, ledger: Ledger, installationPath: string,
+  options: {signal?: AbortSignal; run?: CommandRunner; systemd?: boolean} = {}): RoundDriverDeps {
   const pool = ledger.pool;
+  const run = options.run ?? defaultRunner;
+  let systemd: Promise<boolean> | undefined = options.systemd === undefined ? undefined : Promise.resolve(options.systemd);
+  const hasSystemd = () => systemd ??= run('systemd-run', ['--user', '--quiet', '--wait', '--collect', '--', '/bin/true']).then(result => result.code === 0);
   const projectOf = (projectId: string) => {
     const project = [config.project, ...config.projects].find(item => item.id === projectId);
     if (!project) throw new Refusal('NOT_FOUND', 404);
     return project;
   };
-  const withExamAuthority = async <T>(round: RoundRow, module: RoundModule, run: (authority: Authority) => Promise<T>): Promise<T> => {
+  const withExamAuthority = async <T>(round: RoundRow, module: RoundModule, body: (authority: Authority) => Promise<T>): Promise<T> => {
     const exam = await ledger.ensureExamContext(round.principal, round.projectId, module === 'seguranca' ? 'verify' : module as never);
     let authority: Authority;
     try {
@@ -147,66 +194,96 @@ export function roundDriverDeps(config: Installation, ledger: Ledger, installati
       throw error;
     }
     try {
-      return await run(authority);
+      return await body(authority);
     } finally {
       await releasePersonalVerifyLease({pool: {query: (sql, params) => pool.query(sql, (params ?? []) as never[])}}, authority)
         .catch(() => undefined /* an unreleased lease expires by itself */);
     }
   };
+  /** The ledger's view of a launch whose child left no result file: its run, or lost (a requeue, never an attempt). */
+  const recover = async (round: RoundRow, step: RoundStep): Promise<ExamOutcome | 'running'> => {
+    const since = step.launchedAt ?? round.startedAt;
+    const lost: ExamOutcome = {kind: 'requeue', code: 'ROUND_STEP_LOST', runId: null};
+    if (step.module === 'design') {
+      const row = (await readVerificationProgress(config.dataDirectory, round.projectId, {all: true}))
+        .filter(item => item.module === 'design' && new Date(item.startedAt) >= since).at(-1);
+      if (!row) return lost;
+      if (row.status === 'running') return 'running';
+      return row.status === 'done' ? {kind: 'done', runId: row.id} : row.status === 'stopped'
+        ? {kind: 'breaker', code: row.lastFailureCode ?? 'EXAM_BREAKER', runId: row.id} : lost;
+    }
+    if (step.detail.mode === 'recheck') return lost;
+    const found = (await pool.query(`SELECT id::text AS id, status FROM ac_verify_runs WHERE project_id=$1 AND module=$2 AND created_at >= $3
+      AND report_dir <> 'discarded' AND report_dir NOT LIKE 'discarded:%' ORDER BY created_at DESC LIMIT 1`,
+    [round.projectId, step.module === 'seguranca' ? 'verify' : step.module, since])).rows[0];
+    if (!found) return lost;
+    if (found.status === 'running') return 'running';
+    return found.status === 'done' ? {kind: 'done', runId: String(found.id)} : lost;
+  };
+  const alive = async (step: RoundStep): Promise<boolean> => {
+    if (step.unit) {
+      const state = (await run('systemctl', ['--user', 'is-active', `${step.unit}.service`])).stdout.trim();
+      return ['active', 'activating', 'deactivating', 'reloading'].includes(state);
+    }
+    if (step.pid === null) return false;
+    const started = processStart(step.pid);
+    // A reused PID belongs to another program: the round's child started inside the launch window, not before it.
+    return started !== null && (!step.launchedAt || started >= step.launchedAt.getTime() / 1000 - 5);
+  };
   return {
     pool,
     settings: {accountRoles: config.accountRoles, accountCaps: config.accountCaps, examTeam: config.examTeam},
-    async launch(round, step): Promise<LaunchedExam> {
+    projectIds: () => [config.project, ...config.projects].map(item => item.id),
+    async promotionPaused() {
+      return lstat(roundPromotionMarker(config.dataDirectory)).then(() => true, () => false);
+    },
+    async correctionPolicy(round) {
+      const project = [config.project, ...config.projects].find(item => item.id === round.projectId);
+      const auto = (await pool.query('SELECT auto_approve_plans FROM ac_projects WHERE id=$1', [round.projectId]).catch(() => ({rows: [] as {auto_approve_plans?: boolean}[]}))).rows[0];
+      return {limit: project?.economy?.roundCorrectionLimit ?? DEFAULT_ROUND_CORRECTION_LIMIT, autoApprove: Boolean(auto?.auto_approve_plans)};
+    },
+    async launch(round, step): Promise<LaunchedStep> {
       const args = roundChildArgs(installationPath, round.projectId, round, step);
-      const child = spawn(process.execPath, args, {cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'],
-        env: {...process.env, AC_VERIFICATION_ROUND: round.id}});
-      let stdout = '', stderr = '';
-      child.stdout.on('data', chunk => { if (stdout.length < OUTPUT_LIMIT) stdout += String(chunk); });
-      child.stderr.on('data', chunk => { if (stderr.length < OUTPUT_LIMIT) stderr = (stderr + String(chunk)).slice(-OUTPUT_LIMIT); });
-      const outcome = new Promise<ExamOutcome>(resolvePromise => {
-        child.once('error', () => resolvePromise({kind: 'failed', code: 'ROUND_CHILD_SPAWN_FAILED', runId: null}));
-        child.once('close', exitCode => {
-          const runId = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/u.exec(stdout)?.[0] ?? null;
-          resolvePromise(classifyExamOutcome({exitCode, stdout, stderr, progress: readProgress(config.dataDirectory, round.projectId, runId)}));
-        });
-      });
-      return {pid: child.pid ?? null, outcome};
-    },
-    isAlive(pid) {
-      try {
-        process.kill(pid, 0);
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'EPERM';
+      const directory = roundStepDirectory(config.dataDirectory, round, step);
+      await mkdir(directory, {recursive: true, mode: 0o700});
+      const wrapper = [join(ROOT, 'scripts', 'personal-rodada-etapa.mjs'), directory, ...args];
+      if (await hasSystemd()) {
+        const unit = roundStepUnit(round, step);
+        // Recorded before the child can ask: its ownership check compares this unit with its own cgroup.
+        await pool.query(`UPDATE ac_verification_round_steps SET unit=$4 WHERE round_id=$1 AND phase=$2 AND module=$3 AND status='running'`,
+          [step.roundId, step.phase, step.module, unit]);
+        const passed = ['HOME', 'AC_DOCKER_SOCKET', 'AC_PERSONAL_EGRESS'].filter(name => process.env[name]).map(name => `--setenv=${name}=${process.env[name]}`);
+        const started = await run('systemd-run', ['--user', '--quiet', '--collect', '--unit', unit, '--property=Type=exec',
+          '--property=KillMode=control-group', '--property=TimeoutStopSec=30', '--property=UMask=0077',
+          '--property=StandardOutput=null', '--property=StandardError=null', `--setenv=PATH=${process.env.PATH ?? '/usr/bin:/bin'}`,
+          `--setenv=AC_VERIFICATION_ROUND=${round.id}`, ...passed, `--working-directory=${ROOT}`, '--', process.execPath, ...wrapper]);
+        if (started.code !== 0) throw new Refusal('ROUND_LAUNCH_FAILED', 503);
+        return {unit, pid: null};
       }
-      try {
-        // A reused PID is another program: only a module CLI of this checkout counts as the round's child.
-        return /personal-(module|verify|design)/u.test(readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
-      } catch {
-        return false;
-      }
+      // Without a user systemd: a detached process group, outside the gateway's lifetime as far as the host allows.
+      const child = spawn(process.execPath, wrapper, {cwd: ROOT, detached: true, stdio: 'ignore', env: {...process.env, AC_VERIFICATION_ROUND: round.id}});
+      child.unref();
+      if (!child.pid) throw new Refusal('ROUND_LAUNCH_FAILED', 503);
+      await pool.query(`UPDATE ac_verification_round_steps SET pid=$4 WHERE round_id=$1 AND phase=$2 AND module=$3 AND status='running'`,
+        [step.roundId, step.phase, step.module, child.pid]);
+      return {unit: null, pid: child.pid};
     },
-    async recover(round, step) {
-      const since = step.launchedAt ?? round.startedAt;
-      if (step.module === 'design') {
-        const rows = (await readVerificationProgress(config.dataDirectory, round.projectId, {all: true}))
-          .filter(row => row.module === 'design' && new Date(row.startedAt) >= since);
-        const row = rows.at(-1);
-        if (!row) return null;
-        if (row.status === 'running') return 'running';
-        return row.status === 'done' ? {kind: 'done', runId: row.id}
-          : row.status === 'stopped' ? {kind: 'breaker', code: row.lastFailureCode ?? 'EXAM_BREAKER', runId: row.id}
-            : {kind: 'failed', code: row.lastFailureCode ?? 'DESIGN_FAILED', runId: row.id};
+    async probe(round, step) {
+      const directory = roundStepDirectory(config.dataDirectory, round, step);
+      const result = await readFile(join(directory, 'result.json'), 'utf8').then(text => JSON.parse(text) as {exitCode: number | null}, () => null);
+      if (result) {
+        const [stdout, stderr] = await Promise.all([tailOf(join(directory, 'stdout.txt')), tailOf(join(directory, 'stderr.txt'))]);
+        const runId = /^AC_EXAM_RUN=([0-9a-f-]{36})$/mu.exec(stderr)?.[1] ?? /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/u.exec(stdout)?.[0] ?? null;
+        return classifyExamOutcome({exitCode: result.exitCode, stdout, stderr, progress: readProgress(config.dataDirectory, round.projectId, runId)});
       }
-      if (step.detail.mode === 'recheck') return null;
-      const run = (await pool.query(`SELECT id::text AS id, status FROM ac_verify_runs WHERE project_id=$1 AND module=$2 AND created_at >= $3
-        AND report_dir <> 'discarded' AND report_dir NOT LIKE 'discarded:%' ORDER BY created_at DESC LIMIT 1`,
-      [round.projectId, step.module === 'seguranca' ? 'verify' : step.module, since])).rows[0];
-      if (!run) return null;
-      if (run.status === 'running') return 'running';
-      return run.status === 'done' ? {kind: 'done', runId: String(run.id)} : {kind: 'failed', code: 'VERIFY_RUN_FAILED', runId: String(run.id)};
+      if (await alive(step)) return 'running';
+      return recover(round, step);
     },
-    kill(pid) {
-      try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
+    async kill(_round, step) {
+      if (step.unit) { await run('systemctl', ['--user', 'stop', `${step.unit}.service`]); return; }
+      if (step.pid !== null && await alive(step)) {
+        try { process.kill(-step.pid, 'SIGTERM'); } catch { /* already gone */ }
+      }
     },
     async findingCounts(round, module, runId): Promise<FindingCounts> {
       const found: FindingCounts = {confirmado: 0, provavel: 0, reaberto: 0, descartado: 0, fechado: 0};
@@ -224,10 +301,13 @@ export function roundDriverDeps(config: Installation, ledger: Ledger, installati
     async requestCorrections(round, step): Promise<CorrectionRequest> {
       const runId = String(step.detail.sourceRunId);
       const project = projectOf(round.projectId);
+      const budget = typeof step.detail.probableBudget === 'number' ? step.detail.probableBudget : Infinity;
       if (step.module === 'design') {
         const contextId = await mainContext(pool, round.projectId);
         if (!contextId) throw new Refusal('VERIFY_CONTEXT_REQUIRED', 409);
-        const achados = (await readDesignReport(config.dataDirectory, round.projectId, runId)).achados.filter(item => OPEN_STATUSES.includes(item.status));
+        const all = (await readDesignReport(config.dataDirectory, round.projectId, runId)).achados;
+        const achados = [...all.filter(item => item.status === 'confirmado' || item.status === 'reaberto'),
+          ...bySeverity(all.filter(item => item.status === 'provavel')).slice(0, budget)];
         const messageLocalIds: string[] = [];
         for (let index = 0; index < achados.length; index += 20) {
           const chunk = achados.slice(index, index + 20);
@@ -239,8 +319,11 @@ export function roundDriverDeps(config: Installation, ledger: Ledger, installati
         }
         return {messageLocalIds, findingIds: achados.map(item => item.id), refused: []};
       }
-      const ids = (await pool.query(`SELECT achado_id FROM ac_verify_findings WHERE run_id=$1 AND status = ANY($2::text[]) ORDER BY achado_id`,
-        [runId, OPEN_STATUSES])).rows.map(row => String(row.achado_id));
+      const rows = (await pool.query(`SELECT achado_id, status, severity FROM ac_verify_findings WHERE run_id=$1 AND status = ANY($2::text[]) ORDER BY achado_id`,
+        [runId, OPEN_STATUSES])).rows as {achado_id: string; status: string; severity: string}[];
+      // Confirmed first; probable ones by severity, only as many as the round's ceiling leaves.
+      const ids = [...rows.filter(row => row.status !== 'provavel'), ...bySeverity(rows.filter(row => row.status === 'provavel')).slice(0, budget)]
+        .map(row => String(row.achado_id));
       return withExamAuthority(round, step.module, async authority => {
         const messageLocalIds = new Set<string>(), findingIds: string[] = [], refused: {id: string; code: string}[] = [];
         const send = (achadoIds: string[]) => requestModuleCorrection(ledger, round.principal, authority, {
@@ -275,8 +358,7 @@ export function roundDriverDeps(config: Installation, ledger: Ledger, installati
       return states;
     },
     async head(round) {
-      const commit = (await git(projectOf(round.projectId).repo, ['rev-parse', 'HEAD'])).trim();
-      return /^[a-f0-9]{40}$/u.test(commit) ? commit : null;
+      return gitHead(projectOf(round.projectId).repo);
     },
     async changedFiles(round, base) {
       if (!/^[a-f0-9]{40}$/u.test(base)) return null;
@@ -293,9 +375,9 @@ export function roundDriverDeps(config: Installation, ledger: Ledger, installati
 /** Gateway: advances every open round every 30 s, like the other personal supervisors. Returns the stop function. */
 export function watchVerificationRounds(config: Installation, ledger: Ledger, installationPath: string, signal: AbortSignal, everyMs = 30_000): () => void {
   const driver = new VerificationRoundDriver(roundDriverDeps(config, ledger, resolve(installationPath), {signal}));
-  const run = () => { if (!signal.aborted) void driver.tick().catch(error => logContainedFailure('VERIFICATION_ROUND_TICK_FAILED', error)); };
-  run();
-  const timer = setInterval(run, everyMs);
+  const tick = () => { if (!signal.aborted) void driver.tick().catch(error => logContainedFailure('VERIFICATION_ROUND_TICK_FAILED', error)); };
+  tick();
+  const timer = setInterval(tick, everyMs);
   timer.unref();
   return () => clearInterval(timer);
 }

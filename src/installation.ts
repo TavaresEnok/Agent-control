@@ -47,6 +47,8 @@ export const ProjectEconomy=z.object({map:z.boolean().default(true),measurement:
  securityConfirmations:z.number().int().min(1).max(4).default(1),
  /** Módulo 1: modelo e esforço do revisor dos achados que não são altos. Ausente mantém a cadeia. O alto segue com o Opus. */
  securityReviewer:z.object({model:z.string().min(1).max(100),effort:z.enum(['low','medium','high'])}).strict().optional(),
+ /** Rodada de verificação: achados mandados ao gerente por rodada (ausente: 20); os confirmados vão primeiro (src/verification-round.ts). */
+ roundCorrectionLimit:z.number().int().min(1).max(500).optional(),
  /** Teto de chamadas ao modelo por exame; ao chegar nele o exame para com relatório parcial. Ausente: sem teto. */
  maxModelCalls:z.number().int().min(1).max(100000).optional()}).strict();
 const projectDefinition=z.object({economy:ProjectEconomy.optional(),allowedAccountIds:z.array(z.uuid()).min(1).max(8).refine(ids=>new Set(ids).size===ids.length,'Duplicate allowed account').optional(),id:z.uuid(),label:z.string().min(1).max(200),repo:absolute,owner:z.string().min(1).max(200),publishedOrigin:httpsOrigin().optional(),publishedOrigins:z.array(httpsOrigin()).max(16).optional()}).strict();
