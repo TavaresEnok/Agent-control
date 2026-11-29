@@ -490,7 +490,7 @@ test('a schema check that fails after a rebuild is not reported as a migration a
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
-test('over budget means the same as the exam gate: decimal gigabytes, the budget itself included',async()=>{
+test('over the target only decides when the watch runs the retention: decimal gigabytes, the target itself included',async()=>{
  assert.equal(spaceOverBudget({acBytes:20e9,budgetGB:20},20),true);
  assert.equal(spaceOverBudget({acBytes:20e9-1,budgetGB:20},20),false);
  // The budget recorded with the reading wins; without it, the configured one.

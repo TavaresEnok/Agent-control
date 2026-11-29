@@ -1,12 +1,13 @@
 import {z} from 'zod';
 
 /**
- * Orçamento e retenção de espaço do próprio Agent Control (installation.json, chave `storage`).
- * Os projetos ficam à parte: o orçamento mede só o que é do produto (repositório, dados da instalação,
+ * Meta e retenção de espaço do próprio Agent Control (installation.json, chave `storage`).
+ * Os projetos ficam à parte: a meta mede só o que é do produto (repositório, dados da instalação,
  * temporários, backups, logins de trabalhadores, imagens e volumes Docker do AC).
  */
 export const StorageConfig = z.object({
-  /** Teto do Agent Control sem projetos, em GB. Alerta a `alertRatio` do teto; bloqueia novos exames e trabalhadores no teto. */
+  /** Meta de tamanho do Agent Control sem projetos, em GB. Só informativa: o `personal:espaco` mostra o total contra ela e, acima dela,
+   * o vigia roda a retenção com mais frequência. Não avisa nem bloqueia nada. */
   budgetGB: z.number().min(1).max(10_000).default(20),
   alertRatio: z.number().min(0.5).max(1).default(0.9),
   /** Repositório do próprio Agent Control, para a retenção dos worktrees de desenvolvimento. Ausente: não mexe. */

@@ -28,7 +28,7 @@ export const imagesRebuiltNotice='Imagens do Agent Control reconstruídas.';
 export const migrationsNotice=(installationFile:string)=>`Migração pendente no banco do Agent Control: o gateway não foi reiniciado. Rode npm run personal:update -- ${installationFile}`;
 /** A login file not refreshed for this long after its access token expired is reported as expired. */
 export const LOGIN_STALE_DAYS=7;
-/** The watch runs the retention itself only when the AC is over budget, at most this often; the hourly timer does the rest. */
+/** The watch runs the retention itself only when the AC is over its target, at most this often; the hourly timer does the rest. */
 const RETENTION_REPEAT_MS=30*60*1000;
 /** A gateway that systemd gave up on (start limit) is restarted by the watch at most this often. */
 export const GATEWAY_RESTART_EVERY_MS=15*60*1000;
@@ -252,8 +252,8 @@ export async function lastMeasuredSpace(dataDirectory:string):Promise<{acBytes:n
  }catch{return null;}
 }
 
-/** Over the budget the same way the exam and worker gate decides it: the budget recorded with the reading, else the configured one,
- * in decimal gigabytes, and the budget itself already counts as over. */
+/** Only decides when the watch runs the retention more often: over the target recorded with the reading, else the configured one,
+ * in decimal gigabytes, and the target itself already counts as over. It gates nothing and warns of nothing. */
 export function spaceOverBudget(space:{acBytes:number;budgetGB:number|null}|null,configuredGB:number){
  return space!==null&&space.acBytes>=(space.budgetGB??configuredGB)*GB;
 }

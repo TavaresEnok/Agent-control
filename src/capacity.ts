@@ -388,7 +388,6 @@ export class Capacity {
       // only when the reserve is missing or itself ineligible — not because the titular is out.
       const personal=await this.personal(c);
       // A new attempt only: the replay above returns before this gate, so reconciliation never waits on disk.
-      // Inside the transaction that holds the global capacity row: never the bounded re-measure (the launchers run it outside).
       if(personal)await assertDiskSpaceForLaunch(this.ledger.launchVolumes??['/']);
       // Reviewer and judge may share the writer's provider and account: independence is a fresh session (assertFreshReviewLaunch).
       const teamOnly = new Set(policy.teamOnlyProfiles ?? []);
