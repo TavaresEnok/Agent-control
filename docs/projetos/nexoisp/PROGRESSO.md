@@ -8,8 +8,12 @@ Projeto reaberto no AC em 29/11/2026, a partir do ramo `teste/ondas-1-4` (commit
   - falso alarme de segredo no relatório (`VERIFY_SECRET_IN_REPORT`);
   - listas vindas como texto JSON (`MODULE_EXAM_RESPONSE_INVALID`);
   - exame morto contando como em andamento (`VERIFY_ALREADY_RUNNING`).
-- `6fbf7b37` (29/11, 14:44 UTC): em andamento.
+- `6fbf7b37` (29/11, 14:44 UTC): pausada às 18:37 pelo disjuntor. Motivos:
+  - o módulo 1 falhou duas vezes com `VERIFY_SECRET_IN_REPORT`, porque os relatórios em markdown recusavam em vez de mascarar (correção em andamento);
+  - o QA parou por limite de cota;
+  - o banco parou depois de 3 falhas nativas seguidas.
 
 ## Cota
 
 - COTA 29/11 14:43 UTC: a conta Codex (`4edff80b`) chegou ao limite de uso durante o módulo 2. Boa parte da cota tinha ido nas respostas recusadas da rodada anterior. Pela fila de reservas, o exame passou para a Max.
+- COTA 29/11 18:22 UTC: a Max atingiu o limite de uso no módulo 2 (`PROVIDER_USAGE_LIMIT`). O módulo 5 (banco) parou às 18:37 depois de 3 `EXECUTION_NATIVE_FAILED` seguidas na conta `85790410`, provavelmente pela mesma falta de cota.
