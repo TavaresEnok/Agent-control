@@ -8,9 +8,9 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 - **Trabalhadores:** escrevem código, cada um no seu worktree, com itens que não tocam os mesmos arquivos. Por padrão, um trabalhador por vez, com esforço `medium`. Mais trabalhadores ou esforço `high` só a pedido do titular.
 - **Revisor:** só leitura, em sessão nova, qualquer provedor. Recebe a ordem e o diff, nunca a conclusão do autor, e roda só os testes do diff. No máximo 2 rodadas de revisão por item. Depois disso, o gerente julga e registra o que sobrar como ressalva.
 - **Examinador dos módulos:** sempre pelo caminho do produto; a rodada é comandada pelo gerente do produto (`personal:rodada`), com a equipe de `examTeam` (`src/exam-team.ts`).
-  - Módulo 1 (segurança): Sonnet 5.5 `high` no ajust (`@claude`). Módulos 5 (banco) e 9 (LGPD e licenças): Sonnet 5.5 `medium` no ajust.
+  - Módulos 1 (segurança), 5 (banco) e 9 (LGPD e licenças): Sonnet 5.5 `medium` no ajust (`@claude`).
   - Módulos 2, 3, 4, 6, 7 e 8: Codex Sol 6.2 (`gpt-6.2-sol`) `medium`.
-  - Confirmação pela outra conta, em sessão nova: Codex onde o ajust examina, Sonnet 5.5 `high` no ajust onde o Codex examina. Achado alto ainda ganha a segunda opinião do Opus 5.5 `medium`, em outra sessão.
+  - Confirmação pela outra conta, em sessão nova: Codex onde o ajust examina, Sonnet 5.5 `medium` no ajust onde o Codex examina. Achado alto ainda ganha a segunda opinião do Opus 5.5 `medium`, em outra sessão.
   - Design (módulo 10): Opus 5.5 `medium` na Max (`@reserva`), para criar, examinar e revisar.
   - Um trabalhador por módulo. Reserva na ordem: a própria conta, depois a Max (sempre a última); o Gemini fica fora dos exames.
 
@@ -18,7 +18,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 
 - Use só modelos com cota, do mais barato ao mais caro. Erro de cota (429, limite de uso, 402) passa para o próximo da fila.
 - A fila padrão é Claude Code no login dedicado da conta Max (`CLAUDE_CONFIG_DIR=/home/app/.claude-trabalhadores/enok`):
-  - correções comuns: Sonnet 5.5 `high`;
+  - correções comuns: Sonnet 5.5 `medium`;
   - correções graves (segurança, banco, arquitetura): Opus 5.5 `medium`.
 - Os modelos do Antigravity (`agy`) entram antes do Claude quando a conta tiver cota. Nos combos `complexo`, `intermediário` e `economia` o Codex aparece só como reserva do revisor; fora deles fica desligado até o titular reativar. O Grok foi retirado e não volta para a fila.
 - As equipes dos projetos usam o combo `equilibrado`, com a reserva de cada papel na ordem: a própria conta, depois o Gemini (só Gemini 4 Neon `high`, pelo `agy`), depois a Max (sempre a última).
