@@ -172,11 +172,11 @@ export function redactJsonDocument(text: string): string | null {
 const SECRET_COMPOUNDS = new Set(['authorization', 'authtoken', 'authcode', 'accesstoken', 'apikey', 'accesskey', 'secretkey',
   'privatekey', 'clientsecret', 'dbpassword', 'connectionstring', 'passcode', 'passkey', 'pwd', 'sessionid', 'sessionkey', 'cookie', 'bearer']);
 // Strong words name a secret anywhere in the key: adminpassword, ADMINPASSWORD, jwtsecret, refreshtoken, Passwort, passwordhash.
-// `senha` is the Portuguese word: the projects examined here are written in it.
-const STRONG_SECRET_PARTS = ['passw', 'passphrase', 'secret', 'token', 'credential', 'pwd', 'authorization', 'senha'];
+// `senha`, `credenc` (credenciais) and `chave` are the Portuguese words: the projects examined here are written in it.
+const STRONG_SECRET_PARTS = ['passw', 'passphrase', 'secret', 'token', 'credential', 'credenc', 'pwd', 'authorization', 'senha'];
 // Weak words name a secret as a whole word (isSecretKey) or at the end of the key (userpass, oauth, dbkey). As the prefix of a
 // longer word they do not: author, keywords, passed and passage stay in clear.
-const WEAK_SECRET_END = /(?:key|auth|pass)(?![a-z])/;
+const WEAK_SECRET_END = /(?:key|auth|pass|chave)(?![a-z])/;
 const KEY_MASK = /^…\d+$/u;
 
 /**
@@ -186,8 +186,19 @@ const KEY_MASK = /^…\d+$/u;
 function isSecretName(key: string): boolean {
   const lower = key.toLowerCase();
   const joined = lower.replace(/[^a-z0-9]/g, '');
-  return isSecretKey(key) || SECRET_COMPOUNDS.has(joined) || STRONG_SECRET_PARTS.some(part => joined.includes(part))
-    || WEAK_SECRET_END.test(lower);
+  // isSecretKey knows `key` and `token` but not every plural (`apiKeys`): the singular of each word is checked too.
+  return isSecretKey(key) || isSecretKey(key.replace(/s(?![a-z])/g, '')) || SECRET_COMPOUNDS.has(joined)
+    || STRONG_SECRET_PARTS.some(part => joined.includes(part)) || WEAK_SECRET_END.test(lower);
+}
+
+/**
+ * Safety net, the pair check of the old text guard with the real value: a string the name rules missed (`authinfo`, `keystore`,
+ * `keyvalue`) is a secret when `name=value` matches the text patterns. The writers mask it; the checks refuse it. A value that is
+ * already a mask does not match (NOT_A_MASK). It also takes `author` and `keywords`: the raw file is a debugging copy, and a
+ * masked word there costs less than a secret on disk.
+ */
+function isSecretPair(key: string | null, value: unknown): value is string {
+  return key !== null && typeof value === 'string' && secretText(value) !== null && hasKnownSecret(`${key}=${value}`);
 }
 
 /**
@@ -205,21 +216,45 @@ function isSecretString(value: unknown, underSecret: boolean): value is string {
  * path (`admin`, `/login`) and masking it in every other string would eat the report. A short value is still masked under its
  * own key, and the text patterns still catch `password = "x"` in a neighbour.
  */
-function collectMasked(value: unknown, underSecret: boolean, keepKnown: boolean, found: Set<string>): void {
+function collectMasked(value: unknown, key: string | null, underSecret: boolean, keepKnown: boolean, found: Set<string>): void {
   if (Array.isArray(value)) {
-    for (const item of value) collectMasked(item, underSecret, keepKnown, found);
+    value.forEach((item, index) => {
+      const context = itemContext(value, index, key, underSecret);
+      collectMasked(item, context.key, context.underSecret, keepKnown, found);
+    });
   } else if (value !== null && typeof value === 'object') {
     for (const [name, item] of Object.entries(value)) {
       if (underSecret && name.length >= PROPAGATE_MIN_LENGTH) found.add(name);
-      collectMasked(item, underSecret || isSecretName(name), keepKnown, found);
+      collectMasked(item, name, underSecret || isSecretName(name), keepKnown, found);
     }
-  } else if (isSecretString(value, underSecret) && value.length >= PROPAGATE_MIN_LENGTH && !(keepKnown && hasKnownSecret(value))) {
+  } else if (masksAs(value, key, underSecret, keepKnown) && value.length >= PROPAGATE_MIN_LENGTH) {
     found.add(value);
   }
 }
 
-function maskJson(value: unknown, underSecret: boolean, text: (value: string) => string, keepKnown: boolean, found: readonly string[]): unknown {
-  if (Array.isArray(value)) return value.map(item => maskJson(item, underSecret, text, keepKnown, found));
+/**
+ * A two-item array that starts with a string is a name and value pair, like a header list (`[["Authorization", "Bearer x"]]`):
+ * its second item is read under that name. Returns the key and context for item `index`.
+ */
+function itemContext(list: readonly unknown[], index: number, key: string | null, underSecret: boolean): {key: string | null; underSecret: boolean} {
+  const name = list.length === 2 && typeof list[0] === 'string' ? list[0] : null;
+  if (index !== 1 || name === null) return {key, underSecret};
+  return {key: name, underSecret: underSecret || isSecretName(name)};
+}
+
+/** Masked: a string under a secret name, or one the pair check catches. A known shape stays when the check must refuse it. */
+function masksAs(value: unknown, key: string | null, underSecret: boolean, keepKnown: boolean): value is string {
+  return (isSecretString(value, underSecret) || isSecretPair(key, value)) && !(keepKnown && hasKnownSecret(value));
+}
+
+function maskJson(value: unknown, key: string | null, underSecret: boolean, text: (value: string) => string, keepKnown: boolean,
+  found: readonly string[]): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item, index) => {
+      const context = itemContext(value, index, key, underSecret);
+      return maskJson(item, context.key, context.underSecret, text, keepKnown, found);
+    });
+  }
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     let ordinal = 0;
@@ -227,19 +262,19 @@ function maskJson(value: unknown, underSecret: boolean, text: (value: string) =>
       // Below a secret key a key name may be the secret itself ({"tokens":{"<secret>":"user1"}}): it becomes an ordinal.
       const outName = underSecret ? `…${++ordinal}` : text(redactText(name, found));
       // defineProperty: a plain assignment to "__proto__" would swap the prototype and drop the field.
-      Object.defineProperty(out, outName, {value: maskJson(item, underSecret || isSecretName(name), text, keepKnown, found),
+      Object.defineProperty(out, outName, {value: maskJson(item, name, underSecret || isSecretName(name), text, keepKnown, found),
         enumerable: true, writable: true, configurable: true});
     }
     return out;
   }
-  if (isSecretString(value, underSecret) && !(keepKnown && hasKnownSecret(value))) return masked(value);
+  if (masksAs(value, key, underSecret, keepKnown)) return masked(value);
   return typeof value === 'string' ? text(redactText(value, found)) : value;
 }
 
 function maskDocument(value: unknown, text: (value: string) => string, keepKnown: boolean): unknown {
   const found = new Set<string>();
-  collectMasked(value, false, keepKnown, found);
-  return maskJson(value, false, text, keepKnown, [...found]);
+  collectMasked(value, null, false, keepKnown, found);
+  return maskJson(value, null, false, text, keepKnown, [...found]);
 }
 
 /**
@@ -261,25 +296,26 @@ export function redactJsonSecrets(value: unknown): unknown {
  * matches our own structure, such as `"inputTokens": 5` or `"key": "<sha256>"`, and refused a whole report.
  */
 export function jsonHasKnownSecret(value: unknown): boolean {
-  const pending: {underSecret: boolean; value: unknown}[] = [{underSecret: false, value}];
+  const pending: {key: string | null; underSecret: boolean; value: unknown}[] = [{key: null, underSecret: false, value}];
   // One set per context: an object shared by a plain and a secret path is checked under both.
   const seen = {plain: new Set<object>(), secret: new Set<object>()};
   while (pending.length > 0) {
     const current = pending.pop()!;
     if (typeof current.value === 'string') {
-      if (hasKnownSecret(current.value) || isSecretString(current.value, current.underSecret)) return true;
+      if (hasKnownSecret(current.value) || isSecretString(current.value, current.underSecret) || isSecretPair(current.key, current.value)) return true;
       continue;
     }
     const visited = current.underSecret ? seen.secret : seen.plain;
     if (current.value === null || typeof current.value !== 'object' || visited.has(current.value)) continue;
     visited.add(current.value);
     if (Array.isArray(current.value)) {
-      for (const item of current.value) pending.push({underSecret: current.underSecret, value: item});
+      const list = current.value;
+      list.forEach((item, index) => pending.push({...itemContext(list, index, current.key, current.underSecret), value: item}));
       continue;
     }
     for (const [name, item] of Object.entries(current.value)) {
       if (hasKnownSecret(name) || (current.underSecret && !KEY_MASK.test(name))) return true;
-      pending.push({underSecret: current.underSecret || isSecretName(name), value: item});
+      pending.push({key: name, underSecret: current.underSecret || isSecretName(name), value: item});
     }
   }
   return false;

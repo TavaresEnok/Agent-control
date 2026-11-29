@@ -430,10 +430,15 @@ test('depois de uma chave secreta toda string da subárvore é secreta, em objet
     {credentials: {'\u20261': 5432, '\u20262': true, '\u20263': null}, nome: 'a'});
 });
 
-test('nome de campo secreto: palavras e compostos conhecidos, sem o padrão sem âncora', () => {
-  for (const name of ['author', 'keywords', 'passed', 'passage', 'Author', 'keyword_list']) {
-    assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), false, name);
+test('nome de campo secreto: palavras, compostos e a rede do par nome=valor', () => {
+  // The safety net takes the old pattern's names too: in the raw file author and keywords are masked, never refused.
+  for (const name of ['author', 'keywords', 'passed', 'passage']) {
+    assert.equal(JSON.stringify(maskSecretFields({[name]: 'valor comum'})).includes('valor comum'), false, name);
+    assert.equal(jsonHasKnownSecret(maskSecretFields({[name]: 'valor comum'})), false, name);
+  }
+  for (const name of ['nome', 'arquivo', 'rota', 'title']) {
     assert.deepEqual(maskSecretFields({[name]: 'valor comum'}), {[name]: 'valor comum'}, name);
+    assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), false, name);
   }
   for (const name of ['apikey', 'dbpassword', 'Authorization', 'authtoken', 'privatekey', 'connectionstring', 'pwd', 'api_key', 'DB_PASSWORD']) {
     assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), true, name);
@@ -461,10 +466,35 @@ test('A1: nome secreto em palavra única é mascarado; A2: o valor some também 
     assert.equal(JSON.stringify(out).includes('hunter2secretvalue'), false);
     assert.equal(jsonHasKnownSecret(out), false);
   }
-  // Still in clear: numbers, our digest, author and keywords. Still refused: known shapes.
+  // Still in clear: numbers and our digest. author and keywords are masked by the safety net. Still refused: known shapes.
   const ours = maskSecretFields({inputTokens: 5, digest: 'e'.repeat(64), author: 'Fulano', keywords: ['a'], key: 'f'.repeat(64)}) as Record<string, unknown>;
-  assert.deepEqual({inputTokens: ours.inputTokens, digest: ours.digest, author: ours.author, keywords: ours.keywords},
-    {inputTokens: 5, digest: 'e'.repeat(64), author: 'Fulano', keywords: ['a']});
+  assert.deepEqual({inputTokens: ours.inputTokens, digest: ours.digest}, {inputTokens: 5, digest: 'e'.repeat(64)});
+  assert.equal(JSON.stringify(ours).includes('Fulano'), false);
   assert.equal(jsonHasKnownSecret(ours), false);
   for (const value of [{a: ghp}, {password: ghp}, {x: 'AKIAIOSFODNN7EXAMPLE'}]) assert.equal(jsonHasKnownSecret(maskSecretFields(value)), true);
+});
+
+test('rede do par nome=valor: nomes fora das listas que a base recusava são mascarados no bruto e recusados na conferência', () => {
+  const value = 'Zq8hunterXYZ';
+  for (const name of ['authinfo', 'keystore', 'keyvalue', 'passcodes', 'apiKeys', 'credenciais', 'chave']) {
+    const input = name === 'apiKeys' ? {[name]: [value]} : {[name]: value};
+    assert.equal(jsonHasKnownSecret(input), true, name);
+    for (const out of [maskSecretFields(input), redactJsonSecrets(input)]) {
+      assert.equal(JSON.stringify(out).includes(value), false, name);
+      assert.equal(jsonHasKnownSecret(out), false, name);
+    }
+  }
+  // A header list pair reads its value under its name.
+  const headers = {headers: [['Authorization', `Bearer ${value}`], ['Accept', 'text/html']]};
+  assert.equal(jsonHasKnownSecret(headers), true);
+  for (const masked of [maskSecretFields(headers), redactJsonSecrets(headers)]) {
+    assert.equal(JSON.stringify(masked).includes(value), false);
+    assert.equal(JSON.stringify(masked).includes('text/html'), true);
+  }
+  // The pair value is masked in its neighbours too (A2).
+  const out = maskSecretFields({keystore: value, nota: `usou ${value}`});
+  assert.equal(JSON.stringify(out).includes(value), false);
+  // Numbers stay, known shapes are still refused.
+  assert.deepEqual(maskSecretFields({inputTokens: 5, keystore: 7}), {inputTokens: 5, keystore: 7});
+  assert.equal(jsonHasKnownSecret(maskSecretFields({keystore: ghp})), true);
 });

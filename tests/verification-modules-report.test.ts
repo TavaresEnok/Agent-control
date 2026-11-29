@@ -66,9 +66,7 @@ test('o bruto dos módulos 2 a 9 é conferido por valor: estrutura nossa passa, 
 
 test('módulos: nome secreto em palavra única, segredo repetido no vizinho e nome de campo sob segredo nunca saem em claro', () => {
   const body = moduleRawBody({adminpassword: 'hunter2', findings: [{Secret: 'Xy7hunter2Q', Match: "const x = 'Xy7hunter2Q'"}],
-    tokens: {hunter2secretvalue: 'user1'}, author: 'Fulano', keywords: ['a']});
-  for (const secret of ['hunter2', 'Xy7hunter2Q', 'hunter2secretvalue']) assert.equal(body.includes(secret), false, secret);
-  const saved = JSON.parse(body) as {author: string; keywords: string[]};
-  assert.equal(saved.author, 'Fulano');
-  assert.deepEqual(saved.keywords, ['a']);
+    tokens: {hunter2secretvalue: 'user1'}, keystore: 'Zq8hunterXYZ', apiKeys: ['Zq8hunterABC'], inputTokens: 5});
+  for (const secret of ['hunter2', 'Xy7hunter2Q', 'hunter2secretvalue', 'Zq8hunterXYZ', 'Zq8hunterABC']) assert.equal(body.includes(secret), false, secret);
+  assert.equal((JSON.parse(body) as {inputTokens: number}).inputTokens, 5);
 });

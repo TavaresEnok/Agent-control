@@ -434,7 +434,7 @@ test('campos nossos com nome de segredo não derrubam o relatório: contagens, h
     assert.equal(saved.receipts[0]!.outputTokens, 12);
     assert.equal(saved.receipts[0]!.tokenLimit, null);
     assert.equal(saved.receipts[0]!.digest, 'e'.repeat(64));
-    assert.deepEqual(saved.meta, bruto.meta);
+    assert.equal(text.includes('Fulano'), false, 'author is masked by the safety net in the raw file');
     assert.equal(saved.receipts[0]!.key.includes(hash), false, 'a string under a secret-looking key is masked in the raw file');
     assert.deepEqual(saved.map.routes, bruto.map.routes);
     assert.ok(JSON.parse(await readFile(join(written.directory, 'run.json'), 'utf8')));
@@ -467,7 +467,8 @@ test('segredo real no bruto nunca chega ao disco: valor sob nome de segredo masc
 });
 
 test('A1, A2 e A3 no relatório: nome secreto em palavra única, segredo repetido no vizinho e nome de campo sob segredo', async () => {
-  const names = ['adminpassword', 'ADMINPASSWORD', 'apisecret', 'jwtsecret', 'userpass', 'sessiontoken', 'refreshtoken', 'Passwort', 'passwordhash'];
+  const names = ['adminpassword', 'ADMINPASSWORD', 'apisecret', 'jwtsecret', 'userpass', 'sessiontoken', 'refreshtoken', 'Passwort', 'passwordhash',
+    'authinfo', 'keystore', 'keyvalue', 'passcodes', 'apiKeys'];
   const bruto = {
     ...Object.fromEntries(names.map(name => [name, `hunter2-${name}`])),
     findings: [{RuleID: 'generic', Secret: 'Xy7hunter2Q', Match: "const x = 'Xy7hunter2Q'"}],
