@@ -366,7 +366,7 @@ O projeto do arquivo de instalação já entra no ledger. Um projeto novo nasce 
 
 ## Verificar a segurança
 
-A verificação é só leitura: não altera o repositório e não abre caminho de escrita. O Cezar não despacha esse pedido. A conversa não inicia o exame. Quem pede é o dono da instalação, pelo comando ou pelo botão do painel.
+A verificação é só leitura: não altera o repositório e não abre caminho de escrita. O Cezar não despacha esse pedido. A conversa não inicia um exame avulso: ela comanda a [rodada de verificação](#rodada-de-verificação), que examina todos os módulos. Um exame avulso é pedido pelo dono da instalação, pelo comando ou pelo botão do painel, e é recusado enquanto uma rodada aberta for dona do módulo.
 
 A CLI usa o proxy de saída quando a instalação tem `egress.mode` em `observe` ou `enforce`, salvo com `AC_PERSONAL_EGRESS=0`.
 
@@ -397,6 +397,32 @@ O diretório fica em `<dataDirectory>/verificacoes/<projectId>/<AAAAMMDD-HHMMSS>
 - `bruto/` guarda a saída anterior à redação final do relatório. Um valor com cara de credencial aparece só com os quatro primeiros caracteres e o SHA-256.
 
 O botão Corrigir manda achados `confirmado` ou `reaberto` ao gerente, como pedido normal de mudança, com o caminho de escrita e um teste de regressão. A reverificação lê o ponto de novo e marca `fechado` ou `reaberto`.
+
+## Rodada de verificação
+
+A rodada é comandada pelo gerente do produto: ele examina os dez módulos de um projeto em fases, manda as correções pelo fluxo normal e reverifica só o que elas tocaram. Qualidade vem antes de velocidade, para não esgotar as cotas.
+
+```bash
+npm run personal:rodada -- <instalação.json> <projeto> iniciar [--url-design <url>] [--forcar-design]
+npm run personal:rodada -- <instalação.json> <projeto> status
+npm run personal:rodada -- <instalação.json> <projeto> parar
+npm run personal:rodada -- <instalação.json> <projeto> retomar [--url-design <url>] [--forcar-design]
+```
+
+Na conversa, "verificar o projeto" (ou "rodada de verificação") abre a rodada; "status da rodada", "parar rodada" e "retomar rodada" fazem o resto. O CLI só grava o pedido: quem conduz é o gateway, a cada 30 s (`src/verification-round-driver.ts`), e a rodada continua depois de um reinício.
+
+As fases, nesta ordem:
+
+1. **Módulos 1 a 9.** No máximo dois exames ao mesmo tempo na instalação, e só se a cadeira titular de cada um for de outra conta (`examTeam`/`accountRoles`): o módulo 1 (ajust) começa junto com um módulo do Codex, e depois os módulos do ajust (5 e 9) se alternam com os do Codex (2, 3, 4, 6, 7 e 8). Se um deles caiu para uma reserva (Gemini ou Max), ele continua ao lado do outro: a regra olha a conta titular na partida. Nunca começa um terceiro. Sem equipe de exame, todos os módulos são da mesma conta Claude e rodam um por vez.
+2. **Correções.** Os achados confirmados, reabertos e prováveis de cada módulo viram pedidos normais ao gerente (o mesmo caminho do `--corrigir`; os prováveis vão marcados para confirmar antes de corrigir). Cada pedido segue plano, aprovação do dono (ou `auto_approve_plans`), programadores, QA e revisor. A rodada espera todos terminarem e avisa quando um plano aguarda aprovação.
+3. **Reverificação do que mudou.** Pelos arquivos alterados desde o começo das correções: o módulo cujos achados foram corrigidos reverifica esses achados (`--reverificar`), o QA roda sempre que algo mudou e o módulo 1 roda de novo só quando um caminho sensível mudou (autenticação, login, sessão, formulários, rotas, middleware, API, segredos). Nada mudou, nada roda.
+4. **Design (módulo 10).** É o último exame e só começa com as fases anteriores concluídas e nenhuma correção pendente. Ele precisa da URL de homologação: sem `--url-design`, a rodada pausa e pede. `--forcar-design` deixa o dono pular a espera (as etapas pendentes ficam como `DESIGN_FORCADO`).
+5. **Correções de design**, pelo mesmo fluxo; front-end vai para o programador delicado (Opus).
+6. **Reverificação final.** QA sempre; o módulo 1 só se as correções de design tocaram caminho sensível.
+
+Cota esgotada em todas as cadeiras pausa a rodada com aviso `COTA` e ela tenta de novo sozinha depois de 15 minutos, sem comprar créditos; a etapa não conta como tentativa. O disjuntor de infraestrutura também pausa, mas espera o dono (`retomar`). Uma etapa que falha duas vezes fica `falhou` e a rodada segue. A conversa recebe os avisos: início, cada fase, correção aguardando aprovação, pausa por cota ou disjuntor e o resumo final (achados por módulo, o que foi corrigido e o que ficou provável ou sem revisão).
+
+Enquanto a rodada está aberta, ela é dona dos módulos do projeto: `personal:verify`, `personal:<módulo>`, `personal:design` e o botão do painel recusam com `VERIFY_ROUND_OWNS_MODULE`. Pare a rodada para voltar aos exames avulsos.
 
 ## Backup
 

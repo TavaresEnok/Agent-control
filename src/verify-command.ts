@@ -1,3 +1,4 @@
+import {assertRoundAllowsModule} from './verification-round.ts';
 import {loadExamTeam, type ResolvedExamTeam} from './exam-team.ts';
 import {composePersonalModuleExamRuntime, createPassiveExamWorkerFactory} from './module-exam-native.ts';
 import type {PassiveExamWorker} from './verify-runtime.ts';
@@ -1075,6 +1076,8 @@ export async function resolvePersonalVerification(
   let authority: Authority | undefined;
   try {
     await assertInstallationMigrations(ledger);
+    // An open verification round owns module 1: only its own child (AC_VERIFICATION_ROUND) runs it meanwhile.
+    await assertRoundAllowsModule(ledger.pool, project.id, 'verify');
     const commit = await readHead(project.repo);
     const principal = project.owner;
     const exam = await ledger.ensureExamContext(principal, project.id, 'verify');

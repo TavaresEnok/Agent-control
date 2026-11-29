@@ -40,6 +40,21 @@ Regras:
 - Com equipe, o revisor escolhido pelo projeto (`economy.securityReviewer`) nunca confirma na conta do examinador, e o módulo 1 confirma com a concorrência da equipe (padrão 1), não com `economy.securityConfirmations`.
 - O `personal:status` e o vigia avisam quando o token de acesso do Codex vence em menos de 24 h (só o campo `exp` é lido): os exames não renovam o login.
 
+## Rodada de verificação
+
+A rodada é comandada pelo gerente do produto (`npm run personal:rodada`, ou "verificar o projeto" na conversa; `src/verification-round.ts`). Ela guarda as fases em `ac_verification_rounds` e as etapas em `ac_verification_round_steps` (migração 126), e o gateway a conduz:
+
+| Fase | O que roda |
+|---|---|
+| a. Módulos 1 a 9 | No máximo dois ao mesmo tempo, cada um numa conta titular diferente (módulo 1 primeiro, junto com um do Codex; depois 5 e 9 se alternam com 2, 3, 4, 6, 7 e 8). Reserva que assumiu (Gemini, Max) continua: a regra é conferida na partida, pela conta titular. |
+| b. Correções | Achados confirmados, reabertos e prováveis viram pedidos normais ao gerente (plano, aprovação, programadores, QA, revisor). A rodada espera. |
+| c. Reverificação | Só os módulos tocados: os achados corrigidos (`--reverificar`), o QA quando algo mudou e o módulo 1 quando mudou caminho sensível (autenticação, login, formulários, rotas). |
+| d. Design | Por último, só sem correção pendente (ou com `--forcar-design`), com a URL de homologação. |
+| e. Correções de design | Front-end no programador delicado (Opus). |
+| f. Reverificação final | QA sempre; módulo 1 só com caminho sensível alterado. |
+
+Cada etapa é única por rodada e fase: depois de um reinício, a rodada confere o PID gravado e o `ac_verify_runs` (ou o andamento do design) e nunca roda de novo um módulo já concluído naquela fase. Cota esgotada em todas as cadeiras pausa a rodada (`COTA`, nova tentativa em 15 minutos); o disjuntor pausa para o dono. Com a rodada aberta, os CLIs avulsos recusam o módulo (`VERIFY_ROUND_OWNS_MODULE`). Detalhes de uso em [USO-PESSOAL.md](USO-PESSOAL.md#rodada-de-verificação).
+
 ## Como todo módulo funciona
 
 O esqueleto é o mesmo em todos os módulos. Ele é construído uma vez, junto com o módulo 1, e os outros módulos reaproveitam esse esqueleto com ferramentas e listas de verificação próprias.

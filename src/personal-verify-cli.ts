@@ -8,6 +8,7 @@ import {loadInstallation} from './installation.ts';
 import {migrationsPendingText} from './installation-readiness.ts';
 import {beginPersonalVerification,resolvePersonalVerification,type VerifyJobOutcome} from './verify-command.ts';
 import {removeSecurityReport} from './verify-report.ts';
+import {ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
 import {VERIFY_RECHECK_NEW_EXAM_GUIDANCE,VERIFY_RECHECK_NEW_EXAM_REQUIRED} from './verify-remediate.ts';
 
 const messages:Record<string,string>={
@@ -25,6 +26,8 @@ const messages:Record<string,string>={
  VERIFY_COMMIT_INVALID:'Não foi possível ler o commit do repositório.',
  VERIFY_IMAGE_UNPINNED:'A imagem de verificação não está fixada.',
  VERIFY_ALREADY_RUNNING:'Já existe uma verificação em andamento neste projeto.',
+ VERIFY_ROUND_OWNS_MODULE:ROUND_OWNS_MODULE_TEXT,
+ VERIFY_ROUND_STEP_NOT_RUNNING:'A etapa da rodada de verificação deste módulo não está em andamento.',
  VERIFY_MODEL_BUDGET:'A verificação passou do limite de chamadas de modelo.',
  VERIFY_TARGET_FORBIDDEN:'O contêiner de homologação não está na lista da instalação.',
  VERIFY_LEASE_LOST:'A locação da verificação falhou.',

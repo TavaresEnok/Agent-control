@@ -33,6 +33,7 @@ import {
   type VerificationModuleRunResult,
 } from './verification-modules.ts';
 import {loadExamTeam} from './exam-team.ts';
+import {assertRoundAllowsModule, ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
 import {composePersonalModuleExamRuntime, createPersonalModuleExam, createPersonalModuleRecheck, type ModuleExamClock, type ModuleExamRuntime} from './module-exam-native.ts';
 import {DEFAULT_MODULE_EXAM_BATCH, type ModuleExamBatch} from './module-exam.ts';
 import {assertPersonalActivation} from './verify-intent.ts';
@@ -64,6 +65,8 @@ const messages: Record<string, string> = {
   VERIFY_COMMIT_INVALID: 'Não foi possível ler o commit do repositório.',
   VERIFY_IMAGE_UNPINNED: 'A imagem do módulo não está fixada por digest.',
   VERIFY_ALREADY_RUNNING: 'Já existe uma execução deste módulo em andamento neste projeto.',
+  VERIFY_ROUND_OWNS_MODULE: ROUND_OWNS_MODULE_TEXT,
+  VERIFY_ROUND_STEP_NOT_RUNNING: 'A etapa da rodada de verificação deste módulo não está em andamento.',
   VERIFY_LEASE_LOST: 'A locação da execução do módulo falhou.',
   VERIFY_NOTHING_TO_FIX: 'Selecione ao menos um achado para converter em tarefa.',
   VERIFY_TOO_MANY: 'A operação aceita no máximo 20 achados por vez.',
@@ -318,6 +321,8 @@ export async function runPersonalModuleCli(
   }
   try {
     await assertInstallationMigrations(ledger);
+    // An open verification round owns the module: only its own child (AC_VERIFICATION_ROUND) runs, re-checks or discards it.
+    await assertRoundAllowsModule(ledger.pool, project.id, module);
     if (parsed.kind === 'discard') {
       await discardModuleReport(ledger, project.owner, config.dataDirectory, project.id, module, parsed.runId);
       return ['Relatório descartado.'];

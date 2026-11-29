@@ -1,3 +1,4 @@
+import {assertRoundAllowsModule} from './verification-round.ts';
 import {loadExamTeam} from './exam-team.ts';
 import {installationVolumes} from './personal-disk.ts';
 import {execFile} from 'node:child_process';
@@ -432,6 +433,8 @@ export async function resolvePersonalDesign(
   let intentId: string | undefined;
   try {
     await assertInstallationMigrations(ledger);
+    // An open verification round owns the design exam: only its own child (AC_VERIFICATION_ROUND) runs it meanwhile.
+    if (readonlyExam) await assertRoundAllowsModule(ledger.pool, project.id, 'design');
     const commit = await readHead(project.repo);
     const principal = project.owner;
     const exam = await ledger.ensureExamContext(principal, project.id, 'design');

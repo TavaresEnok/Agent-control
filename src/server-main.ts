@@ -267,6 +267,8 @@ async function main(){
      if(!project)throw new Refusal('VERIFY_CONTEXT_REQUIRED',409);
      const policyRevision=Number(row.policy_revision);
      if(!Number.isInteger(policyRevision)||policyRevision<1)throw new Refusal('VERIFY_CONTEXT_REQUIRED',409);
+     // An open verification round owns module 1 of this project: the panel start waits for it like the CLI does.
+     await (await import('./verification-round.ts')).assertRoundAllowsModule(ledger.pool,panel.projectId,'verify','');
      const commit=await gitHead(project.repo);
      const {readCurrentVerifyDatabase}=await import('./verify-db.ts');
      const databasesDirectory=(await readCurrentVerifyDatabase(config.dataDirectory))?.directory;
@@ -342,6 +344,8 @@ async function main(){
     return principal;
    }});
   if(config.activation==='personal'){try{const {failAbandonedVerifyRuns,watchAbandonedVerifyRuns}=await import('./verify-abandon.ts');try{await failAbandonedVerifyRuns(ledger,config.dataDirectory);}catch{console.error('VERIFY_ABANDON_FAILED');}stopAbandonedVerifyRuns=watchAbandonedVerifyRuns(ledger,config.dataDirectory);}catch{console.error('VERIFY_ABANDON_FAILED');}}
+  // Verification rounds (src/verification-round.ts): the project's manager runs the modules in phases; this ticks them.
+  if(config.activation==='personal'&&personalRuntime){try{const {watchVerificationRounds}=await import('./verification-round-driver.ts');const stop=watchVerificationRounds(config,ledger,path,shutdownAbort.signal);shutdownAbort.signal.addEventListener('abort',stop,{once:true});}catch{console.error('VERIFICATION_ROUND_DRIVER_FAILED');}}
   const server=serve({fetch:gateway,hostname:config.http.listen,port:config.http.port},()=>console.log(JSON.stringify({state:prepared.report.state==='active'?'personal_ready':'administration_ready',mode:config.mode,projectId:config.project.id,executionEnabled:prepared.report.executionEnabled,inferenceEnabled:prepared.report.inferenceEnabled,nativeBootstrap:bootstrapReport,workflowRuntime:workflowRegistration?.report})));
   serving=true;
   let closing=false;

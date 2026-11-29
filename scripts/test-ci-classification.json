@@ -16,6 +16,7 @@
   "simple-tools-image.test.ts",
   "storage-budget-acceptance.test.ts",
   "agents-rules.test.ts",
+  "verification-round.test.ts",
   "simple-isolation.test.ts",
   "retention-maturity.test.ts",
   "account-homes.test.ts",

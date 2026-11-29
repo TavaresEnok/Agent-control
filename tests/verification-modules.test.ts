@@ -630,6 +630,20 @@ test('migração 104, ensureExamContext, isolamento de contexto, relatórios, fa
       // Use a synthetic previously confirmed run for the correction-only assertions.
       await assert.rejects(runPersonalModuleCli(mod, [installationPath, projectId, '--corrigir', runId, 'ACH-001']),
         (error: unknown) => error instanceof Refusal && error.code === 'VERIFY_FINDING_MISSING');
+      if (mod === 'qa') {
+        // The verification round also sends a probable finding, marked to be confirmed before it is fixed.
+        const probableAuth = await db.acquire(principal, moduleContexts.get(mod)!, randomUUID(), 'probable-fixture', 60);
+        try {
+          const probable = await requestModuleCorrection(db, principal, probableAuth, {
+            module: mod, runId: runId!, achadoIds: ['ACH-001'], dataDirectory, projectId, includeProbable: true,
+          });
+          const text = (await db.pool.query<{text: string}>('SELECT text FROM ac_personal_messages WHERE context_id=$1 AND local_id=$2',
+            [mainContext, probable.messageLocalId])).rows[0]?.text ?? '';
+          assert.match(text, /ACH-001 linha 2 \(provável: confirme antes de corrigir\)/);
+        } finally {
+          await db.releaseLease(probableAuth);
+        }
+      }
       await db.pool.query("UPDATE ac_verify_findings SET status='confirmado' WHERE run_id=$1", [runId]);
       // Conversão idempotente de achados em tarefas do produto via CLI (--corrigir)
       const fix1 = await runPersonalModuleCli(mod, [

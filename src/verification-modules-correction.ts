@@ -59,7 +59,7 @@ function renderModuleRemediationTask(input: {
     `Arquivo: ${group.file}`,
     ...(input.module === 'prontidao' && isProtectedLocation(group.file)
       ? ['Ação manual do responsável: tratar o arquivo protegido; não ler nem editar esse arquivo.'] : []),
-    ...group.items.map(item => `- ${item.id} linha ${item.line ?? 'não informada'}: ${item.title}\n  Prova: ${item.snippet}`),
+    ...group.items.map(item => `- ${item.id} linha ${item.line ?? 'não informada'}${item.status === 'provavel' ? ' (provável: confirme antes de corrigir)' : ''}: ${item.title}\n  Prova: ${item.snippet}`),
   ].join('\n')).join('\n');
   return [
     `Corrija os achados selecionados do módulo ${input.module}.`,
@@ -95,6 +95,8 @@ export async function requestModuleCorrection(
     dataDirectory: string;
     projectId: string;
     repoPath?: string;
+    /** The verification round also sends the probable findings, marked to be confirmed before they are fixed. */
+    includeProbable?: boolean;
   },
 ): Promise<CorrectionReceipt & {
   contextId: string;
@@ -162,7 +164,7 @@ export async function requestModuleCorrection(
     const byId = new Map(findingRows.map(row => [String(row.achado_id), row]));
     const findings: EligibleFinding[] = requested.map(id => {
       const row = byId.get(id);
-      if (!row || !['confirmado', 'reaberto', 'fechado'].includes(row.status)) {
+      if (!row || !['confirmado', 'reaberto', 'fechado', ...(input.includeProbable ? ['provavel'] : [])].includes(row.status)) {
         throw new Refusal('VERIFY_FINDING_MISSING', 404);
       }
       const candidate = String(row.file);

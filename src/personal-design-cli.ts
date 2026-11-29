@@ -28,6 +28,7 @@ import {assertInternalDesignNetwork, readDesignTrustCa, stageDesignTrustCa} from
 import {ExamStop, examStopText} from './exam-breaker.ts';
 import {examDependencyText} from './exam-preflight.ts';
 import {trackExamProgress} from './verify-command.ts';
+import {ROUND_OWNS_MODULE_TEXT} from './verification-round.ts';
 
 const messages: Record<string, string> = {
   DESIGN_USAGE: 'Uso: npm run personal:design -- <instalação.json> <projectId> --url <url> [--login-file <arquivo>] [--ca <arquivo.pem>] [--esperar-cota]',
@@ -38,6 +39,8 @@ const messages: Record<string, string> = {
   NOT_FOUND: 'Projeto não encontrado.',
   DESIGN_CONTEXT_REQUIRED: 'O projeto não tem um contexto para o exame.',
   DESIGN_BUSY: 'Já existe uma execução de design em andamento neste projeto.',
+  VERIFY_ROUND_OWNS_MODULE: ROUND_OWNS_MODULE_TEXT,
+  VERIFY_ROUND_STEP_NOT_RUNNING: 'A etapa da rodada de verificação deste módulo não está em andamento.',
   CAPACITY_BUSY: 'As vagas de execução para o design estão ocupadas. Repita com --esperar-cota para esperar na fila.',
   CAPACITY_QUEUED: 'Há outro exame na frente da fila de capacidade. Repita com --esperar-cota para esperar a vez.',
   DESIGN_WORKER_UNAVAILABLE: 'O runtime pessoal não está ativo.',
