@@ -12,6 +12,7 @@ import {NativeExecutionSupervisor, readonlySecurityExam} from '../src/native-exe
 import {
   createCapacityNativeWorker,
   createRecheckNativeWorker,
+  nativeJobFailed,
   readNativeExamSession,
   type SecurityExamSupervisor,
 } from '../src/verify-native-launch.ts';
@@ -272,10 +273,24 @@ test('job nativo que falha com código devolve a falha, não uma resposta vazia,
       assert.ok(error instanceof Refusal);
       assert.equal(error.code, code.toUpperCase());
       assert.equal((error as {examJobExited?: unknown}).examJobExited, true);
+      assert.equal(nativeJobFailed(error), true);
       return true;
     });
     assert.equal(retired, 1);
   }
+});
+
+test('reverificação lê o job nativo que falhou como resposta vazia, como antes', async () => {
+  const asked = call({role: 'reviewer'});
+  const reviewer = randomUUID();
+  const chosen = supervisor(reviewer, {
+    async start() { return {state: 'running'}; },
+    async reconcile() { return {state: 'failed', output: '', failureCode: 'EXECUTION_NATIVE_FAILED'}; },
+    async retireTerminal() { return {state: 'removed'}; },
+  });
+  const worker = createRecheckNativeWorker({supervisors: [chosen], principal: 'owner', authority: authority(), base, wait: async () => {},
+    reserveReviewer: async () => ({grantId: randomUUID(), accountId: reviewer, provider: 'claude'})});
+  assert.equal(await worker.run(asked), '');
 });
 
 test('timeout só solta a concessão depois de parar e confirmar a saída', async () => {

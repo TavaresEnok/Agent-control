@@ -419,6 +419,50 @@ async function quotaJobRun(label: string, limited: (account: 'ajust' | 'max', at
   }
 }
 
+test('módulo 1 sem equipe: um job nativo que falha só invalida a fatia, e o exame segue', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const env = await setupEnvironment('noteamjob');
+  try {
+    await env.capacity.registerModel(env.principal, {provider: 'claude', model: 'claude-sonnet-5-5', efforts: ['medium', 'high'], roles: [...roles], source: 'synthetic://noteamjob'});
+    const account = randomUUID(), profile = randomUUID();
+    await env.capacity.addAccount(env.principal, env.projectId, {id: account, provider: 'claude', label: 'unica', resourceIdentity: `claude:${account}`,
+      mode: 'synthetic', eligibility: 'documented_supported', eligibilitySource: 'synthetic://noteamjob', maxConcurrent: 4});
+    await env.capacity.observeQuota(env.principal, account, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: profile, accountId: account, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+      schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2, roles: {specialist: {regular: [profile], emergency: []}}}));
+    const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+    await env.capacity.assignPolicy(env.principal, mainContext, rev);
+    const {supervisor, launches} = createRecordingSupervisor(env.db, [account], []);
+    let failedOnce = false;
+    const reconcile = supervisor.reconcile.bind(supervisor);
+    supervisor.reconcile = async (principal, authority, request) => {
+      const launch = launches.find(l => l.grantId === request.grantId);
+      if (launch?.phase === 'exam' && !failedOnce) { failedOnce = true; return {state: 'failed', output: '', failureCode: 'EXECUTION_NATIVE_FAILED'} as never; }
+      return reconcile(principal, authority, request);
+    };
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+      composeRuntime: async () => ({executions: [supervisor]}) as never,
+    });
+    try {
+      assert.equal(resolved.input.examTeam ?? null, null);
+      let pending = Promise.resolve();
+      const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
+      await pending.catch(() => undefined /* the outcome is read from the progress file */);
+      const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
+      assert.ok(failedOnce);
+      assert.notEqual(progress.status, 'failed', JSON.stringify(progress));
+      assert.equal(progress.lastFailureCode, undefined);
+      // The report is saved: the file of the invalid slice is listed as pending, as before.
+      assert.equal(launches.filter(l => l.phase === 'exam').length, 1);
+      assert.equal(progress.status, 'incomplete', JSON.stringify(progress));
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+});
+
 test('módulo 1 com a equipe: job do ajust que termina sem cota passa o exame à Max na hora, sem repetir a chamada no ajust', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
   const run = await quotaJobRun('examteamjob', account => account === 'ajust');
   assert.equal(run.tries.ajust, 1, 'o ajust sem cota só é tentado uma vez');

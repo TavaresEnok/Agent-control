@@ -14,7 +14,7 @@ import {readMountedCredentialSecrets} from './native-worker-security.ts';
 import {loadSecurityChecklist} from './verify-checklist.ts';
 import {acceptSecurityVerification, assertPersonalActivation} from './verify-intent.ts';
 import {authorizedStaticCliPolicy} from './verify-command.ts';
-import {readNativeExamSession, readNativeWorkerCapacityPoll} from './verify-native-launch.ts';
+import {nativeJobFailed, readNativeExamSession, readNativeWorkerCapacityPoll} from './verify-native-launch.ts';
 import {isSecretClassBasename, redactJsonSecrets, redactText, redactUnknownSecrets, secretFileStub} from './verify-redact.ts';
 import {reserveSecurityReportDirectory, writeSecurityReport} from './verify-report.ts';
 import {takeExamStripNote} from './exam-strip-note.ts';
@@ -927,7 +927,9 @@ async function reserveAndRun(
       writePaths: [] as const,
     });
     trackedCalls.count += 1;
-    const output = redactText(await input.worker.run(call), secrets);
+    // Without an exam team a failed native job is an empty answer, as before: the slice stays invalid and the exam goes on.
+    // The team path (runTeamSeat) keeps the code, to take the seat out and move to the reserve.
+    const output = redactText(await input.worker.run(call).catch(error => { if (nativeJobFailed(error)) return ''; throw error; }), secrets);
     const completed = staticPolicy ? readNativeExamSession(staticPolicy.nativeWorker, call) : null;
     const sessionId = completed
       && completed.grantId === seat.grantId

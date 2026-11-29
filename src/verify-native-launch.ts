@@ -63,6 +63,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A failed native job proven gone (finishExam): its code, with no answer. Callers outside the exam team read it as an empty
+ * answer, as before, so one failed slice stays invalid and the exam goes on. */
+export function nativeJobFailed(error: unknown): boolean {
+  return error instanceof Refusal && (error as {nativeJobFailed?: unknown}).nativeJobFailed === true;
+}
+
 /** Structural view of NativeExecutionSupervisor. The daemon is not imported here. */
 export type SecurityExamSupervisor = {
   active: boolean;
@@ -227,7 +233,8 @@ async function finishExam(
   // PROVIDER_USAGE_LIMIT and moves to the reserve instead of paying again for the same refused call. The supervisor already
   // sealed the receipt and released the grant, so the job is proven gone.
   if (outcome.state === 'failed' && typeof outcome.failureCode === 'string' && outcome.failureCode) {
-    throw Object.assign(new Refusal(safeFailureCode(preLaunchFailureCode(outcome.failureCode), 'MODULE_EXAM_PROVIDER_FAILED')), {examJobExited: true});
+    throw Object.assign(new Refusal(safeFailureCode(preLaunchFailureCode(outcome.failureCode), 'MODULE_EXAM_PROVIDER_FAILED')),
+      {examJobExited: true, nativeJobFailed: true});
   }
   return {
     output: outcome.output ?? '',
@@ -425,7 +432,13 @@ export function createRecheckNativeWorker(input: {
         if (releaseGrant) await releaseGrant(reserved.grantId, 'exited');
         throw error;
       }
-      return (await finishExam(supervisor, principal, authority, request, releaseGrant, reserved.grantId, wait, undefined, poll)).output;
+      try {
+        return (await finishExam(supervisor, principal, authority, request, releaseGrant, reserved.grantId, wait, undefined, poll)).output;
+      } catch (error) {
+        // A recheck reads a failed job as an empty answer, as before.
+        if (nativeJobFailed(error)) return '';
+        throw error;
+      }
     },
   };
 }
