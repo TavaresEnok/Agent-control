@@ -498,3 +498,28 @@ test('rede do par nome=valor: nomes fora das listas que a base recusava são mas
   assert.deepEqual(maskSecretFields({inputTokens: 5, keystore: 7}), {inputTokens: 5, keystore: 7});
   assert.equal(jsonHasKnownSecret(maskSecretFields({keystore: ghp})), true);
 });
+
+test('nada que a base recusava sai em claro: nomes, formatos e vizinhos em massa', () => {
+  const value = 'Zq8hunterXYZ';
+  const parts = ['', 'a', 'my', 'db', 'api', 'user', 'x_', 'X-', 'old', 'Admin'];
+  const words = ['pass', 'passwd', 'password', 'secret', 'token', 'key', 'auth', 'credential', 'Pass', 'KEY', 'Token', 'pwd', 'tokens', 'keys', 'auths'];
+  const suffixes = ['', 's', 'info', 'data', 'value', 'Store', '_v2', 'Hash', '1', 'word'];
+  let checked = 0;
+  const leaks: string[] = [];
+  for (const part of parts) for (const word of words) for (const suffix of suffixes) {
+    const key = part + word + suffix;
+    for (const shape of [{[key]: value}, {o: {[key]: value}}, {[key]: [value]}, {[key]: {v: value}}, {r: [{[key]: value, ev: `use ${value}`}]}]) {
+      // Only the shapes the old text guard refused over the serialized document.
+      if (!hasKnownSecret(JSON.stringify(shape, null, 2))) continue;
+      checked++;
+      assert.equal(jsonHasKnownSecret(shape), true, JSON.stringify(shape));
+      const masked = maskSecretFields(shape);
+      const written = jsonHasKnownSecret(masked) ? '' : JSON.stringify(masked);
+      if (written.includes(value) || JSON.stringify(redactJsonSecrets(shape)).includes(value)) leaks.push(JSON.stringify(shape));
+    }
+  }
+  assert.ok(checked > 5000, String(checked));
+  assert.deepEqual(leaks, []);
+  // A name the assignment pattern matches on its own opens a secret subtree; numbers below it stay.
+  assert.deepEqual(maskSecretFields({keyinfo: {v: value, n: 3}}), {keyinfo: {'…1': 'Zq8h…', '…2': 3}});
+});

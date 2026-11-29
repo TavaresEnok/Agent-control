@@ -225,11 +225,19 @@ function collectMasked(value: unknown, key: string | null, underSecret: boolean,
   } else if (value !== null && typeof value === 'object') {
     for (const [name, item] of Object.entries(value)) {
       if (underSecret && name.length >= PROPAGATE_MIN_LENGTH) found.add(name);
-      collectMasked(item, name, underSecret || isSecretName(name), keepKnown, found);
+      collectMasked(item, name, opensSecret(underSecret, name, item), keepKnown, found);
     }
   } else if (masksAs(value, key, underSecret, keepKnown) && value.length >= PROPAGATE_MIN_LENGTH) {
     found.add(value);
   }
+}
+
+/**
+ * Whether the subtree under `name` is secret: a secret name, or an object or array under a name that the assignment pattern
+ * matches on its own (`keyinfo`, `authdata`, `passvalue`), as the old text guard matched `"keyinfo": {`.
+ */
+function opensSecret(underSecret: boolean, name: string, item: unknown): boolean {
+  return underSecret || isSecretName(name) || (item !== null && typeof item === 'object' && isSecretPair(name, 'x'));
 }
 
 /**
@@ -239,7 +247,7 @@ function collectMasked(value: unknown, key: string | null, underSecret: boolean,
 function itemContext(list: readonly unknown[], index: number, key: string | null, underSecret: boolean): {key: string | null; underSecret: boolean} {
   const name = list.length === 2 && typeof list[0] === 'string' ? list[0] : null;
   if (index !== 1 || name === null) return {key, underSecret};
-  return {key: name, underSecret: underSecret || isSecretName(name)};
+  return {key: name, underSecret: opensSecret(underSecret, name, list[1])};
 }
 
 /** Masked: a string under a secret name, or one the pair check catches. A known shape stays when the check must refuse it. */
@@ -262,7 +270,7 @@ function maskJson(value: unknown, key: string | null, underSecret: boolean, text
       // Below a secret key a key name may be the secret itself ({"tokens":{"<secret>":"user1"}}): it becomes an ordinal.
       const outName = underSecret ? `…${++ordinal}` : text(redactText(name, found));
       // defineProperty: a plain assignment to "__proto__" would swap the prototype and drop the field.
-      Object.defineProperty(out, outName, {value: maskJson(item, name, underSecret || isSecretName(name), text, keepKnown, found),
+      Object.defineProperty(out, outName, {value: maskJson(item, name, opensSecret(underSecret, name, item), text, keepKnown, found),
         enumerable: true, writable: true, configurable: true});
     }
     return out;
@@ -315,7 +323,7 @@ export function jsonHasKnownSecret(value: unknown): boolean {
     }
     for (const [name, item] of Object.entries(current.value)) {
       if (hasKnownSecret(name) || (current.underSecret && !KEY_MASK.test(name))) return true;
-      pending.push({key: name, underSecret: current.underSecret || isSecretName(name), value: item});
+      pending.push({key: name, underSecret: opensSecret(current.underSecret, name, item), value: item});
     }
   }
   return false;
