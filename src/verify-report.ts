@@ -89,10 +89,15 @@ function parseAchados(value: readonly Achado[]): Achado[] {
 
 /** A snippet quoted in a finding is masked, so achados.json and ACH-*.md keep the same text and the exam is not discarded. */
 function maskAchadoText(achado: Achado): Achado {
+  // The mask is longer than the secret, so each field is cut back to its schema maximum after masking.
+  const mask = (text: string, max: number) => {
+    const body = redactUnknownSecrets(text);
+    return body.length <= max ? body : `${body.slice(0, max - 1)}\u2026`;
+  };
   const {title, reference, scenario, proof, suggestion, acceptance} = achado;
-  const masked = Achado.safeParse({...achado, title: redactUnknownSecrets(title), reference: redactUnknownSecrets(reference),
-    scenario: redactUnknownSecrets(scenario), proof: redactUnknownSecrets(proof), suggestion: redactUnknownSecrets(suggestion),
-    acceptance: redactUnknownSecrets(acceptance)});
+  const masked = Achado.safeParse({...achado, title: mask(title, 200), reference: mask(reference, 200),
+    scenario: mask(scenario, 2000), proof: mask(proof, 2000), suggestion: mask(suggestion, 2000),
+    acceptance: mask(acceptance, 500)});
   if (!masked.success) throw new Refusal('VERIFY_REPORT_INVALID', 400);
   return masked.data;
 }

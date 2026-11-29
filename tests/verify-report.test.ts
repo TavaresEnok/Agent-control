@@ -605,3 +605,15 @@ test('markdown com trecho citado é mascarado e gravado: atribuição em outra l
     assert.equal(finding.includes('host/base'), true);
   });
 });
+
+test('título perto do limite com chave citada continua válido depois da máscara', async () => {
+  const key = 'AKIAIOSFODNN7EXAMPLE';
+  const title = `${'x'.repeat(175)} ${key}`;
+  await withTemp(async data => {
+    const written = await writeSecurityReport(reportInput(data, {achados: [{...achados[0]!, title}, ...achados.slice(1)]}));
+    const stored = JSON.parse(await readFile(join(written.directory, 'achados.json'), 'utf8')) as {achados: Achado[]} | Achado[];
+    const list = Array.isArray(stored) ? stored : stored.achados;
+    assert.ok(list[0]!.title.length <= 200);
+    assert.equal(list[0]!.title.includes(key), false);
+  });
+});
