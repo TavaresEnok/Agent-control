@@ -36,7 +36,7 @@ export function personalComboRefusal(code:string,account?:{account:string;detail
  if(code==='COMBO_SLOT_OPTIONAL_INVALID')return 'Só vagas de programador podem ser opcionais. Nada foi alterado.';
  if(code==='COMBO_PANEL_EDIT_UNSUPPORTED')return 'Esse combo usa contas, cadeia de reservas, vaga opcional, Gemini ou nível delicado, que a tela Equipe ainda não edita. Edite o combos.json. Nada foi alterado.';
  if(code==='FRONTEND_CHANGE_REQUIRES_DELICATE')return FRONTEND_CHANGE_REQUIRES_DELICATE_TEXT;
- if(code==='GEMINI_ACCOUNT_REQUIRED')return 'O Gemini ainda não tem suporte; marque a vaga como opcional ou use outra conta. Nada foi alterado.';
+ if(code==='GEMINI_ACCOUNT_REQUIRED')return 'Falta uma conta Gemini ativa. Adote o login do agy com npm run gateway -- account-add <instalação> gemini <nome> --adotar-home <pasta>, ou marque a vaga como opcional. Nada foi alterado.';
  if(code==='CODEX_ACCOUNT_REQUIRED')return 'Falta uma conta Codex ativa. Nada foi alterado.';
  if(code==='CODEX_LOGIN_REQUIRED')return 'Nenhuma conta Codex ativa tem login (.codex/auth.json). Nada foi alterado. Faça o login com npm run gateway -- account-add <instalação> codex <nome>; a conta que ficou sem login sai com npm run gateway -- account-remove <instalação> <conta> --sim.';
  if(code==='CLAUDE_ACCOUNT_REQUIRED')return 'Falta uma conta Claude ativa. Nada foi alterado.';

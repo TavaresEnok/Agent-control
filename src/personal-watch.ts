@@ -9,6 +9,7 @@ import pg from 'pg';
 import {basename, dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {Refusal} from './contracts.ts';
+import {GEMINI_TOKEN_FILE,geminiAccessExpiresAt} from './gemini-cli.ts';
 import {loadInstallation, type Installation} from './installation.ts';
 import {deliverPersonalPush} from './personal-push.ts';
 import {diskNotice,spaceNotice,dueNotices,ERROR_WINDOW_MINUTES,loginNotices,agentConfigNotices,codexExamTokenNotices,personalAccountRoot,repeatedErrorNotices,type HealthNotice} from './personal-health.ts';
@@ -212,20 +213,31 @@ export function staleGrokLogin(raw:unknown,now:Date,modifiedMs:number|null=null)
  return new Date(latest);
 }
 
+/** Same evidence for the agy login: an access token whose `expiry` passed LOGIN_STALE_DAYS ago in a file not rewritten since
+ * was never refreshed. Only the expiry field is read; a file in another format says nothing (null). */
+export function staleGeminiLogin(raw:unknown,now:Date,modifiedMs:number|null=null):Date|null{
+ const expiry=geminiAccessExpiresAt(raw);
+ if(expiry===null)return null;
+ const refreshed=modifiedMs!==null&&Number.isFinite(modifiedMs)?Math.max(expiry,modifiedMs):expiry;
+ return now.getTime()-refreshed<LOGIN_STALE_DAYS*24*hourMs?null:new Date(expiry);
+}
+
 export async function staleLoginNotices(accountRoot:string,accounts:readonly {id:string;provider:string}[],now:Date,installationFile:string,
  read:(path:string)=>Promise<string>=path=>readFile(path,'utf8'),modified:(path:string)=>Promise<number|null>=path=>stat(path).then(info=>info.mtimeMs,()=>null)):Promise<HealthNotice[]>{
  const notices:HealthNotice[]=[];
  for(const account of accounts){
-  if(account.provider!=='grok'||!/^[0-9a-f-]{36}$/.test(account.id))continue;
+  if((account.provider!=='grok'&&account.provider!=='gemini')||!/^[0-9a-f-]{36}$/.test(account.id))continue;
+  const gemini=account.provider==='gemini',name=gemini?'Gemini':'Grok';
   let raw:unknown;
-  const file=join(accountRoot,account.id,'.grok/auth.json');
+  const file=join(accountRoot,account.id,gemini?GEMINI_TOKEN_FILE:'.grok/auth.json');
   try{raw=JSON.parse(await read(file));}catch{continue;/* a missing file is already reported by loginNotices */}
-  const since=staleGrokLogin(raw,now,await modified(file).catch(()=>null));
+  const mtime=await modified(file).catch(()=>null);
+  const since=gemini?staleGeminiLogin(raw,now,mtime):staleGrokLogin(raw,now,mtime);
   if(!since)continue;
   const day=`${String(since.getUTCDate()).padStart(2,'0')}/${String(since.getUTCMonth()+1).padStart(2,'0')}`;
   // Its own key: loginNotices uses 'login:<id>' for the same account and the two must not silence each other.
   notices.push({key:'login-stale:'+account.id,repeatMs:24*hourMs,
-   text:`O login do Grok (conta ${account.id.slice(0,8)}) não é renovado desde ${day} e a conta continua habilitada. Se o Grok recusar, entre de novo: npm run gateway -- account-add ${installationFile} grok Grok, ou desabilite a conta.`});
+   text:`O login do ${name} (conta ${account.id.slice(0,8)}) não é renovado desde ${day} e a conta continua habilitada. Se o ${name} recusar, entre de novo: npm run gateway -- account-add ${installationFile} ${account.provider} ${name}, ou desabilite a conta.`});
  }
  return notices;
 }

@@ -9,7 +9,7 @@ import type {Ledger} from './ledger.ts';
 import {examTeamSeats} from './exam-team.ts';
 import {AccountRef,accountCapAllows,ComboAccountRefusal,GEMINI_MODEL,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
 
-/** 'gemini' is accepted so combos can name it. There is no Gemini account or runner yet, so every Gemini entry is "account missing". */
+/** Gemini runs through the Antigravity CLI (`agy`) on the host (simple isolation); its entries resolve like any other provider's. */
 const Provider=z.enum(['claude','grok','codex','gemini']);
 export {GEMINI_MODEL} from './account-roles.ts';
 const ComboReserve=z.object({provider:Provider,model:z.string().min(1).max(100),effort:Effort,account:AccountRef.optional()}).strict();
@@ -55,7 +55,7 @@ const delicateOpus=slot('claude','claude-opus-5-5','medium',1,[],{optional:true}
  * each reserve the other Claude model, never the slot itself. Their reviewer is Opus, a model other than the Sonnet programmers,
  * and always runs in a new session (assertFreshReviewLaunch); its Codex reserve is skipped without a logged-in Codex account.
  * equilibrado spreads the team over the installation's accounts (`accountRoles`): each role on its own account, then Gemini,
- * then the big account (@reserva) last. Gemini entries are skipped until the provider exists. Counts are explicit so the JSON stays stable. */
+ * then the big account (@reserva) last. A Gemini entry is skipped while `@gemini` has no account. Counts are explicit so the JSON stays stable. */
 export const builtinCombos:PersonalCombo[]=[
  {name:'complexo',roles:{
   manager:slot('claude','claude-opus-5-5','high',1,[sonnet('high')]),
@@ -304,8 +304,7 @@ type Target={accountId:string;label:string}|{skip:SkipReason;label?:string};
  * one. Refuses when the provider of a titular has none, or no Codex account has its login. A reserve whose provider has no usable
  * account is left out and skipped, so a Claude-only project still applies the built-in combos (their reviewer reserve is Codex).
  * An entry with `account` uses exactly that account (id, label, or `@<role>` through `accountRoles`); a titular whose account is
- * unusable refuses with the account's name, an optional slot or a reserve is skipped and reported. Gemini has no runner yet, so a
- * Gemini entry is always "account missing". Caps (`accountCaps`): an entry without `account` takes the first account of its
+ * unusable refuses with the account's name, an optional slot or a reserve is skipped and reported. Caps (`accountCaps`): an entry without `account` takes the first account of its
  * provider whose cap allows its model and effort; a titular above every cap refuses with COMBO_ACCOUNT_CAP_EXCEEDED, a reserve
  * or an optional slot above it is skipped (`cap`) and reported. Read-only.
  */
@@ -315,7 +314,7 @@ async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:read
  const enabledRows=accountRows.filter(row=>row.enabled===true);
  const labels=new Map(accountRows.map(row=>[String(row.id),String(row.label)]));
  const accounts=new Map<string,string>(),unlogged=new Set<string>();
- for(const row of enabledRows)if(String(row.provider)!=='gemini'&&!accounts.has(String(row.provider)))accounts.set(String(row.provider),String(row.id));
+ for(const row of enabledRows)if(!accounts.has(String(row.provider)))accounts.set(String(row.provider),String(row.id));
  const unbound=(entry:Entry)=>!entry.account;
  const titular=(provider:string)=>uses.some(use=>unbound(use.slot)&&!use.slot.optional&&use.slot.provider===provider);
  for(const provider of ['claude','grok','codex','gemini'] as const)if(titular(provider)&&!accounts.has(provider))throw new Refusal(accountRequired(provider));
@@ -329,7 +328,6 @@ async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:read
   else{accounts.delete('codex');unlogged.add('codex');}
  }
  const resolveEntry=async(entry:Entry):Promise<Target>=>{
-  if(entry.provider==='gemini')return {skip:entry.account&&resolveAccountAlias(entry.account,settings)===null?'unmapped':'unsupported'};
   const allows=(row:Record<string,unknown>)=>accountCapAllows(settings,{id:String(row.id),label:String(row.label)},entry.model,entry.effort);
   if(!entry.account){
    if(!accounts.has(entry.provider))return {skip:unlogged.has(entry.provider)?'login':'missing'};

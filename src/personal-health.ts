@@ -2,6 +2,7 @@ import {codexAccessExpiresAt,readCredentialText} from './exam-login.ts';
 import {DISK_BLOCK_PERCENT,type SpaceVerdict} from './personal-disk.ts';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {GEMINI_TOKEN_FILE} from './gemini-cli.ts';
 
 /** One phone notice the watch may send. The same key is not sent again before `repeatMs`. */
 export type HealthNotice={key:string;text:string;repeatMs:number};
@@ -59,11 +60,12 @@ export function spaceNotice(verdict:SpaceVerdict,installationFile='<instalação
  return {key:'space:stale',repeatMs:dayMs,text:`O orçamento de espaço do Agent Control está sem medição recente. Meça com ${measure}.`};
 }
 
-const providerName:Record<string,string>={claude:'Claude',grok:'Grok',codex:'Codex'};
+const providerName:Record<string,string>={claude:'Claude',grok:'Grok',codex:'Codex',gemini:'Gemini'};
 const loginFiles:{provider:string;path:string}[]=[
  {provider:'claude',path:'.credentials.json'},
  {provider:'grok',path:'.grok/auth.json'},
  {provider:'codex',path:'.codex/auth.json'},
+ {provider:'gemini',path:GEMINI_TOKEN_FILE},
 ];
 
 function hasText(value:unknown){return typeof value==='string'&&value.length>0;}
@@ -104,9 +106,13 @@ export async function loginNotices(accountsRoot:string,accounts:readonly {id:str
   const file=loginFiles.find(item=>item.provider===account.provider);
   if(!file||!/^[0-9a-f-]{36}$/.test(account.id))continue;
   let raw:unknown;
-  try{raw=JSON.parse(await read(join(accountsRoot,account.id,file.path)));}
-  catch{raw=null;}
-  const problem=loginProblem(account.provider,raw,now);
+  // The agy token file's format is not part of the product: only a missing or empty file is reported.
+  if(account.provider==='gemini')raw=await read(join(accountsRoot,account.id,file.path)).then(text=>text.trim().length>0,()=>false);
+  else{
+   try{raw=JSON.parse(await read(join(accountsRoot,account.id,file.path)));}
+   catch{raw=null;}
+  }
+  const problem=account.provider==='gemini'?(raw?null:{days:null}):loginProblem(account.provider,raw,now);
   if(problem)notices.push({key:'login:'+account.id,text:loginNoticeText(account.provider,problem.days,installationFile),repeatMs:dayMs});
  }
  return notices;

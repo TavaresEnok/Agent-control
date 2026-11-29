@@ -66,7 +66,7 @@ export async function nativeSetup(path:string){
  if(egressDone.length)console.error('egress: '+egressDone.join('; '));
  const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);
  try{
-  const accounts=(await ledger.pool.query("SELECT id,provider,resource_identity FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id WHERE x.project_id=$1 AND a.mode='subscription_cli' AND a.provider IN ('codex','claude','grok')",[config.project.id])).rows;
+  const accounts=(await ledger.pool.query("SELECT id,provider,resource_identity FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id WHERE x.project_id=$1 AND a.mode='subscription_cli' AND a.provider IN ('codex','claude','grok','gemini')",[config.project.id])).rows;
   if(!accounts.length)return {state:'account_required',directory:root,next:'Registre a conta Claude (account-add <instalação> claude Claude, num terminal) e a Codex do revisor (account-add <instalação> codex Codex) antes de native-setup.'};
   const context=(await ledger.pool.query('SELECT id FROM ac_contexts WHERE project_id=$1 AND NOT archived AND NOT EXISTS (SELECT 1 FROM ac_exam_contexts e WHERE e.context_id=ac_contexts.id) ORDER BY created_at LIMIT 1',[config.project.id])).rows[0];
   // Projects without qa/<id>.json keep this contract. AC_PERSONAL_QA_ARGV still replaces its argv.

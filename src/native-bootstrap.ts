@@ -233,7 +233,7 @@ export async function prepareNativeBootstrap(config:Installation,client?:Bootstr
   const listed=boot.accounts.filter(account=>!found.rows.some(row=>String(row.id)===account.accountId&&retired(row)));
   const bound=listed.length>0&&listed.every(account=>accounts.rows.some(row=>{
    const provider=String(row.provider);
-   return String(row.id)===account.accountId&&(provider==='codex'||(boot.state==='active'&&personal&&(provider==='claude'||provider==='grok')))&&String(row.resource_identity)===provider+':'+account.subjectDigest;
+   return String(row.id)===account.accountId&&(provider==='codex'||(boot.state==='active'&&personal&&(provider==='claude'||provider==='grok'||provider==='gemini')))&&String(row.resource_identity)===provider+':'+account.subjectDigest;
   }));
   if(accounts.rows.length!==listed.length||!bound)throw new Refusal('NATIVE_BOOTSTRAP_ACCOUNT_UNBOUND',403);
   let resources:NativeResourceAttachment|undefined;

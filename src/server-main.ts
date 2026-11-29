@@ -54,19 +54,20 @@ async function main(){
   return;
  }
  if(command==='account-add'){
-  const [provider,label,flag,authFile]=extra;
-  if(!path||!provider||!label||(flag!==undefined&&flag!=='--auth-file')||(flag==='--auth-file'&&!authFile)||extra.length>(flag?4:2))throw Error('INVALID_INSTALLATION_COMMAND');
+  const [provider,label,flag,flagValue]=extra;
+  if(!path||!provider||!label||(flag!==undefined&&flag!=='--auth-file'&&flag!=='--adotar-home')||(flag!==undefined&&!flagValue)||extra.length>(flag?4:2))throw Error('INVALID_INSTALLATION_COMMAND');
+  const authFile=flag==='--auth-file'?flagValue:undefined,adoptHome=flag==='--adotar-home'?flagValue:undefined;
   const config=await loadInstallation(path);
   const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);
   const cancel=new AbortController(),abort=()=>cancel.abort();
   process.once('SIGINT',abort);process.once('SIGTERM',abort);
   try{
    const {addProviderAccount,deviceLoginSettled,providerLogin}=await import('./account-add.ts');
-   const added=await addProviderAccount(config,ledger,{provider,label,authFile},{signal:cancel.signal,keepAlive:true,interactive:Boolean(process.stdin.isTTY&&process.stdout.isTTY)});
+   const added=await addProviderAccount(config,ledger,{provider,label,authFile},{signal:cancel.signal,keepAlive:true,interactive:Boolean(process.stdin.isTTY&&process.stdout.isTTY),...(adoptHome!==undefined?{adoptHome}:{})});
    console.log(JSON.stringify(added));
    // The device login goes on after the code is shown; the ledger stays open so a failed or canceled one can disable its account.
    await deviceLoginSettled(added.accountId);
-   if(added.provider!=='claude'&&providerLogin(added.accountId)?.state!=='active'){
+   if(added.provider!=='claude'&&added.provider!=='gemini'&&providerLogin(added.accountId)?.state!=='active'){
     console.error(`O login do ${provider} não terminou; a conta ${added.accountId} ficou desabilitada. Remova-a com npm run gateway -- account-remove ${path} ${added.accountId} --sim e rode o account-add de novo.`);
     process.exitCode=1;
    }
@@ -360,6 +361,9 @@ main().catch(error=>{
  const detail=error instanceof Refusal&&code==='MIGRATIONS_PENDING'?migrationsPendingText
   :error instanceof Refusal&&code==='CLAUDE_LOGIN_TERMINAL_REQUIRED'?'O login do Claude é interativo. Rode num terminal do servidor: npm run gateway -- account-add <instalação> claude <nome>, e conclua o login no navegador.'
   :error instanceof Refusal&&(code==='CLAUDE_LOGIN_NOT_SAVED'||code==='CLAUDE_LOGIN_FAILED')?'O claude auth login não gravou .credentials.json com refresh token; nenhuma conta foi registrada. Rode o account-add de novo e conclua o login.'
+  :error instanceof Refusal&&code==='GEMINI_LOGIN_TERMINAL_REQUIRED'?'O login do Gemini (agy) é interativo. Rode num terminal do servidor: npm run gateway -- account-add <instalação> gemini <nome>, entre na conta e saia do agy; ou adote um login já feito com --adotar-home <pasta dentro de accounts/>.'
+  :error instanceof Refusal&&(code==='GEMINI_LOGIN_NOT_SAVED'||code==='GEMINI_LOGIN_FAILED')?'O agy não gravou .gemini/antigravity-cli/antigravity-oauth-token; nenhuma conta ativa foi registrada. Rode o account-add de novo e conclua o login.'
+  :error instanceof Refusal&&code.startsWith('ACCOUNT_ADOPT_')?'A pasta a adotar precisa estar direto em accounts/ da instalação, ser uma pasta 0700 sua (não link) e ter .gemini/antigravity-cli/antigravity-oauth-token privado. Nada foi movido.'
   :error instanceof Refusal&&code==='ACCOUNT_ADD_CANCELED'?'Cancelado; nenhuma conta ativa foi registrada.'
   :error instanceof Refusal&&code==='AUTH_FILE_COPY_REFUSED'?'Login copiado não é aceito: as duas cópias dividem o mesmo refresh token e a primeira renovação derruba a outra (talvez o seu próprio CLI). Faça o login próprio da conta num terminal do servidor: npm run gateway -- account-add <instalação> <provider> <nome>'
   :'inspect private configuration, initialization and service availability; secrets are not logged.';

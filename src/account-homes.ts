@@ -1,5 +1,5 @@
 import {constants} from 'node:fs';
-import {lstat,mkdir,open,realpath} from 'node:fs/promises';
+import {lstat,mkdir,open,realpath,rename} from 'node:fs/promises';
 import type {FileHandle} from 'node:fs/promises';
 import {isAbsolute,join,resolve,sep} from 'node:path';
 import {Id,Refusal,type Authority} from './contracts.ts';
@@ -14,6 +14,26 @@ function identity(stat:{dev:number|bigint;ino:number|bigint;uid:number|bigint}):
  return {device:String(stat.dev),inode:String(stat.ino),uid:String(stat.uid)};
 }
 function same(a:Identity,b:Identity){return a.device===b.device&&a.inode===b.inode&&a.uid===b.uid;}
+/** A login folder that may become an account home: a private directory of `uid` on the root's device, not a symlink, whose
+ * `requiredFile` (and every folder on the way) is not a symlink and the file is a private regular file of `uid`. */
+async function assertAdoptableHome(path:string,root:Identity,uid:string,requiredFile:string){
+ const info=await lstat(path,{bigint:true}).catch(()=>{throw new Refusal('ACCOUNT_ADOPT_SOURCE_MISSING');});
+ if(info.isSymbolicLink()||!info.isDirectory())throw new Refusal('ACCOUNT_ADOPT_SOURCE_UNSAFE');
+ if(String(info.uid)!==uid)throw new Refusal('ACCOUNT_ADOPT_SOURCE_FOREIGN');
+ if((info.mode&0o7777n)!==0o700n)throw new Refusal('ACCOUNT_ADOPT_SOURCE_MODE');
+ if(String(info.dev)!==root.device)throw new Refusal('ACCOUNT_ADOPT_SOURCE_UNSAFE');
+ const parts=requiredFile.split('/');
+ if(!parts.length||parts.some(part=>!part||part==='.'||part==='..'))throw new Refusal('ACCOUNT_ADOPT_SOURCE_INVALID');
+ let current=path;
+ for(const [index,part] of parts.entries()){
+  current=join(current,part);
+  const step=await lstat(current,{bigint:true}).catch(()=>undefined);
+  if(!step)throw new Refusal('ACCOUNT_ADOPT_LOGIN_MISSING');
+  if(step.isSymbolicLink()||String(step.uid)!==uid)throw new Refusal('ACCOUNT_ADOPT_SOURCE_UNSAFE');
+  const last=index===parts.length-1;
+  if(last?(!step.isFile()||step.nlink!==1n||(step.mode&0o077n)!==0n):!step.isDirectory())throw new Refusal(last?'ACCOUNT_ADOPT_LOGIN_UNSAFE':'ACCOUNT_ADOPT_SOURCE_UNSAFE');
+ }
+}
 
 /** Private, controller-owned directories only. No CLI, mount, credentials,
  * content listing or network operation is performed by this class. */
@@ -95,6 +115,38 @@ export class AccountHomes{
     return this.result(accountId,projectId,principal,home);
    }finally{await root.handle.close();}
   });
+ }
+ /** Makes an existing login folder, a direct child of the homes root, the home of `accountId`: one rename on the same file
+  * system, never a copy, so the login keeps a single refresh token. The folder must be a private (0700) directory of this user,
+  * not a symlink and not already an account home, and hold `requiredFile` as a private regular file. Its device and inode are
+  * registered as for a created home; a failed registration renames it back. */
+ async adopt(principal:string,projectId:string,accountId:string,sourceName:string,requiredFile:string):Promise<AccountHomeMetadata>{
+  Id.parse(projectId);Id.parse(accountId);
+  if(!/^\.?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(sourceName)||Id.safeParse(sourceName).success)throw new Refusal('ACCOUNT_ADOPT_SOURCE_INVALID');
+  return this.ledger.tx(async c=>{
+   await this.owner(c,principal,projectId,accountId);
+   const root=await this.rootHandle();
+   try{
+    if((await c.query('SELECT 1 FROM ac_account_homes WHERE account_id=$1',[accountId])).rowCount)throw new Refusal('ACCOUNT_HOME_UNREGISTERED');
+    const source=join('/proc/self/fd',String(root.handle.fd),sourceName),target=join('/proc/self/fd',String(root.handle.fd),accountId);
+    await assertAdoptableHome(source,root.info,root.uid,requiredFile);
+    if(await lstat(target).then(()=>true,()=>false))throw new Refusal('ACCOUNT_HOME_UNREGISTERED');
+    await rename(source,target);
+    try{
+     const home=await this.homeInfo(root.handle,root.info,accountId,root.uid);
+     await c.query(`INSERT INTO ac_account_homes(account_id,project_id,owner_id,root_path,root_device,root_inode,home_device,home_inode,owner_uid)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[accountId,projectId,principal,this.root,root.info.device,root.info.inode,home.device,home.inode,home.uid]);
+     return this.result(accountId,projectId,principal,home);
+    }catch(error){await rename(target,source).catch(()=>{console.error('ACCOUNT_ADOPT_ROLLBACK_FAILED');});throw error;}
+   }finally{await root.handle.close();}
+  });
+ }
+ /** Checks an adoption source without changing anything (see adopt). */
+ async checkAdoptable(sourceName:string,requiredFile:string){
+  if(!/^\.?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(sourceName)||Id.safeParse(sourceName).success)throw new Refusal('ACCOUNT_ADOPT_SOURCE_INVALID');
+  const root=await this.rootHandle();
+  try{await assertAdoptableHome(join('/proc/self/fd',String(root.handle.fd),sourceName),root.info,root.uid,requiredFile);}
+  finally{await root.handle.close();}
  }
  async inspect(principal:string,projectId:string,accountId:string):Promise<AccountHomeMetadata>{
   Id.parse(projectId);Id.parse(accountId);

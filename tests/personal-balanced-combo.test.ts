@@ -94,9 +94,9 @@ test('personal:combo list shows the accounts and the whole reserve chain',()=>{
  const text=formatListedCombo(combo,true,roles);
  assert.match(text,/^equilibrado \(em uso\)\n/);
  assert.match(text,/Gerente: 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\)\n/);
- assert.match(text,/Revisor: 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\); reservas: claude · claude-sonnet-5-5 · high · conta @claude \(Claude\) → gemini · gemini-neon · high · conta @gemini \(sem conta mapeada\)/);
+ assert.match(text,/Revisor: 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\); reservas: claude · claude-sonnet-5-5 · high · conta @claude \(Claude\) → gemini · gemini-4-neon · high · conta @gemini \(sem conta mapeada\)/);
  assert.match(text,/codex · gpt-6\.2-sol · medium · conta @codex \(codex-titular\)/);
- assert.match(text,/gemini · gemini-neon · high · conta @gemini \(sem conta mapeada\) \(opcional\)/);
+ assert.match(text,/gemini · gemini-4-neon · high · conta @gemini \(sem conta mapeada\) \(opcional\)/);
  assert.match(text,/Programadores delicados \(difíceis e front-end\): 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\)/);
 });
 

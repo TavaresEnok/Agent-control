@@ -32,6 +32,7 @@ const addMessages:Record<string,string>={
  CODEX_ACCOUNT_REQUIRED:accountMissing('Codex','codex'),
  CODEX_LOGIN_REQUIRED:accountMissing('Codex','codex')+' Uma conta Codex que ficou sem login sai com npm run gateway -- account-remove <instalação.json> <conta> --sim.',
  GROK_ACCOUNT_REQUIRED:accountMissing('Grok','grok'),
+ GEMINI_ACCOUNT_REQUIRED:accountMissing('Gemini','gemini'),
  QUALITY_POLICY_REQUIRED:'O projeto principal ainda não tem política de qualidade; nada foi gravado. Rode npm run personal:setup -- <instalação.json> e repita o --add.',
  PROJECT_REPOSITORY_PERMISSIONS:'O repositório e o .git precisam pertencer ao usuário do serviço e não podem ter escrita para grupo ou outros. Comando sugerido: chmod go-w <repo> <repo>/.git',
 };

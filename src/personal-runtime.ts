@@ -138,7 +138,8 @@ export async function composePersonalExecutionSupervisors(
  const disabledMeasurementProjects=[config.project,...config.projects].filter(project=>project.economy?.measurement===false).map(project=>project.id);
  const personalEgress=personalEgressEnabled(config);
  const executions:NativeExecutionSupervisor[]=[];
- for(const provider of ['codex','claude','grok'] as const){
+ // Gemini (agy) runs only on the host, in simple isolation; its supervisor refuses a container launch (GEMINI_SIMPLE_ISOLATION_REQUIRED).
+ for(const provider of ['codex','claude','grok','gemini'] as const){
   const accountSubjects=subjects(provider);
   if(!accountSubjects.length)continue;
   executions.push(new PersonalExecutionSupervisor(ledger,{id:boot.execution.id+'-'+provider,workerImage:boot.execution.workerImage,toolsImage:boot.execution.toolsImage,

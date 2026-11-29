@@ -113,6 +113,7 @@
   "exam-context-isolation.test.ts",
   "exam-team.test.ts",
   "verify-exam-team.test.ts",
+  "gemini-provider.test.ts",
   "exam-login.test.ts",
   "exam-provider.test.ts",
   "exam-strip-note.test.ts",

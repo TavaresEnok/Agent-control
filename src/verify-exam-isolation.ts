@@ -4,7 +4,7 @@ import {join, relative, sep} from 'node:path';
 import {CLAUDE_HOOKS_OFF_SETTINGS} from './claude-hardening.ts';
 
 /** Basenames removed from the exam copy. Match is case-insensitive. */
-const EXAM_HOSTILE_NAMES = new Set(['.claude', '.mcp.json', '.codex', '.grok', '.cursor', 'claude.md', 'agents.md', 'grok.md', 'claude.local.md', '.agents']);
+const EXAM_HOSTILE_NAMES = new Set(['.claude', '.mcp.json', '.codex', '.grok', '.gemini', '.cursor', 'claude.md', 'agents.md', 'grok.md', 'gemini.md', 'claude.local.md', '.agents']);
 
 export function isExamHostileName(name: string): boolean {
   return EXAM_HOSTILE_NAMES.has(name.toLowerCase());

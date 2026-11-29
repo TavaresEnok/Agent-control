@@ -1,17 +1,18 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
 import {chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm} from 'node:fs/promises';
-import {join, resolve} from 'node:path';
+import {basename, dirname, join, resolve} from 'node:path';
 import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
 import {Capacity} from './capacity.ts';
-import {assertAccountCap} from './account-roles.ts';
+import {assertAccountCap,GEMINI_MODEL} from './account-roles.ts';
+import {GEMINI_BIN,GEMINI_TOKEN_FILE} from './gemini-cli.ts';
 import {Refusal} from './contracts.ts';
 import {syncInstallationActivation, type Installation} from './installation.ts';
 import type {Ledger} from './ledger.ts';
 
-const Provider=z.enum(['codex','claude','grok']);
-export type ProviderLogin={accountId:string;provider:'codex'|'claude'|'grok';label:string;state:'pending'|'active'|'error';url?:string;userCode?:string};
+const Provider=z.enum(['codex','claude','grok','gemini']);
+export type ProviderLogin={accountId:string;provider:'codex'|'claude'|'grok'|'gemini';label:string;state:'pending'|'active'|'error';url?:string;userCode?:string};
 const sessions=new Map<string,ProviderLogin>();
 const terminalTimers=new Map<string,ReturnType<typeof setTimeout>>();
 let pendingLogins=0;
@@ -21,8 +22,10 @@ const killGraceMs=5_000;
 /** Device logins still running, by account: the terminal command waits for them before closing the ledger. */
 const deviceLogins=new Map<string,Promise<void>>();
 type DeviceLoginOptions={signal?:AbortSignal;timeoutMs?:number;keepAlive?:boolean;
- /** True only when the owner runs account-add in a terminal: the Claude login is interactive and needs it. */
- interactive?:boolean};
+ /** True only when the owner runs account-add in a terminal: the Claude and Gemini logins are interactive and need it. */
+ interactive?:boolean;
+ /** Gemini only: an `agy` login folder already made under the homes root, moved (never copied) to the new account's home. */
+ adoptHome?:string};
 
 function reserveDeviceLogin(){
  if(pendingLogins>=3)throw new Refusal('PROVIDER_LOGIN_LIMIT',409);
@@ -48,7 +51,10 @@ export const ACCOUNT_ADD_ROLES={
  codex:[] as {role:'manager'|'programmer'|'reviewer'|'qa';model:string}[],
  claude:[{role:'manager' as const,model:'claude-sonnet-5-5'},{role:'reviewer' as const,model:'claude-sonnet-5-5'},{role:'qa' as const,model:'claude-sonnet-5-5'}],
  grok:[{role:'programmer' as const,model:'grok-4.6'}],
+ gemini:[{role:'programmer' as const,model:GEMINI_MODEL}],
 };
+/** Effort of the default profiles. Gemini runs only at high (owner's cap: Neon high). */
+const ACCOUNT_ADD_EFFORT={codex:'medium',claude:'medium',grok:'medium',gemini:'high'} as const;
 
 export function providerLogin(accountId:string){return sessions.get(accountId)??null;}
 
@@ -100,7 +106,7 @@ export function startDeviceLogin(login:ProviderLogin,home:string,options:DeviceL
  return done;
 }
 
-function cliEnv(home:string,provider:'codex'|'claude'|'grok'){
+function cliEnv(home:string,provider:'codex'|'claude'|'grok'|'gemini'){
  const env:NodeJS.ProcessEnv={HOME:home};
  for(const name of ['PATH','LANG','LC_ALL','LC_CTYPE','TERM'] as const){
   if(process.env[name]!==undefined)env[name]=process.env[name];
@@ -152,6 +158,38 @@ async function runClaudeLogin(staging:string,options:DeviceLoginOptions){
  await assertClaudeLoginSaved(join(staging,'.credentials.json'));
 }
 
+/** The agy login as the product reads it: a private regular token file, not a symlink. Its contents are never read here. */
+async function assertGeminiLoginSaved(home:string){
+ const info=await lstat(join(home,GEMINI_TOKEN_FILE)).catch(()=>undefined);
+ if(!info?.isFile()||info.nlink!==1||(info.mode&0o077)!==0||info.uid!==process.geteuid?.())throw new Refusal('GEMINI_LOGIN_NOT_SAVED',409);
+}
+
+/**
+ * Interactive Gemini login: `agy` opens in the owner's terminal with HOME at a private staging folder (no D-Bus, so the token
+ * goes to its file and never to a keyring). The owner signs in and leaves the CLI (`/exit` or Ctrl+C twice). Resolves only when
+ * the token file exists; the staging folder is the caller's to move or remove.
+ */
+async function runGeminiLogin(staging:string,options:DeviceLoginOptions){
+ const env=cliEnv(staging,'gemini');
+ await new Promise<void>((resolveLogin,reject)=>{
+  let child:ReturnType<typeof spawn>;
+  try{child=spawn(GEMINI_BIN,[],{env,cwd:staging,stdio:'inherit'});}
+  catch{reject(new Refusal('GEMINI_LOGIN_FAILED',409));return;}
+  let escalate:ReturnType<typeof setTimeout>|undefined;
+  const stop=()=>{
+   try{child.kill('SIGTERM');}catch{/* already gone */}
+   escalate??=setTimeout(()=>{try{child.kill('SIGKILL');}catch{/* already gone */}},killGraceMs).unref();
+  };
+  const timer=setTimeout(stop,options.timeoutMs??loginLifetime);
+  options.signal?.addEventListener('abort',stop,{once:true});
+  const settle=()=>{clearTimeout(timer);clearTimeout(escalate);options.signal?.removeEventListener('abort',stop);};
+  child.once('error',()=>{settle();reject(new Refusal('GEMINI_LOGIN_FAILED',409));});
+  child.once('close',()=>{settle();resolveLogin();});
+ });
+ options.signal?.throwIfAborted();
+ await assertGeminiLoginSaved(staging);
+}
+
 /** Staging folders (`.login-*`) left by a login that outlived twice its lifetime (a killed process never ran its cleanup). */
 async function sweepStaleStaging(root:string,now=Date.now()){
  for(const name of await readdir(root)){
@@ -182,9 +220,12 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
  // The default profiles stay within the cap that installation.json sets for this account (its id, its label or an `@<role>`
  // mapped to either), before any login or ledger write.
  const accountId=randomUUID();
- for(const profile of ACCOUNT_ADD_ROLES[provider])assertAccountCap(config,{id:accountId,label},profile.model,'medium');
- // Claude logs in interactively and saves its own refresh token. The panel and other non-terminal callers cannot drive it.
+ const effort=ACCOUNT_ADD_EFFORT[provider];
+ for(const profile of ACCOUNT_ADD_ROLES[provider])assertAccountCap(config,{id:accountId,label},profile.model,effort);
+ if(options.adoptHome!==undefined&&provider!=='gemini')throw new Refusal('ACCOUNT_ADOPT_PROVIDER_UNSUPPORTED',400);
+ // Claude and Gemini log in interactively and save their own refresh token. The panel and other non-terminal callers cannot drive it.
  if(provider==='claude'&&!options.interactive)throw new Refusal('CLAUDE_LOGIN_TERMINAL_REQUIRED',409);
+ if(provider==='gemini'&&options.adoptHome===undefined&&!options.interactive)throw new Refusal('GEMINI_LOGIN_TERMINAL_REQUIRED',409);
  options.signal?.throwIfAborted();
  let release:(()=>void)|undefined=reserveDeviceLogin();
  let staging:string|undefined,registered:string|undefined,finished=false;
@@ -196,11 +237,24 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   await mkdir(root,{recursive:true,mode:0o700});
   await homes.checkRoot();
   await sweepStaleStaging(root);
+  // An adopted login must be a folder directly under the homes root (same file system, so the move is one rename).
+  let adoptName:string|undefined;
+  if(options.adoptHome!==undefined){
+   const source=resolve(options.adoptHome);
+   if(dirname(source)!==resolve(root))throw new Refusal('ACCOUNT_ADOPT_OUTSIDE_HOMES',400);
+   adoptName=basename(source);
+   await homes.checkAdoptable(adoptName,GEMINI_TOKEN_FILE);
+  }
   // The Claude login runs before any ledger write: a login that saves nothing leaves no account behind.
   if(provider==='claude'){
    staging=await mkdtemp(join(root,'.login-'));
    await chmod(staging,0o700);
    await runClaudeLogin(staging,options);
+  }
+  if(provider==='gemini'&&adoptName===undefined){
+   staging=await mkdtemp(join(root,'.login-'));
+   await chmod(staging,0o700);
+   await runGeminiLogin(staging,options);
   }
   await syncInstallationActivation(ledger,config.activation);
   const owner=config.project.owner,projectId=config.project.id;
@@ -210,15 +264,30 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
    await capacity.configure(owner,{programmingLimit:4,evaluationLimit:2});
   const subject=createHash('sha256').update(provider+'\0'+accountId).digest('hex');
   for(const profile of ACCOUNT_ADD_ROLES[provider])
-   await capacity.registerModel(owner,{provider,model:profile.model,efforts:['low','medium','high'],roles:[...ACCOUNT_ADD_MODEL_ROLES],source:'personal://account-add'});
+   await capacity.registerModel(owner,{provider,model:profile.model,efforts:provider==='gemini'?['high']:['low','medium','high'],roles:[...ACCOUNT_ADD_MODEL_ROLES],source:'personal://account-add'});
   registered=accountId;
   await capacity.addAccount(owner,projectId,{id:accountId,provider,label,resourceIdentity:provider+':'+subject,mode:'subscription_cli',eligibility:'documented_supported',eligibilitySource:'personal://owner',maxConcurrent:2});
   for(const profile of ACCOUNT_ADD_ROLES[provider])
-   await capacity.addProfile(owner,projectId,{id:randomUUID(),accountId,model:profile.model,effort:'medium',role:profile.role});
+   await capacity.addProfile(owner,projectId,{id:randomUUID(),accountId,model:profile.model,effort,role:profile.role});
   await capacity.observeQuota(owner,accountId,{status:'available',source:'personal://account-add',ttlSeconds:3600});
+  const login:ProviderLogin={accountId,provider,label,state:'pending'};
+  if(adoptName!==undefined){
+   await homes.adopt(owner,projectId,accountId,adoptName,GEMINI_TOKEN_FILE);
+   await assertGeminiLoginSaved(resolve(root,accountId));
+   finished=true;
+   rememberTerminal(login,'active');
+   return sessions.get(accountId)!;
+  }
   await homes.initialize(owner,projectId,accountId);
   const home=resolve(root,accountId);
-  const login:ProviderLogin={accountId,provider,label,state:'pending'};
+  if(staging&&provider==='gemini'){
+   // agy keeps its state in two folders of HOME; both move (rename) into the account home.
+   for(const name of ['.gemini','.config'])if(await lstat(join(staging,name)).then(info=>info.isDirectory()&&!info.isSymbolicLink(),()=>false))await rename(join(staging,name),join(home,name));
+   await assertGeminiLoginSaved(home);
+   finished=true;
+   rememberTerminal(login,'active');
+   return sessions.get(accountId)!;
+  }
   if(staging){
    const target=join(home,'.credentials.json');
    await rename(join(staging,'.credentials.json'),target);

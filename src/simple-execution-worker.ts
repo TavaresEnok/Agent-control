@@ -15,19 +15,23 @@ import {addSimpleWorktree,removeSimpleWorktree,sharedSimpleWorktree,worktreeGit}
 import {claudeLimitFromText} from './quota-exhaustion.ts';
 import {providerFailureCode} from './exam-login.ts';
 import {CLAUDE_NO_AUTO_MEMORY_ENV} from './claude-hardening.ts';
+import {assertFreshGeminiSession,GEMINI_BIN,geminiCliArgs,readGeminiOutput} from './gemini-cli.ts';
 
-export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok';model:string;effort:string};
+export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok'|'gemini';model:string;effort:string};
 
 /** Every CLI run is a new conversation that is never saved: no resume, continue or fixed session id, so a reviewer on the
  * programmer's provider and account still cannot read or extend the programmer's conversation. Refuses otherwise. */
 export function assertFreshCliSession(provider:HostJob['provider'],args:readonly string[]){
+ if(provider==='gemini'){assertFreshGeminiSession(args);return;}
  const flags=provider==='grok'?args.slice(0,-1):args;
  const reused=['--resume','-r','--continue','--session-id','--fork-session','--last','resume',...(provider==='claude'?['-c']:[])].some(flag=>flags.includes(flag));
  const fresh=provider==='claude'?args.includes('--no-session-persistence'):provider==='codex'?args[0]==='exec'&&args.includes('--ephemeral'):true;
  if(reused||!fresh)throw new Refusal('REVIEW_SESSION_NOT_FRESH');
 }
 
-/** Same account home for every role: auto-memory stays off so no note of one run reaches the next. */
+/** Same account home for every role: auto-memory stays off so no note of one run reaches the next. agy keeps its login and
+ * state under HOME (`.gemini/`, `.config/antigravity/`); with no D-Bus session bus in this environment it uses the token file,
+ * never a keyring, and the programmer's token refresh lands in the real account home. */
 export function simpleCliEnv(home:string,scratch:string){
  return {HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',CLAUDE_CONFIG_DIR:home,CODEX_HOME:join(home,'.codex'),TMPDIR:scratch,...CLAUDE_NO_AUTO_MEMORY_ENV};
 }
@@ -43,6 +47,8 @@ export function simpleCliArgs(job:HostJob,cwd:string,task:string){
    ...(input.outputSchema?['--json-schema',JSON.stringify(input.outputSchema)]:[])];
  }else if(provider==='codex'){
   args=['exec','--ephemeral','--model',model,'-c','model_reasoning_effort='+JSON.stringify(effort),'--sandbox',writer?'workspace-write':'read-only','--json','-'];
+ }else if(provider==='gemini'){
+  args=geminiCliArgs({writer,model,effort,task,...(input.outputSchema?{outputSchema:input.outputSchema}:{})});
  }else{
   args=['--model',model,'--reasoning-effort',effort,'--cwd',cwd,'--no-subagents','--disable-web-search',
    ...(writer?['--no-plan','--always-approve']:['--permission-mode','plan',...(input.moduleExam?['--tools','']:[])]),'--output-format','plain','-p',task];
@@ -56,17 +62,25 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  const writer=input.role==='programmer';
  const env=simpleCliEnv(home,scratch);
  const args=simpleCliArgs(job,cwd,task);
+ let geminiReply:{out:string;err:string;code:number}|undefined;
  const stdout=await new Promise<string>((done,fail)=>{
   const wrapper=fileURLToPath(new URL('../scripts/personal-readonly-cli.py',import.meta.url));
-  const child=execFile(writer?provider:'/usr/bin/python3',writer?args:['-I','-S',wrapper,provider,...args],{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
+  const bin=provider==='gemini'?GEMINI_BIN:provider;
+  const child=execFile(writer?bin:'/usr/bin/python3',writer?args:['-I','-S',wrapper,bin,...args],{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
+   // agy reports its own failures in the JSON reply on stdout; it is read below.
+   if(provider==='gemini'){geminiReply={out,err,code:error?(typeof error.code==='number'?error.code:1):0};done(out);return;}
    if(error){const limit=claudeLimitFromText([err,out]);fail(new Refusal(limit?.failureCode??providerFailureCode(err)??'EXECUTION_NATIVE_FAILED'));}
    else done(out);
   });
-  child.stdin?.on('error',()=>{});child.stdin?.end(provider==='grok'?'':task);
+  child.stdin?.on('error',()=>{});child.stdin?.end(provider==='grok'||provider==='gemini'?'':task);
  });
  let output=stdout.trim(),tokens:null|number=null;
  let usageCounters=null;
- if(provider==='claude'){
+ if(provider==='gemini'){
+  const reply=geminiReply!;
+  const read=readGeminiOutput(reply.out,reply.err,reply.code,Boolean(input.outputSchema)&&!writer);
+  output=read.output;tokens=read.tokensUsed;usageCounters=read.counters;
+ }else if(provider==='claude'){
   const reply=JSON.parse(output);
   if(reply.is_error)throw new Refusal(claudeLimitFromText([String(reply.result)])?.failureCode??'EXECUTION_NATIVE_FAILED');
   output=reply.structured_output===undefined?String(reply.result??''):JSON.stringify(reply.structured_output);

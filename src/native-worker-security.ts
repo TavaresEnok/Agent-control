@@ -5,6 +5,7 @@ import {createHash,createPublicKey,verify,createHmac,timingSafeEqual} from 'node
 import {z} from 'zod';
 import {canonical,digest,Refusal} from './contracts.ts';
 import {grokAccessExpiresAt} from './exam-login.ts';
+import {GEMINI_TOKEN_FILE} from './gemini-cli.ts';
 
 /** Fixed-path workers use these helpers after admission by their supervisor. */
 export function initializeNativeWorkerEnvironment(proxyUrl?:'http://provider-egress:8080'){
@@ -36,12 +37,19 @@ export async function readSignedWorkerLaunch<S extends z.ZodType>(schema:S,domai
  }finally{bytes.fill(0);}
 }
 /** Personal homes keep the credential file that account-add copied. The same walk is used by the worker so the snapshot tag matches. */
-export async function readMountedCredentialSecrets(provider:'codex'|'claude'|'grok',accountRoot='/account'){
- const path=provider==='grok'?join(accountRoot,'.grok','auth.json'):provider==='claude'?join(accountRoot,'.credentials.json'):join(accountRoot,'.codex','auth.json');
- const bytes=await readPrivateWorkerFile(path,65536);
+export async function readMountedCredentialSecrets(provider:'codex'|'claude'|'grok'|'gemini',accountRoot='/account'){
+ const path=provider==='gemini'?join(accountRoot,GEMINI_TOKEN_FILE):provider==='grok'?join(accountRoot,'.grok','auth.json'):provider==='claude'?join(accountRoot,'.credentials.json'):join(accountRoot,'.codex','auth.json');
+ let bytes:Buffer;
+ // A Gemini account without its agy login is a login problem: the reserve chain treats it as such.
+ try{bytes=await readPrivateWorkerFile(path,65536);}
+ catch(error){if(provider==='gemini'&&(error as NodeJS.ErrnoException).code==='ENOENT')throw new Refusal('PROVIDER_AUTH_FAILED');throw error;}
  try{
   const strings=(value:unknown):string[]=>typeof value==='string'?[value]:Array.isArray(value)?value.flatMap(strings):value&&typeof value==='object'?Object.values(value).flatMap(strings):[];
-  return strings(JSON.parse(bytes.toString('utf8'))).filter(value=>value.length>8);
+  const text=bytes.toString('utf8');
+  if(provider!=='gemini')return strings(JSON.parse(text)).filter(value=>value.length>8);
+  // The agy token file is read only to redact its values; a format other than JSON still yields its long token-like runs.
+  let parsed:unknown;try{parsed=JSON.parse(text);}catch{parsed=undefined;}
+  return (parsed===undefined?text.match(/[A-Za-z0-9._~+/=-]{20,}/g)??[]:strings(parsed)).filter(value=>value.length>8);
  }finally{bytes.fill(0);}
 }
 /** The Grok CLI login (`.grok/auth.json`) read once with the private-file checks: a copy of its bytes, their digest,

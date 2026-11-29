@@ -131,7 +131,9 @@ export type SkippedExamSeat = {provider: string; model: string; account: string;
 export type ResolvedExamTeam = {module: ExamTeamModule; examiner: ResolvedExamSeat[]; confirmer: ResolvedExamSeat[];
   skipped: SkippedExamSeat[]; concurrency: number};
 
-/** Resolves one chain to accounts. Gemini is inert until its runner exists; an unmapped role, a missing, disabled or
+/** Resolves one chain to accounts. A Gemini seat is always skipped (EXAM_TEAM_GEMINI_UNSUPPORTED): agy has no tool-less mode,
+ * defaults to auto-approval in headless runs and must write its state and refresh its token in HOME, so it cannot run with the
+ * read-only, never-copied login the module exams require (docs/MODULOS-DE-VERIFICACAO.md). An unmapped role, a missing, disabled or
  * ambiguous account, an account of another provider and a seat above the account cap are skipped with their reason. */
 export function resolveExamChain(chain: readonly ExamTeamSeat[], settings: ExamTeamSettings | undefined,
   accounts: readonly ExamTeamAccount[]): {seats: ResolvedExamSeat[]; skipped: SkippedExamSeat[]} {

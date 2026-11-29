@@ -2,8 +2,8 @@ import {z} from 'zod';
 import {Refusal} from './contracts.ts';
 import type {Effort} from './effort.ts';
 
-/** Model id of the Gemini entries until the package that adds the provider confirms it. */
-export const GEMINI_MODEL='gemini-neon';
+/** Gemini 4 Neon as `agy --model` names it (agy 1.5.19; the effort goes in `--effort`, so no `-high` suffix). */
+export const GEMINI_MODEL='gemini-4-neon';
 /** Names a combo slot may use as `@<name>`. Each installation maps them to one of its own accounts. */
 export const ACCOUNT_ROLE_NAMES=['reserva','claude','codex','gemini'] as const;
 export type AccountRoleName=typeof ACCOUNT_ROLE_NAMES[number];

@@ -69,8 +69,10 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
   // A host reconciliation takes its own grant lock.
   const prior=(await this.ledger.pool.query('SELECT launch_digest FROM ac_native_execution_jobs WHERE id=$1',[input.jobId])).rows[0];
   if(prior)return this.reconcile(principal,authority,input);
+  const workflow=!this.config.simple||input.designPurpose?undefined:(await this.ledger.pool.query("SELECT command->'payload'->>'workflow' workflow FROM ac_intents WHERE id=$1",[input.intentId])).rows[0]?.workflow;
+  // The worker images carry no agy and the container path has no Gemini adapter: Gemini runs only as a host job.
+  if(this.config.provider==='gemini'&&(!this.config.simple||input.designPurpose||input.moduleExam||workflow==='design-readonly-v1'))throw new Refusal('GEMINI_SIMPLE_ISOLATION_REQUIRED');
   if(!this.config.simple||input.designPurpose)return super.start(principal,authority,input,signal);
-  const workflow=(await this.ledger.pool.query("SELECT command->'payload'->>'workflow' workflow FROM ac_intents WHERE id=$1",[input.intentId])).rows[0]?.workflow;
   if(workflow==='design-readonly-v1')return super.start(principal,authority,input,signal);
   const launched=await withGrantLaunchLock(this.ledger,input.grantId,async()=>{
    const concurrent=await this.hostRow(input.jobId);
