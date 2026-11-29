@@ -169,8 +169,9 @@ export type ModuleExamInput = {
   /** Journal of this module at this commit (src/security-exam-journal.ts). A file judged before with the same code (sha256)
    * and checklist is not paid again; every accepted answer is recorded as it arrives. `record` returns a refusal text. */
   journal?: {
-    lookup(file: string, sha256: string): {response: unknown; seat: ModuleExamSeat; sessionId: string | null} | undefined;
-    record(entry: {file: string; sha256: string; complete: boolean; response: unknown; seat: ModuleExamSeat; sessionId: string | null}): Promise<string | undefined>;
+    lookup(file: string, sha256: string, promptDigest: string): {response: unknown; seat: ModuleExamSeat; sessionId: string | null} | undefined;
+    record(entry: {file: string; sha256: string; promptDigest: string; complete: boolean; response: unknown; seat: ModuleExamSeat;
+      sessionId: string | null}): Promise<string | undefined>;
   };
 };
 export type ModuleExamProgress = {phase: 'exame' | 'confirmacao'; judged: number; total: number; modelCalls: number;
@@ -523,7 +524,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       p.found = found;
       // Kept as soon as it is accepted: a run that stops later does not pay for this file again.
       if (input.journal && !fromJournal) {
-        journalWrites.push(input.journal.record({file: p.file.file, sha256: p.sourceDigest, complete: p.complete, response: data, seat,
+        journalWrites.push(input.journal.record({file: p.file.file, sha256: p.sourceDigest, promptDigest: p.promptDigest, complete: p.complete, response: data, seat,
           sessionId: sessionId ?? null}).then(refused => { if (refused) notes.add(refused); }, () => undefined /* the journal never stops the exam */));
       }
     };
@@ -702,12 +703,13 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       verificationQuestions: p.prompt.verificationQuestions}).length / 4);
     const fileCost = (p: Prepared) => Math.ceil((p.code.length
       + JSON.stringify({...p.prompt, instruction: undefined, checklist: undefined, verificationQuestions: undefined}).length) / 4);
-    // A file judged at this commit with the same code and checklist comes from the journal. A high finding always goes
+    // A file judged at this commit with the same code and the same request (checklist text, questions, tool evidence, routes)
+    // comes from the journal. A high finding always goes
     // through a live examiner session again, as in module 1.
     const toExamine: Prepared[] = [];
     let reused = 0;
     for (const p of prepared) {
-      const saved = input.journal?.lookup(p.file.file, p.sourceDigest);
+      const saved = input.journal?.lookup(p.file.file, p.sourceDigest, p.promptDigest);
       const data = saved ? examResponseOf(saved.response) : null;
       if (saved && data?.success && data.data.filesRead[0] === p.file.file && data.data.checklist[0] === input.module
         && !data.data.findings.some(finding => finding.severity === 'alta')) {

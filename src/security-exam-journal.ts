@@ -173,7 +173,9 @@ export type ImportedExamJob = {
 /**
  * Journal of the exams of modules 2 to 9, in the same pattern: one file per project, module and commit, one entry per judged
  * file as soon as its answer is accepted. The next run of the same module at the same commit reuses a file only when its code
- * has the same sha256 and the checklist is the same; the answer is checked again against the exam schema before it counts.
+ * has the same sha256, the whole request (checklist text, questions, tool evidence, routes: its promptDigest) is the same and
+ * the checklist is the same; the answer is checked again against the exam schema before it counts. A line without
+ * promptDigest (older format) is never reused.
  */
 export const ModuleJournalExam = z.object({
   kind: z.literal('exame-modulo'),
@@ -184,6 +186,8 @@ export const ModuleJournalExam = z.object({
   /** sha256 of the code the examiner saw (the module exam's sourceDigest). */
   sha256: Hex64,
   complete: z.boolean(),
+  /** Digest of the rest of the request the examiner saw (module exam's promptDigest). */
+  promptDigest: Hex64,
   checklist: z.array(z.string().min(1).max(80)).min(1).max(80),
   /** The accepted answer for this file, validated again by the module exam before reuse. */
   response: z.record(z.string(), z.unknown()),
@@ -239,11 +243,13 @@ export async function appendModuleJournal(journal: ModuleExamJournal, entry: Mod
   return true;
 }
 
-/** The latest journaled judgment of `file` with this code hash and this checklist. */
-export function moduleJournaledJudgment(journal: ModuleExamJournal, file: string, sha256: string, checklist: readonly string[]): ModuleJournalExam | undefined {
+/** The latest journaled judgment of `file` with this code hash, this request digest and this checklist. */
+export function moduleJournaledJudgment(journal: ModuleExamJournal, file: string, sha256: string, promptDigest: string,
+  checklist: readonly string[]): ModuleJournalExam | undefined {
   for (let index = journal.exams.length - 1; index >= 0; index -= 1) {
     const entry = journal.exams[index]!;
-    if (entry.file === file && entry.sha256 === sha256 && checklist.every(id => entry.checklist.includes(id))) return entry;
+    if (entry.file === file && entry.sha256 === sha256 && entry.promptDigest === promptDigest
+      && checklist.every(id => entry.checklist.includes(id))) return entry;
   }
   return undefined;
 }

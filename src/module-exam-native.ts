@@ -818,14 +818,14 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
     const journal = input.journalPath && input.commit ? await loadModuleJournal(input.journalPath, module, input.commit) : null;
     const seatOf = (seat: ModuleExamSeat) => ({provider: seat.provider, model: seat.model, accountId: seat.accountId, profileId: seat.profileId, grantId: seat.grantId});
     const journalAdapter: ModuleExamInput['journal'] = journal ? {
-      lookup(file, sha256) {
-        const entry = moduleJournaledJudgment(journal, file, sha256, [module]);
+      lookup(file, sha256, promptDigest) {
+        const entry = moduleJournaledJudgment(journal, file, sha256, promptDigest, [module]);
         return entry ? {response: entry.response, seat: seatOf(entry.seat), sessionId: entry.sessionId} : undefined;
       },
       async record(entry) {
         let refused: string | undefined;
         await appendModuleJournal(journal, {kind: 'exame-modulo', schemaVersion: 1, commit: journal.commit, module, file: entry.file,
-          sha256: entry.sha256, complete: entry.complete, checklist: [module], response: entry.response as Record<string, unknown>,
+          sha256: entry.sha256, promptDigest: entry.promptDigest, complete: entry.complete, checklist: [module], response: entry.response as Record<string, unknown>,
           seat: seatOf(entry.seat), sessionId: entry.sessionId}, text => { refused = text; input.onJournalRefused?.(text); });
         return refused;
       },

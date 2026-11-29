@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdir, mkdtemp, rm, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Refusal} from '../src/contracts.ts';
 import {findModuleExamRoutes, mapModuleSnapshot, moduleExamRouteMatcher} from '../src/module-exam-map.ts';
@@ -830,14 +830,14 @@ test('diário do módulo: arquivo julgado no mesmo commit e com o mesmo código 
   const adapter = async (): Promise<NonNullable<ModuleExamInput['journal']>> => {
     const journal = await loadModuleJournal(path, 'qa', commit);
     return {
-      lookup(file, sha256) {
-        const entry = moduleJournaledJudgment(journal, file, sha256, ['qa']);
+      lookup(file, sha256, promptDigest) {
+        const entry = moduleJournaledJudgment(journal, file, sha256, promptDigest, ['qa']);
         return entry ? {response: entry.response, seat: entry.seat, sessionId: entry.sessionId} : undefined;
       },
       async record(entry) {
         let refused: string | undefined;
         await appendModuleJournal(journal, {kind: 'exame-modulo', schemaVersion: 1, commit, module: 'qa', file: entry.file, sha256: entry.sha256,
-          complete: entry.complete, checklist: ['qa'], response: entry.response as Record<string, unknown>, seat: entry.seat, sessionId: entry.sessionId},
+          promptDigest: entry.promptDigest, complete: entry.complete, checklist: ['qa'], response: entry.response as Record<string, unknown>, seat: entry.seat, sessionId: entry.sessionId},
           text => { refused = text; });
         return refused;
       },
@@ -849,9 +849,9 @@ test('diário do módulo: arquivo julgado no mesmo commit e com o mesmo código 
     const line = task.file === 'src/b.ts' ? [{line: 1, snippet: 'export', hypothesis: 'É exportado?', title: 'Achado b', severity}] : [];
     return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: line});
   };
-  const run = async (code: string, worker: (call: {task: string}) => Promise<string>) => {
+  const run = async (code: string, worker: (call: {task: string}) => Promise<string>, findings: Parameters<typeof examineFunctionalModule>[0]['findings'] = []) => {
     const asked: string[] = [];
-    const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), map: files(code), findings: [], commit, scope: false,
+    const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), map: files(code), findings, commit, scope: false,
       mapEnabled: false, journal: await adapter(), reserve: async () => examiner, release: async () => {},
       worker: {run: async call => { asked.push(JSON.parse(call.task).file); return worker(call); }}});
     return {result, asked};
@@ -870,5 +870,14 @@ test('diário do módulo: arquivo julgado no mesmo commit e com o mesmo código 
     // Achado alto gravado: o arquivo passa de novo por uma sessão viva.
     const high = await run('export const b = 3;\n', answer('media'));
     assert.deepEqual(high.asked, ['src/b.ts']);
+    assert.deepEqual((await run('export const b = 3;\n', answer('media'))).asked, [], 'mesmo código e mesmo pedido: diário');
+    // Mesmo código com outro pedido (evidência nova de ferramenta, como após uma base nova): o arquivo volta ao examinador.
+    const evidence = await run('export const b = 3;\n', answer('media'), [{...qaStaticFinding('src/b.ts', 1, 'export const b = 3;'), evidence: 'export const b = 3;'}]);
+    assert.ok(evidence.asked.includes('src/b.ts'));
+    assert.ok(!evidence.asked.includes('src/a.ts'));
+    // Linha do formato antigo, sem promptDigest: nunca é reaproveitada.
+    const lines = (await readFile(path, 'utf8')).split('\n').filter(Boolean).map(line => { const {promptDigest: _, ...rest} = JSON.parse(line); return JSON.stringify(rest); });
+    await writeFile(path, lines.join('\n') + '\n');
+    assert.deepEqual((await run('export const b = 3;\n', answer('media'))).asked.sort(), ['src/a.ts', 'src/b.ts']);
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
