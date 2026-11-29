@@ -3,12 +3,17 @@ import type pg from 'pg';
 import { digest,Refusal } from './contracts.ts';
 import type { Ledger } from './ledger.ts';
 import { protectedGatePathsSchema } from './quality-gate-paths.ts';
+/** A repository-relative directory: no leading `/`, no `..`, no empty segment. */
+const RootPath=z.string().min(1).max(240).refine(path=>!path.startsWith('/')&&!path.includes('\\')&&!/[\x00-\x1f]/.test(path)&&path.replace(/\/+$/,'').split('/').every(part=>part&&part!=='.'&&part!=='..'),'ROOT_PATH_INVALID');
 export const QualityPolicy=z.object({schemaVersion:z.literal(1),requiredReviews:z.number().int().min(1).max(3),
  allowLowRiskQaWaiver:z.boolean(),requireJudge:z.boolean().optional(),requireSpecialistBeforeImplementation:z.boolean().optional(),
  specialistVerifierDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),qaVerifierDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),verifierDigest:z.string().regex(/^[a-f0-9]{64}$/).optional(),requireHumanIntegration:z.boolean().default(true),
  protectedGatePaths:protectedGatePathsSchema,
  /** QA evidence gate (src/qa-evidence.ts). Absent means on; false turns it off for this project. */
- qaEvidenceGate:z.boolean().optional()}).strict();
+ qaEvidenceGate:z.boolean().optional(),
+ /** The project's own front-end and backend directories (planning.ts frontEndPath). Absent: any `web` or `template(s)` directory
+  * counts as front-end. A backend root is never front-end, so a Go `internal/web` or an e-mail `templates/` can be excluded. */
+ frontEndRoots:z.array(RootPath).max(32).optional(),backendRoots:z.array(RootPath).max(32).optional()}).strict();
 export class QualityPolicies{
  constructor(readonly ledger:Ledger,private readonly client?:pg.PoolClient){}
  private tx<T>(fn:(c:pg.PoolClient)=>Promise<T>){return this.client?fn(this.client):this.ledger.tx(fn);}

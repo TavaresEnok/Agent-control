@@ -131,7 +131,7 @@ export async function teamMessage(job:Job,options:TeamFeedOptions):Promise<TeamM
   const said=result?.output?clip(result.output,900):'';
   return {id,text:ok
    ?`${name} terminou.${said?'\n«'+said+'»':''}${artifact?.commit?`\nCommit ${String(artifact.commit).slice(0,7)}${files?' — arquivos: '+files:''}.`:''}`
-   :`${name} falhou${result?.failureCode?' ('+result.failureCode+')':''}.${said?'\n«'+said+'»':''}`};
+   :`${name} falhou${result?.failureCode?' ('+result.failureCode+')':''}.${personalFailureText(result?.failureCode)?' '+personalFailureText(result?.failureCode):''}${said?'\n«'+said+'»':''}`};
  }
  let verdict:{verdict?:string;findings?:{severity:string;summary:string}[]}|null=null;
  try{verdict=result?.output?JSON.parse(result.output):null;}catch{/* unparsable output reads as no verdict, reported below */}

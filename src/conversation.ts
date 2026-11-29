@@ -9,7 +9,8 @@ import type { CezarRuntime } from './cezar.ts';
 import type { SemanticPlanning } from './semantic-planning.ts';
 import { managerPlanPublishedSchema } from '../upstream/cezar/packages/contract/src/agent-control-plans.ts';
 import {Notifications,NotificationPolicy,nativeImagesRemovedNotice,notificationReason,notificationStatus} from './notifications.ts';
-import {classifyPersonalText,personalComboRefusal,personalComboRequest,personalControlWord,personalProgressLabel} from './personal-conversation.ts';
+import {classifyPersonalText,personalComboRefusal,personalComboRequest,personalControlWord,personalFailureText,personalProgressLabel} from './personal-conversation.ts';
+import {frontEndPlanNotes,frontEndScopeFor,storedPlanFrontEndRefusal} from './planning.ts';
 import {applyPersonalCombo,describeAppliedCombo} from './personal-combos.ts';
 import {ComboAccountRefusal} from './account-roles.ts';
 import {isRepeatablePersonalNotice,recentPersonalNotices,suppressRepeatedPersonalNotice} from './personal-notice.ts';
@@ -235,8 +236,13 @@ export class ConversationEndpoint {
     let outline='';
     if(this.options.personalConversation){
      const saved=(await this.ledger.pool.query('SELECT snapshot FROM ac_manager_plans WHERE context_id=$1 AND revision=$2',[intent.context_id,result.revision])).rows[0];
-     const tasks=z.array(z.object({id:z.string(),writePaths:z.array(z.string()).default([]),dependsOn:z.array(z.string()).default([])}).passthrough()).safeParse(saved?.snapshot?.tasks);
-     if(tasks.success)outline='\n'+tasks.data.slice(0,30).map((task,index)=>`${index+1}. ${task.id}: ${task.writePaths.join(', ')||'sem arquivos declarados'}${task.dependsOn.length?' (depois de '+task.dependsOn.join(', ')+')':''}`).join('\n')+'\n';
+     const tasks=z.array(z.object({id:z.string(),writePaths:z.array(z.string()).default([]),dependsOn:z.array(z.string()).default([]),level:z.string().optional()}).passthrough()).safeParse(saved?.snapshot?.tasks);
+     if(tasks.success){
+      outline='\n'+tasks.data.slice(0,30).map((task,index)=>`${index+1}. ${task.id}: ${task.writePaths.join(', ')||'sem arquivos declarados'}${task.dependsOn.length?' (depois de '+task.dependsOn.join(', ')+')':''}`).join('\n')+'\n';
+      // The owner approves knowing which tasks go to the delicate programmer because they touch front-end.
+      const notes=frontEndPlanNotes({tasks:tasks.data},await frontEndScopeFor(this.ledger.pool,intent.context_id,payload.qualityRevision));
+      if(notes.length)outline+=notes.join('\n')+'\n';
+     }
     }
     const proposalText=`Proposta de plano ${result.revision}.${outline} Responda aprovar para iniciar ou descartar para ignorar.`;
     const message={role:'agent',content:{type:'output',data:{type:'assistant',uuid:localId,
@@ -347,20 +353,24 @@ export class ConversationEndpoint {
   }
   /** Creates the execution of an approved proposal. The intent id comes from the decision, so a retry, a recovery
    * after a crash and a concurrent attempt all land on the same single intent. */
-  private async startDecidedProposal(decision:ProposalDecision){
-   if(decision.decision!=='approved'||!decision.intentId)return;
+  private async startDecidedProposal(decision:ProposalDecision):Promise<boolean>{
+   if(decision.decision!=='approved'||!decision.intentId)return true;
    const intentId=decision.intentId;
    if(intentId!==proposalStartIntentId(decision.contextId,decision.revision))throw new Refusal('PROPOSAL_DECISION_INVALID');
    const exists=async()=>Boolean((await this.ledger.pool.query('SELECT 1 FROM ac_intents WHERE id=$1',[intentId])).rowCount);
-   if(await exists())return;
+   if(await exists())return true;
+   // A proposal stored before the front-end rule (or before the combo lost its delicate tier) is not started: the owner is told why.
+   const frontEnd=await storedPlanFrontEndRefusal(this.ledger.pool,decision.contextId,decision.revision);
+   if(frontEnd){await this.say('proposal-frontend-'+decision.revision,'A proposta '+decision.revision+' não pode começar. '+(personalFailureText(frontEnd)??frontEnd));return false;}
    const context=(await this.ledger.pool.query('SELECT policy_revision FROM ac_contexts WHERE id=$1',[decision.contextId])).rows[0];
    try{
     await this.ledger.accept(this.options.principal,{schemaVersion:1,contextId:decision.contextId,intentId,deliveryAttemptId:stableId('proposal-start-delivery\0'+intentId),policyRevision:context.policy_revision,action:'plan.start',payload:{workflow:'managed-synthetic-v1',messageRef:'approved:'+decision.digest.slice(0,32),proposalRevision:decision.revision,proposalDigest:decision.digest,native:true}},this.options.authority,CONVERSATION_CHANNEL);
    }catch(error){
     // A concurrent starter (or one that lost its answer) already created it, possibly under another policy revision.
-    if(error instanceof Refusal&&error.code==='INTENT_PAYLOAD_CONFLICT'&&await exists())return;
+    if(error instanceof Refusal&&error.code==='INTENT_PAYLOAD_CONFLICT'&&await exists())return true;
     throw error;
    }
+   return true;
   }
   /** Starts every approved proposal that has no execution yet: auto-approvals interrupted after the publication
    * commit, approvals that lost their answer, and approvals refused while the context was paused. One approval that
@@ -371,8 +381,8 @@ export class ConversationEndpoint {
    for(const decision of await unstartedProposals(this.ledger.pool,this.options.authority.contextId)){
     if(onlyRevision!==undefined&&decision.revision!==onlyRevision)continue;
     try{
-     await this.startDecidedProposal(decision);
-     if(decision.source==='manual')await this.say('approve-'+decision.revision,'Proposta '+decision.revision+' aprovada. A execução começou.');
+     const started=await this.startDecidedProposal(decision);
+     if(started&&decision.source==='manual')await this.say('approve-'+decision.revision,'Proposta '+decision.revision+' aprovada. A execução começou.');
     }catch(error){failure??=error;}
    }
    if(failure!==undefined)throw failure;
@@ -396,7 +406,7 @@ export class ConversationEndpoint {
     await this.say('proposal-decided-'+randomUUID(),'A proposta '+result.revision+' já foi decidida. Não há proposta pendente.');return;
    }
    if(!approve){await this.say('discard-'+result.revision,'Proposta '+result.revision+' descartada.');return;}
-   await this.startDecidedProposal(outcome.decision);
+   if(!await this.startDecidedProposal(outcome.decision))return;
    await this.say('approve-'+result.revision,'Proposta '+result.revision+' aprovada. A execução começou.');
   }
   async tick() {
@@ -434,9 +444,9 @@ export class ConversationEndpoint {
         if(!['done','failed','canceled','cancelled'].includes(intent.state))try{await this.processSemanticProposal(intent);}catch(error){
           if(workflowRuntimeParkingReason(error)){await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.id,source:'manager',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
           if(error instanceof Refusal&&['CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED','HUMAN_PAUSED','ADMISSION_CLOSED','PROVIDER_USAGE_LIMIT'].includes(error.code)){capacityWait??=error;continue;}
-          if(error instanceof Refusal&&['PLANNING_EXECUTOR_FAILED','PLANNING_OUTPUT_REJECTED','NATIVE_IMAGE_MISSING','DOCKER_CREATE_REFUSED'].includes(error.code)){
+          if(error instanceof Refusal&&['PLANNING_EXECUTOR_FAILED','PLANNING_OUTPUT_REJECTED','NATIVE_IMAGE_MISSING','DOCKER_CREATE_REFUSED','PLAN_DELICATE_TIER_REQUIRED','PLAN_FRONTEND_REQUIRES_DELICATE'].includes(error.code)){
             const localId=(error.code==='NATIVE_IMAGE_MISSING'?'images-missing-':'proposal-failed-')+intent.id;
-            const text=error.code==='NATIVE_IMAGE_MISSING'?nativeImagesRemovedNotice:'A geração da proposta falhou. Consulte o diagnóstico desta conversa antes de continuar.';
+            const text=error.code==='NATIVE_IMAGE_MISSING'?nativeImagesRemovedNotice:personalFailureText(error.code)??'A geração da proposta falhou. Consulte o diagnóstico desta conversa antes de continuar.';
             const message={role:'agent',content:{type:'output',data:{type:'assistant',uuid:localId,message:{role:'assistant',content:[{type:'text',text}]}}},meta:{sentFrom:'cli',agentControl:{schemaVersion:1,kind:'proposal-failed'}}};
             await this.ledger.tx(async c=>{
               await this.ledger.authorize(c,this.options.principal,intent.context_id);await this.ledger.fence(c,this.options.authority,true);await this.ledger.assertIntentActive(c,intent.context_id,intent.id);

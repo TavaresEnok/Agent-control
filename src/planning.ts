@@ -13,12 +13,82 @@ export {managerPlanListSchema,managerPlanComparisonSchema};
 /** basic: documentação, texto, configuração simples e mudança de poucas linhas. delicate: tarefa difícil ou delicada e todo
  * front-end. standard: o resto. Omit means standard. */
 export const TaskLevel=z.enum(['basic','standard','delicate']);
-export const TASK_LEVEL_PROMPT='Cada tarefa pode trazer level "basic", "standard" ou "delicate". Sem level, vale standard. "basic" é documentação, texto, configuração simples e mudança de poucas linhas; "delicate" é tarefa difícil ou delicada (segurança, banco, migração, concorrência, arquitetura) e toda tarefa que escreve front-end (web/, .tsx, .jsx, .vue, .svelte, .css, .scss, .html, templates/); "standard" é o resto. Uma tarefa com front-end em writePaths sem level "delicate" é recusada.';
+export const TASK_LEVEL_PROMPT='Cada tarefa pode trazer level "basic", "standard" ou "delicate". Sem level, vale standard. "basic" é documentação, texto, configuração simples e mudança de poucas linhas; "delicate" é tarefa difícil ou delicada (segurança, banco, migração, concorrência, arquitetura) e toda tarefa que escreve front-end (web/, templates/, .tsx, .jsx, .vue, .svelte, .astro, .css, .scss, .styl, .html, .mdx, .hbs, .ejs, .pug, .erb, .jinja, .blade.php, .svg); "standard" é o resto. Uma tarefa com front-end em writePaths recebe level "delicate"; uma tarefa de outro nível que mude arquivo de front-end é recusada depois do trabalho.';
 export type ManagerTask=ContractTask&{level?:'basic'|'standard'|'delicate'};
-/** Front-end write path: a `web` directory anywhere, a `templates`/`template` directory, or a screen/style/markup file. */
-export function frontEndPath(path:string){
- const value=path.replace(/^\.\//,'');
- return /(^|\/)(web|templates?)(\/|$)/.test(value)||/\.(tsx|jsx|vue|svelte|css|scss|sass|less|html?)$/i.test(value);
+/** A project's own front-end and backend roots (quality policy `frontEndRoots`/`backendRoots`). Absent: the generic rule. */
+export type FrontEndScope={frontEndRoots?:readonly string[];backendRoots?:readonly string[]};
+const FRONT_END_FILE=/\.(tsx|jsx|vue|svelte|astro|css|scss|sass|less|styl|html?|mdx|hbs|ejs|pug|erb|jinja|j2|svg)$|\.blade\.php$/i;
+const clean=(path:string)=>path.replace(/^\.\//,'').replace(/\/+$/,'');
+const under=(path:string,root:string)=>path===root||path.startsWith(root+'/');
+/** Front-end file or directory. Under a declared backend root: never. A screen, style, markup or template file: always.
+ * Under a declared front-end root: yes. Only when the project declared no roots, any `web` or `template(s)` directory too
+ * (case-insensitive). */
+export function frontEndPath(path:string,scope:FrontEndScope={}){
+ const value=clean(path);
+ if(scope.backendRoots?.some(root=>under(value,clean(root))))return false;
+ if(FRONT_END_FILE.test(value))return true;
+ if(scope.frontEndRoots?.length)return scope.frontEndRoots.some(root=>under(value,clean(root)));
+ if(scope.backendRoots?.length)return false;
+ return /(^|\/)(web|templates?)(\/|$)/i.test(value);
+}
+/** A write path is a prefix. It reaches front-end when it is front-end itself or contains a declared front-end root.
+ * A broad prefix (`src`) with no declared roots is caught after the work by the changed files (FRONTEND_CHANGE_REQUIRES_DELICATE). */
+export function writePathReachesFrontEnd(path:string,scope:FrontEndScope={}){
+ const value=clean(path);
+ return frontEndPath(value,scope)||Boolean(scope.frontEndRoots?.some(root=>under(clean(root),value)));
+}
+export function frontEndScopeOf(policy:{frontEndRoots?:readonly string[];backendRoots?:readonly string[]}|undefined):FrontEndScope{
+ return {...(policy?.frontEndRoots?{frontEndRoots:policy.frontEndRoots}:{}),...(policy?.backendRoots?{backendRoots:policy.backendRoots}:{})};
+}
+/** Sets level delicate on every task whose write paths reach front-end: the only level it may have. Returns the ids it changed. */
+export function assignFrontEndLevels(plan:ManagerPlan,scope:FrontEndScope):{plan:ManagerPlan;raised:string[]}{
+ const raised:string[]=[];
+ const tasks=plan.tasks.map(task=>{
+  if(task.level==='delicate'||!task.writePaths.some(path=>writePathReachesFrontEnd(path,scope)))return task;
+  raised.push(task.id);return {...task,level:'delicate' as const};
+ });
+ return {plan:raised.length?{...plan,tasks}:plan,raised};
+}
+type Db={query:(text:string,values?:unknown[])=>Promise<{rows:Array<Record<string,any>>}>};
+/** Front-end scope of a context's quality revision. */
+export async function frontEndScopeFor(db:Db,contextId:string,qualityRevision:number){
+ const row=(await db.query('SELECT q.snapshot FROM ac_quality_policies q JOIN ac_contexts x ON x.project_id=q.project_id WHERE x.id=$1 AND q.revision=$2',[contextId,qualityRevision])).rows[0];
+ return frontEndScopeOf(row?.snapshot);
+}
+type TierPolicy={programmerTiers?:{delicate?:readonly string[]}};
+/** Why a plan cannot run its front-end tasks, or null. A front-end task below delicate is PLAN_FRONTEND_REQUIRES_DELICATE.
+ * A front-end task on a combo policy without the delicate tier is PLAN_DELICATE_TIER_REQUIRED: the owner applies a combo
+ * that has it. Policies published before combos (no programmerTiers) have no tiers to check. */
+export function frontEndPlanRefusal(plan:ManagerPlan,scopeOf:(qualityRevision:number)=>FrontEndScope,capacity?:TierPolicy|null):string|null{
+ for(const task of plan.tasks){
+  if(!task.writePaths.some(path=>writePathReachesFrontEnd(path,scopeOf(task.qualityRevision))))continue;
+  if(task.level!=='delicate')return 'PLAN_FRONTEND_REQUIRES_DELICATE';
+  if(capacity?.programmerTiers&&!capacity.programmerTiers.delicate?.length)return 'PLAN_DELICATE_TIER_REQUIRED';
+ }
+ return null;
+}
+/** Capacity snapshot assigned to the context, or null. */
+export async function contextCapacitySnapshot(db:Db,contextId:string):Promise<TierPolicy|null>{
+ return (await db.query('SELECT r.snapshot FROM ac_contexts x JOIN ac_policy_revisions r ON r.project_id=x.project_id AND r.revision=x.capacity_policy_revision WHERE x.id=$1',[contextId])).rows[0]?.snapshot??null;
+}
+/** frontEndPlanRefusal for a plan already stored (a proposal published before this check existed included). */
+export async function storedPlanFrontEndRefusal(db:Db,contextId:string,revision:number){
+ const saved=(await db.query('SELECT snapshot FROM ac_manager_plans WHERE context_id=$1 AND revision=$2',[contextId,revision])).rows[0];
+ if(!saved)return null;
+ let plan:ManagerPlan;try{plan=parseManagerPlan(saved.snapshot);}catch{return null;}
+ const scopes=new Map<number,FrontEndScope>();
+ for(const quality of new Set(plan.tasks.map(task=>task.qualityRevision)))scopes.set(quality,await frontEndScopeFor(db,contextId,quality));
+ return frontEndPlanRefusal(plan,quality=>scopes.get(quality)??{},await contextCapacitySnapshot(db,contextId));
+}
+/** One line per front-end task of the plan, for the proposal the owner approves. */
+export function frontEndPlanNotes(plan:{tasks:ReadonlyArray<{id:string;writePaths:readonly string[];level?:string}>},scope:FrontEndScope={}){
+ return plan.tasks.filter(task=>task.level==='delicate'&&task.writePaths.some(path=>writePathReachesFrontEnd(path,scope)))
+  .map(task=>`Tarefa ${task.id} no nível delicado por tocar front-end.`);
+}
+/** A broad write path (`src`) can still reach front-end files. After the work, the changed files decide:
+ * FRONTEND_CHANGE_REQUIRES_DELICATE when one of them is front-end and the task is not delicate. */
+export function frontEndChangeRefusal(changed:readonly string[],taskLevel:string|undefined,scope:FrontEndScope={}){
+ return taskLevel!=='delicate'&&changed.some(name=>frontEndPath(name,scope))?'FRONTEND_CHANGE_REQUIRES_DELICATE':null;
 }
 export type ManagerPlan=Omit<ContractPlan,'tasks'>&{tasks:ManagerTask[]};
 /** Parses the contract plan, then puts level back. The contract package cannot be edited, and its Zod copy cannot be extended. */
@@ -68,8 +138,6 @@ function checked(raw:unknown){
   if(task.dependsOn.some(id=>id===task.id||!byId.has(id)))throw new Refusal('PLAN_INVALID_DEPENDENCY');
   for(const values of [task.acceptanceRefs,task.inputRefs,task.outputRefs,task.writePaths])
    if(new Set(values).size!==values.length)throw new Refusal('PLAN_DUPLICATE_CONTRACT_VALUE');
-  // Front-end goes to the delicate programmer tier (Opus on the combos that have it), never to standard or basic.
-  if(task.level!=='delicate'&&task.writePaths.some(frontEndPath))throw new Refusal('PLAN_FRONTEND_REQUIRES_DELICATE');
  }
  const producers=new Map<string,string>();
  for(const task of parsed.tasks)for(const output of task.outputRefs){
@@ -107,6 +175,9 @@ export function compileManagerPlan(raw:unknown,policies:readonly PlanningPolicy[
   byRevision.set(entry.qualityRevision,QualityPolicy.parse(entry.policy));
  }
  for(const task of plan.tasks)if(!byRevision.has(task.qualityRevision))throw new Refusal('QUALITY_POLICY_REQUIRED');
+ // Front-end goes to the delicate programmer tier (Opus on the combos that have it), never to standard or basic.
+ const frontEnd=frontEndPlanRefusal(plan,revision=>frontEndScopeOf(byRevision.get(revision)));
+ if(frontEnd)throw new Refusal(frontEnd);
  const nodes:GraphNode[]=[{id:'ac-start',type:'start'},{id:'ac-failed',type:'end',status:'failed'}],edges:GraphEdge[]=[],bindings:PlanBinding[]=[];
  let cursor='ac-start';
  const node=(task:ManagerTask,role:PlanBinding['role'],reviewIndex?:number)=>{
@@ -172,6 +243,9 @@ export class ManagerPlans{
     policies.push({qualityRevision:revision,policy});
    }
    const compilation=compileManagerPlan(plan,policies),compilationDigest=digest(compilation);
+   const scopes=new Map(policies.map(entry=>[entry.qualityRevision,frontEndScopeOf(QualityPolicy.parse(entry.policy))]));
+   const tiers=frontEndPlanRefusal(plan,revision=>scopes.get(revision)??{},await contextCapacitySnapshot(c,plan.contextId));
+   if(tiers)throw new Refusal(tiers);
    await c.query(`INSERT INTO ac_manager_plans(context_id,revision,parent_revision,manager_epoch,manager_instance_id,principal_id,digest,snapshot,compilation_digest,compilation)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,[plan.contextId,current+1,current||null,authority.epoch,authority.instanceId,principal,hash,plan,compilationDigest,compilation]);
    await c.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'manager.plan.proposed',$2)",[plan.contextId,{revision:current+1,digest:hash,compilationDigest,epoch:authority.epoch,...(restoredFromRevision===undefined?{}:{restoredFromRevision})}]);

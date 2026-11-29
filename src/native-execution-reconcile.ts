@@ -172,7 +172,7 @@ export abstract class NativeExecutionReconciler extends NativeExecutionExamRecov
    await writePrivateAtomic(join(this.paths(input.jobId).output,'execution-result.json'),JSON.stringify(result));
   }
   const cancellation=(await this.ledger.pool.query("SELECT 1 FROM ac_plan_cancellations WHERE intent_id=$1 AND state='requested'",[input.intentId])).rowCount;
-  let finalization:any=null,artifact:z.infer<typeof NativeArtifactIdentity>|null=null;
+  let finalization:any=null,artifact:z.infer<typeof NativeArtifactIdentity>|null=null,frontEndFailureCode:string|null=null;
   if(input.role==='programmer'&&!resumeFailureCode){
    const existing=(await this.ledger.pool.query('SELECT state FROM ac_native_artifact_finalizations WHERE job_id=$1',[input.jobId])).rows[0];
    if((result.exitCode===0&&!cancellation)||existing){
@@ -193,9 +193,11 @@ export abstract class NativeExecutionReconciler extends NativeExecutionExamRecov
     }
     if(finalization.status==='uncertain')return {state:'uncertain' as const};
     if(!cancellation&&finalization.status==='ready')artifact=NativeArtifactIdentity.parse(finalization.identity);
+    // The artifact is not offered for review when it changed front-end below the delicate level: the task is re-planned.
+    if(artifact&&(frontEndFailureCode=await this.frontEndChangeFailure(input,artifact)))artifact=null;
    }
   }
-  const effectiveExitCode=resumeFailureCode?(result.exitCode!==0?result.exitCode:1):finalization?.status==='failed'&&result.exitCode===0?1:result.exitCode;
+  const effectiveExitCode=resumeFailureCode?(result.exitCode!==0?result.exitCode:1):(finalization?.status==='failed'||frontEndFailureCode)&&result.exitCode===0?1:result.exitCode;
   const physical={jobId:input.jobId,containerId:worker.Id,toolsContainerId:tools.Id,networkId:job.network_id,exitCode:effectiveExitCode,workerExitCode:worker.State.ExitCode,finalization,finishedAt:worker.State.FinishedAt,toolsFinishedAt:tools.State.FinishedAt,synthetic:Boolean(this.config.syntheticFixture),executorDigest:this.executorDigest,nativeSessionId:result.nativeSessionId,normalizedTokensUsed:result.normalizedTokensUsed,usageCounters:result.usageCounters??null,usageWindows:result.usageWindows,
    ...(input.moduleExam?{failureCode:result.failureCode}:{})};
   const payload={schemaVersion:1,accountId:job.account_id,profileId:job.profile_id,profileDigest:job.profile_digest,jobId:input.jobId,intentId:input.intentId,contextId:authority.contextId,grantId:input.grantId,sessionId:input.sessionId,epoch:Number(job.manager_epoch),inputDigest:job.input_digest,executorDigest:this.executorDigest,outputDigest:digest(result.output),physicalDigest:digest(physical),workerExitCode:result.exitCode,artifact,exitCode:effectiveExitCode};
@@ -208,7 +210,7 @@ export abstract class NativeExecutionReconciler extends NativeExecutionExamRecov
    await c.query("UPDATE ac_capacity_grants SET state='released',physical_receipt=$2 WHERE id=$1",[input.grantId,physical]);
    if(input.role==='programmer'&&!cancellation){
     const operationReceipt=artifact?{operationId:input.jobId,commit:artifact.commit,tree:artifact.tree,base:artifact.base,exitCode:0,synthetic:Boolean(this.config.syntheticFixture),nativeExecution:receipt,finalizationDigest:digest(finalization)}:
-      {operationId:input.jobId,exitCode:effectiveExitCode,synthetic:Boolean(this.config.syntheticFixture),nativeExecution:receipt,failureCode:resumeFailureCode??finalization?.failureCode??result.failureCode};
+      {operationId:input.jobId,exitCode:effectiveExitCode,synthetic:Boolean(this.config.syntheticFixture),nativeExecution:receipt,failureCode:resumeFailureCode??frontEndFailureCode??finalization?.failureCode??result.failureCode};
     const updated=await c.query("UPDATE ac_operations SET state='completed',receipt=$2 WHERE id=$1 AND intent_id=$3 AND grant_id=$4 AND native_session_id=$5 AND manager_epoch=$6 AND state IN ('uncertain','running')",[input.jobId,operationReceipt,input.intentId,input.grantId,input.sessionId,job.manager_epoch]);
     if(!updated.rowCount)throw new Refusal('NATIVE_EXECUTION_OPERATION_MISMATCH');
    }

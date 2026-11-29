@@ -36,7 +36,9 @@ import {panelServiceWorkerResponse} from './panel-service-worker.ts';
 import {readFile,realpath} from 'node:fs/promises';
 import {resolve,sep} from 'node:path';
 import {parsePersonalQaConfig,readPersonalQaConfig,writePersonalQaConfig} from './personal-qa-config.ts';
-import {applyPersonalCombo,listPersonalCombos,panelComboView,PersonalCombo,projectComboName,writeOwnerCombo} from './personal-combos.ts';
+import {applyPersonalCombo,assertPanelComboSave,describeAppliedCombo,listPersonalCombos,panelComboView,PersonalCombo,projectComboName,writeOwnerCombo} from './personal-combos.ts';
+import {ComboAccountRefusal} from './account-roles.ts';
+import {personalComboRefusal} from './personal-conversation.ts';
 import {personalAccountStatus,releasePersonalAccount} from './personal-accounts.ts';
 import {registerVerificationRoutes,type VerificationRouteDeps} from './verify-api.ts';
 import {listSecurityReports,readAchadoMarkdown,readSecurityReport} from './verify-report.ts';
@@ -390,22 +392,34 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
     const listed=await listPersonalCombos(personalPanel.dataDirectory);
     const current=await projectComboName(ledger.pool,personalPanel.projectId);
     c.header('Cache-Control','no-store');
-    return c.json({combos:listed.combos.map(panelComboView),current});
+    const views=listed.combos.map(combo=>({name:combo.name,view:panelComboView(combo)}));
+    return c.json({combos:views.flatMap(item=>item.view?[item.view]:[]),current,unsupported:views.filter(item=>!item.view).map(item=>item.name)});
   });
   app.put('/api/v1/ac/personal/combos',async c=>{
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
     await requireInstallationOwner(c.get('principal'));
-    const combo=await writeOwnerCombo(personalPanel.dataDirectory,PersonalCombo.parse(await c.req.json()));
+    const incoming=PersonalCombo.parse(await c.req.json());
     c.header('Cache-Control','no-store');
+    try{await assertPanelComboSave(personalPanel.dataDirectory,incoming);}
+    catch(error){if(error instanceof Refusal)return c.json({error:error.code,message:personalComboRefusal(error.code)},409);throw error;}
+    const combo=await writeOwnerCombo(personalPanel.dataDirectory,incoming);
     return c.json({combo});
   });
   app.post('/api/v1/ac/personal/combos/apply',async c=>{
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
     await requireInstallationOwner(c.get('principal'));
     const input=z.object({name:z.string().trim().min(1).max(80)}).strict().parse(await c.req.json());
-    const applied=await applyPersonalCombo(ledger,personalPanel.owner??c.get('principal'),personalPanel.projectId,input.name,personalPanel.dataDirectory,personalPanel.accountSettings);
     c.header('Cache-Control','no-store');
-    return c.json({name:applied.name,revision:applied.revision,maxProgrammersPerContext:applied.maxProgrammersPerContext,qaModel:applied.qaModel});
+    let applied;
+    try{applied=await applyPersonalCombo(ledger,personalPanel.owner??c.get('principal'),personalPanel.projectId,input.name,personalPanel.dataDirectory,personalPanel.accountSettings);}
+    catch(error){
+     // The refusal names the account to fix and says it in Portuguese; the panel shows `message`.
+     if(!(error instanceof Refusal))throw error;
+     const account=error instanceof ComboAccountRefusal?{account:error.account,...(error.detail?{detail:error.detail}:{})}:{};
+     return c.json({error:error.code,...account,message:personalComboRefusal(error.code,error instanceof ComboAccountRefusal?error:undefined)},error.status);
+    }
+    return c.json({name:applied.name,revision:applied.revision,maxProgrammersPerContext:applied.maxProgrammersPerContext,qaModel:applied.qaModel,
+     skippedReserves:applied.skippedReserves,skippedSlots:applied.skippedSlots??[],message:describeAppliedCombo(applied)});
   });
   app.get('/api/v1/ac/personal/accounts',async c=>{
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);

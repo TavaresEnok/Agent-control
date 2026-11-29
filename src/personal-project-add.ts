@@ -9,7 +9,7 @@ import {Ledger} from './ledger.ts';
 import {nativeBootstrapSchemaError} from './native-bootstrap.ts';
 import {personalConnect} from './personal-connect.ts';
 import {assertPersonalComboAccounts} from './personal-combos.ts';
-import {personalFirstCombo} from './personal-policies.ts';
+import {choosePersonalFirstCombo,PERSONAL_BALANCED_COMBO} from './personal-policies.ts';
 import {assertRepositoryInsideRoot} from './personal-folders.ts';
 import {isPersonalRemoteCheckout} from './personal-ssh.ts';
 import {projectRepositoryIdentity} from './project-repository.ts';
@@ -248,7 +248,11 @@ async function assertConnectReady(ledger:Ledger,config:Installation,projectId:st
    catch{throw new Error('REPOSITORY_BRANCH_REQUIRED');}
   }
   // A new project inherits the primary's accounts, so the combo is checked against them.
-  if(!await has('ac_policy_revisions',id))await assertPersonalComboAccounts(ledger.pool,config.project.owner,primary,personalFirstCombo(config),config.dataDirectory,config);
+  // equilibrado was already checked by the choice; otherwise (the fallback included) intermediário must be usable.
+  if(!await has('ac_policy_revisions',id)){
+   const choice=await choosePersonalFirstCombo(ledger.pool,config.project.owner,primary,config.dataDirectory,config);
+   if(choice.combo!==PERSONAL_BALANCED_COMBO)await assertPersonalComboAccounts(ledger.pool,config.project.owner,primary,choice.combo,config.dataDirectory,config);
+  }
   if(!await has('ac_quality_policies',id)&&!await has('ac_quality_policies',primary)&&!boot)throw new Refusal('QUALITY_POLICY_REQUIRED',409);
  }
 }

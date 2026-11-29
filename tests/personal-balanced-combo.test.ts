@@ -13,10 +13,10 @@ import {Capacity,CapacityPolicy,programmerChain} from '../src/capacity.ts';
 import {Refusal,type Command} from '../src/contracts.ts';
 import {InstallationObject} from '../src/installation.ts';
 import {Ledger} from '../src/ledger.ts';
-import {compileManagerPlan,frontEndPath} from '../src/planning.ts';
+import {compileManagerPlan,frontEndChangeRefusal,frontEndPath,frontEndPlanNotes,frontEndPlanRefusal,parseManagerPlan,writePathReachesFrontEnd} from '../src/planning.ts';
 import {formatListedCombo} from '../src/personal-combo-cli.ts';
-import {applyPersonalCombo,builtinCombos,describeAppliedCombo,GEMINI_MODEL,panelComboView,PersonalCombo,writeOwnerCombo} from '../src/personal-combos.ts';
-import {personalComboRefusal} from '../src/personal-conversation.ts';
+import {applyPersonalCombo,assertPanelComboSave,builtinCombos,describeAppliedCombo,GEMINI_MODEL,panelComboView,PersonalCombo,writeOwnerCombo} from '../src/personal-combos.ts';
+import {personalComboRefusal,personalFailureText} from '../src/personal-conversation.ts';
 import {personalFirstCombo,publishFirstPersonalPolicies} from '../src/personal-policies.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
@@ -74,9 +74,11 @@ test('equilibrado puts each role on its account, Gemini before the big account, 
  assert.deepEqual([brief(combo.roles.qa!),...combo.roles.qa!.reserves.map(brief)],['claude-sonnet-5-5 high @claude',`${GEMINI_MODEL} high @gemini`,'claude-sonnet-5-5 medium @reserva']);
  assert.equal(personalFirstCombo(),'intermediário');
  assert.equal(personalFirstCombo({accountRoles:{claude:'Claude'}}),'intermediário');
- assert.equal(personalFirstCombo({accountRoles:{claude:'Claude',reserva:'Enok Max'}}),'equilibrado');
+ // Every alias a non-optional titular names must be mapped: @codex too. @gemini is only optional slots and reserves.
+ assert.equal(personalFirstCombo({accountRoles:{claude:'Claude',reserva:'Enok Max'}}),'intermediário');
+ assert.equal(personalFirstCombo({accountRoles:roles}),'equilibrado');
  // The panel's Equipe screen has no Gemini yet: its view drops those entries and keeps a first `reserve` for display.
- const view=panelComboView(combo);
+ const view=panelComboView(combo)!;
  assert.equal(view.roles.programmer.standard.length,3);
  assert.deepEqual(view.roles.reviewer.reserve,{provider:'claude',model:'claude-sonnet-5-5',effort:'high',account:'@claude'});
  assert.doesNotMatch(JSON.stringify(view),/gemini/);
@@ -253,5 +255,128 @@ test('a new project is born on equilibrado with accountRoles and on intermediár
   await f.db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')",[third,f.principal]);
   await publishFirstPersonalPolicies(f.db,f.principal,third,f.project,undefined,f.dir,{accountRoles:roles});
   assert.equal(await comboOf(third),undefined);
+ }finally{await f.close();}
+});
+
+test('the panel never receives a Gemini titular it cannot parse and cannot overwrite a combo dropping its accounts',async()=>{
+ const base={provider:'claude' as const,model:'claude-sonnet-5-5',effort:'medium' as const};
+ const geminiManager=PersonalCombo.parse({name:'g',roles:{manager:{provider:'gemini',model:GEMINI_MODEL,effort:'high'},reviewer:base,programmer:{standard:[base]}}});
+ assert.equal(panelComboView(geminiManager),null);
+ const onlyGemini=PersonalCombo.parse({name:'g2',roles:{manager:base,reviewer:base,programmer:{standard:[{provider:'gemini',model:GEMINI_MODEL,effort:'high'}]}}});
+ assert.equal(panelComboView(onlyGemini),null);
+ const dir=await mkdtemp(join(tmpdir(),'ac-panel-combo-'));
+ try{
+  // equilibrado as the Equipe editor would save it: no account, no chain, no delicate tier.
+  const stripped=PersonalCombo.parse({name:'equilibrado',roles:{manager:base,reviewer:base,programmer:{standard:[base]}}});
+  await assert.rejects(assertPanelComboSave(dir,stripped),refused('COMBO_PANEL_EDIT_UNSUPPORTED'));
+  assert.match(personalComboRefusal('COMBO_PANEL_EDIT_UNSUPPORTED'),/combos\.json/);
+  await assertPanelComboSave(dir,PersonalCombo.parse({...stripped,name:'novo'}));
+  await assertPanelComboSave(dir,PersonalCombo.parse({...stripped,name:'intermediário'}));
+  await assertPanelComboSave(dir,builtinCombos.find(item=>item.name==='equilibrado')!);
+ }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('front-end is found by file, case-insensitive directory and project roots; broad paths are caught after the work',()=>{
+ for(const path of ['src/a.styl','pages/x.astro','docs/a.mdx','v/a.hbs','v/a.ejs','v/a.pug','v/a.erb','t/a.jinja','t/a.j2','resources/views/a.blade.php','assets/logo.svg','Web/app.ts','src/Templates/a.txt'])
+  assert.equal(frontEndPath(path),true,path);
+ for(const path of ['src/a.php','src','app'])assert.equal(frontEndPath(path),false,path);
+ const go={backendRoots:['internal/web','mail/templates']};
+ assert.equal(frontEndPath('internal/web/handler.go',go),false);
+ assert.equal(frontEndPath('mail/templates/welcome.txt',go),false);
+ assert.equal(frontEndPath('web/app.ts',go),false);
+ assert.equal(frontEndPath('ui/app.tsx',go),true);
+ const declared={frontEndRoots:['client']};
+ assert.equal(frontEndPath('client/state.ts',declared),true);
+ assert.equal(frontEndPath('web/app.ts',declared),false);
+ assert.equal(writePathReachesFrontEnd('client',declared),true);
+ // A prefix that contains a declared front-end root reaches it.
+ assert.equal(writePathReachesFrontEnd('apps',{frontEndRoots:['apps/site']}),true);
+ // `src` passes the plan, and the changed files decide after the work.
+ compileManagerPlan(plan(['src']),policies);
+ assert.equal(frontEndChangeRefusal(['src/a.ts','src/tela.tsx'],undefined),'FRONTEND_CHANGE_REQUIRES_DELICATE');
+ assert.equal(frontEndChangeRefusal(['src/a.ts','src/tela.tsx'],'basic'),'FRONTEND_CHANGE_REQUIRES_DELICATE');
+ assert.equal(frontEndChangeRefusal(['src/tela.tsx'],'delicate'),null);
+ assert.equal(frontEndChangeRefusal(['internal/web/a.go'],undefined,go),null);
+ assert.match(personalFailureText('FRONTEND_CHANGE_REQUIRES_DELICATE')!,/replanejar/);
+ // A combo without the delicate tier refuses the front-end plan with a message that names the fix.
+ const parsed=parseManagerPlan(plan(['web/x.ts'],'delicate'));
+ const standard=randomUUID();
+ assert.equal(frontEndPlanRefusal(parsed,()=>({}),{programmerTiers:{}}),'PLAN_DELICATE_TIER_REQUIRED');
+ assert.equal(frontEndPlanRefusal(parsed,()=>({}),{programmerTiers:{delicate:[standard]}}),null);
+ assert.equal(frontEndPlanRefusal(parsed,()=>({}),null),null);
+ assert.equal(frontEndPlanRefusal(parseManagerPlan(plan(['web/x.ts'])),()=>({}),null),'PLAN_FRONTEND_REQUIRES_DELICATE');
+ assert.match(personalFailureText('PLAN_DELICATE_TIER_REQUIRED')!,/use o combo equilibrado/);
+ assert.deepEqual(frontEndPlanNotes(parsed),['Tarefa tela no nível delicado por tocar front-end.']);
+});
+
+test('combo programmers spread over the accounts: 4 at once land on 3 accounts, and sequential tasks alternate',{skip},async()=>{
+ const f=await fixture('spread');
+ try{
+  const ajust=await f.add('claude','Claude'),max=await f.add('claude','Enok Max'),codex=await f.add('codex','codex-titular');
+  const applied=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{accountRoles:roles});
+  const context=await f.db.createContext(f.principal,f.project,randomUUID());
+  await f.capacity.assignPolicy(f.principal,context,applied.revision);
+  const authority=await f.db.acquire(f.principal,context,randomUUID(),'spread',60);
+  const command:Command={schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:applied.revision,action:'plan.start',payload:{workflow:'baseline-synthetic-v1',messageRef:'encrypted:spread'}};
+  const intent=(await f.db.accept(f.principal,command,authority,'api')).id;
+  const name=(id:string)=>id===ajust?'Claude':id===max?'Max':id===codex?'Codex':'?';
+  const reserve=()=>f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'programmer'},authority);
+  const release=(id:string)=>f.capacity.transition(f.principal,id,authority,'released',{processId:'synthetic-spread',state:'not_started'});
+  const held:Awaited<ReturnType<typeof reserve>>[]=[];
+  for(let index=0;index<4;index++)held.push(await reserve());
+  const accounts=held.map(grant=>name(grant.account_id));
+  // Each account with no running programmer first, in combo order; Gemini has no account. With all three busy, the first waits its turn there.
+  assert.deepEqual(accounts,['Claude','Codex','Max','Claude']);
+  assert.equal(new Set(accounts).size,3);
+  for(const grant of held)await release(grant.id);
+  const count=new Map<string,number>();
+  for(let index=0;index<9;index++){
+   const grant=await reserve();count.set(name(grant.account_id),(count.get(name(grant.account_id))??0)+1);
+   await release(grant.id);
+  }
+  assert.equal(count.get('Claude'),count.get('Codex'));
+  assert.deepEqual([...count.values()].map(value=>value>=2),[true,true,true]);
+ }finally{await f.close();}
+});
+
+test('accountCaps: an unbound titular takes an account whose cap allows it, a reserve over the cap is skipped, a shared label names the enabled account',{skip},async()=>{
+ const f=await fixture('caps');
+ try{
+  const ajust=await f.add('claude','Claude'),max=await f.add('claude','Enok Max');await f.add('codex','codex-titular');
+  const caps=AccountCaps.parse({'@claude':{models:['claude-sonnet-5-5'],maxEffort:'high'},'@codex':{models:['gpt-6.2-sol'],maxEffort:'medium'}});
+  const applied=await applyPersonalCombo(f.db,f.principal,f.project,'intermediário',f.dir,{accountRoles:roles,accountCaps:caps});
+  const accountOf=async(id:string)=>String((await f.db.pool.query('SELECT account_id FROM ac_profiles WHERE id=$1',[id])).rows[0].account_id);
+  // The Opus high reviewer never lands on the capped Claude account.
+  assert.deepEqual(await Promise.all(applied.reviewer.map(accountOf)),[max]);
+  assert.deepEqual(applied.skippedReserves.filter(item=>item.provider==='codex'),[{role:'reviewer',provider:'codex',reason:'cap'}]);
+  assert.match(describeAppliedCombo(applied),/Reserva do revisor \(Codex\) acima do teto da conta, pulada\./);
+  // A titular bound over its cap still refuses, with the account named.
+  await writeOwnerCombo(f.dir,{name:'acima',roles:{manager:{provider:'claude',model:'claude-opus-5-5',effort:'high',account:'@claude'},
+   reviewer:{provider:'claude',model:'claude-opus-5-5',effort:'medium'},programmer:{standard:[{provider:'claude',model:'claude-sonnet-5-5',effort:'medium'}]}}});
+  await assert.rejects(applyPersonalCombo(f.db,f.principal,f.project,'acima',f.dir,{accountRoles:roles,accountCaps:caps}),
+   (error:unknown)=>error instanceof ComboAccountRefusal&&error.code==='COMBO_ACCOUNT_CAP_EXCEEDED'&&error.account==='Claude'&&error.detail==='claude-opus-5-5 high');
+  // A disabled account with the same label does not make the label ambiguous.
+  const old=await f.add('claude','Claude');
+  const revision=Number((await f.db.pool.query('SELECT revision FROM ac_accounts WHERE id=$1',[old])).rows[0].revision);
+  await f.capacity.setEnabled(f.principal,f.project,'account',{id:old,enabled:false,expectedRevision:revision});
+  await writeOwnerCombo(f.dir,{name:'rotulo',roles:{manager:{provider:'claude',model:'claude-sonnet-5-5',effort:'medium',account:'Claude'},
+   reviewer:{provider:'claude',model:'claude-opus-5-5',effort:'medium',account:'Enok Max'},programmer:{standard:[{provider:'claude',model:'claude-sonnet-5-5',effort:'medium',account:'Claude'}]}}});
+  const labelled=await applyPersonalCombo(f.db,f.principal,f.project,'rotulo',f.dir,{accountRoles:roles});
+  assert.deepEqual(await Promise.all(labelled.manager.map(accountOf)),[ajust]);
+ }finally{await f.close();}
+});
+
+test('a project falls back to intermediário, and says so, when an account equilibrado needs is not usable',{skip},async()=>{
+ const f=await fixture('fallback');
+ try{
+  await f.add('claude','Claude');await f.add('claude','Enok Max');
+  const errors:string[]=[];const original=console.error;console.error=(line:unknown)=>{errors.push(String(line));};
+  let result;
+  try{result=await publishFirstPersonalPolicies(f.db,f.principal,f.project,f.project,undefined,f.dir,{accountRoles:roles});}
+  finally{console.error=original;}
+  assert.equal(result.combo,'intermediário');
+  assert.deepEqual(result.fallback,{from:'equilibrado',to:'intermediário',code:'COMBO_ACCOUNT_UNAVAILABLE',account:'@codex'});
+  assert.ok(errors.some(line=>line.startsWith('PERSONAL_FIRST_COMBO_FALLBACK ')&&line.includes('@codex')));
+  assert.equal((await f.db.pool.query("SELECT snapshot->>'combo' combo FROM ac_policy_revisions WHERE project_id=$1",[f.project])).rows[0].combo,'intermediário');
  }finally{await f.close();}
 });

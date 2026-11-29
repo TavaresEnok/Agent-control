@@ -5,7 +5,7 @@ import {Id,Authority,Refusal,digest,canonical} from './contracts.ts';
 import {Ledger} from './ledger.ts';
 import {Capacity} from './capacity.ts';
 import {assertModelAllowed} from './model-policy.ts';
-import {ManagerPlan,ManagerPlans,managerPlanOutputJsonSchema} from './planning.ts';
+import {ManagerPlan,ManagerPlans,assignFrontEndLevels,contextCapacitySnapshot,frontEndPlanRefusal,frontEndScopeFor,managerPlanOutputJsonSchema} from './planning.ts';
 import {Effort} from './effort.ts';
 const Hash=z.string().regex(/^[a-f0-9]{64}$/);
 export const SemanticPlanningRequest=z.object({id:Id,intentId:Id,contextId:Id,expectedRevision:z.number().int().nonnegative(),
@@ -128,6 +128,8 @@ export class SemanticPlanning{
   const output=z.string().parse(outcome.output),receipt=PlanningPhysicalReceipt.parse(outcome.receipt),p=receipt.payload;
   if(p.callId!==input.id||p.intentId!==input.intentId||p.contextId!==input.contextId||p.grantId!==grantId||p.profileId!==profile.id||p.sessionId!==call.session_id||p.epoch!==launch.epoch||p.executorDigest!==executor.digest||p.inputDigest!==inputDigest||p.profileDigest!==digest(profile)||p.outputDigest!==createHash('sha256').update(output).digest('hex')||!verify(null,planningReceiptMessage(p),entry.key,Buffer.from(receipt.signature,'hex')))throw new Refusal('PLANNING_RECEIPT_INVALID');
   let proposal:z.infer<typeof ManagerPlan>|undefined;let failure:string|undefined;
+  // Every planner (Claude, Codex) gets the same rule: a task whose write paths reach front-end is delicate.
+  const frontEndScope=await frontEndScopeFor(this.ledger.pool,input.contextId,input.qualityRevision);
   if(p.exitCode!==0)failure='PLANNING_EXECUTOR_FAILED';
   else if(Buffer.byteLength(output)>256*1024)failure='PLANNING_OUTPUT_REJECTED';
   else try{
@@ -137,7 +139,10 @@ export class SemanticPlanning{
    if(!known.has(proposal.objectiveRef)||proposal.constraintRefs.some(ref=>!known.has(ref))||proposal.tasks.some(task=>
     task.qualityRevision!==input.qualityRevision||task.targetRef!==input.targetRef||!known.has(task.objectiveRef)||
     task.acceptanceRefs.some(ref=>!known.has(ref))||task.outputRefs.some(ref=>!ref.startsWith('output:'))||task.inputRefs.some(ref=>!known.has(ref)&&!produced.has(ref))))throw Error();
+   proposal=assignFrontEndLevels(proposal,frontEndScope).plan;
   }catch{failure='PLANNING_OUTPUT_REJECTED';}
+  // A front-end task on a combo without the delicate tier: the owner is told to apply a combo that has it.
+  if(!failure&&proposal)failure=frontEndPlanRefusal(proposal,()=>frontEndScope,await contextCapacitySnapshot(this.ledger.pool,input.contextId))??undefined;
   await this.ledger.tx(async c=>{
    await this.authorize(c,principal,authority,input.intentId,true);
    const saved=(await c.query('SELECT * FROM ac_semantic_planning_calls WHERE id=$1 FOR UPDATE',[input.id])).rows[0];

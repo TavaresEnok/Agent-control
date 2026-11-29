@@ -37,12 +37,18 @@ export function resolveAccountAlias(ref:string,settings:AccountSettings|undefine
  return settings?.accountRoles?.[ref.slice(1) as AccountRoleName]??null;
 }
 
-/** Refuses a model or effort above the cap of the account `{id,label}`. Every cap key that names this account applies. */
-export function assertAccountCap(settings:AccountSettings|undefined,account:{id:string;label:string},model:string,effort:Effort){
+/** True when `model` at `effort` is within every cap key that names the account `{id,label}`. */
+export function accountCapAllows(settings:AccountSettings|undefined,account:{id:string;label:string},model:string,effort:Effort){
  for(const [key,cap] of Object.entries(settings?.accountCaps??{})){
   const target=resolveAccountAlias(key,settings);
   if(target!==account.id&&target!==account.label)continue;
-  if(cap.models&&!cap.models.includes(model))throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',account.label,`${model} ${effort}`);
-  if(cap.maxEffort&&EFFORT_RANK[effort]>EFFORT_RANK[cap.maxEffort])throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',account.label,`${model} ${effort}`);
+  if(cap.models&&!cap.models.includes(model))return false;
+  if(cap.maxEffort&&EFFORT_RANK[effort]>EFFORT_RANK[cap.maxEffort])return false;
  }
+ return true;
+}
+
+/** Refuses a model or effort above the cap of the account `{id,label}`. Every cap key that names this account applies. */
+export function assertAccountCap(settings:AccountSettings|undefined,account:{id:string;label:string},model:string,effort:Effort){
+ if(!accountCapAllows(settings,account,model,effort))throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',account.label,`${model} ${effort}`);
 }

@@ -146,7 +146,15 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
     await rename(pending,join(p.output,'execution-result.json'));
    }
    if(result.jobId!==input.jobId)throw new Refusal('NATIVE_EXECUTION_OUTPUT_INVALID');
-   const artifact=result.exitCode===0&&input.role==='programmer'?NativeArtifactIdentity.parse(JSON.parse(await readFile(join(p.output,'artifact.json'),'utf8'))):null;
+   let artifact=result.exitCode===0&&input.role==='programmer'?NativeArtifactIdentity.parse(JSON.parse(await readFile(join(p.output,'artifact.json'),'utf8'))):null;
+   const frontEnd=artifact?await this.frontEndChangeFailure(input,artifact):null;
+   if(frontEnd){
+    // The artifact is not offered for review: the task is re-planned on the delicate tier.
+    artifact=null;result.exitCode=1;result.failureCode=frontEnd;
+    const pending=join(p.output,'result.frontend');
+    await writeFile(pending,JSON.stringify(result),{mode:0o600});
+    await rename(pending,join(p.output,'execution-result.json'));
+   }
    if(await lstat(p.work).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;})){
     const ctx=(await this.ledger.pool.query('SELECT project_id FROM ac_contexts WHERE id=$1',[authority.contextId])).rows[0];
     await removeSimpleWorktree(await this.jobRepository(this.ledger.pool,ctx.project_id),p.work);

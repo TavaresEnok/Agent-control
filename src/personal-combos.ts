@@ -6,7 +6,7 @@ import {Capacity,CapacityPolicy,type Role} from './capacity.ts';
 import {Id,Refusal} from './contracts.ts';
 import {Effort} from './effort.ts';
 import type {Ledger} from './ledger.ts';
-import {AccountRef,assertAccountCap,ComboAccountRefusal,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
+import {AccountRef,accountCapAllows,ComboAccountRefusal,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
 
 /** 'gemini' is accepted so combos can name it. There is no Gemini account or runner yet, so every Gemini entry is "account missing". */
 const Provider=z.enum(['claude','grok','codex','gemini']);
@@ -138,13 +138,35 @@ export async function listPersonalCombos(dataDirectory:string){
 }
 
 /** The combo as the panel's Equipe screen reads it today: no Gemini entries (its provider list has no Gemini yet) and the
- * first reserve also as `reserve`. Accounts, the full chain and the delicate tier stay in the object. */
+ * first reserve also as `reserve`. Accounts, the full chain and the delicate tier stay in the object. A combo the screen
+ * cannot show without Gemini (a Gemini manager, reviewer or QA, or only Gemini standard programmers) is null: the caller
+ * leaves it out of the list and names it in `unsupported`, so the screen never fails to parse the list. */
 export function panelComboView(combo:PersonalCombo){
  const view=(item:ComboSlot)=>{const reserves=item.reserves.filter(entry=>entry.provider!=='gemini');return {...item,reserves,...(reserves[0]?{reserve:reserves[0]}:{})};};
  const many=(items:ComboSlot[]|undefined)=>items?.filter(item=>item.provider!=='gemini').map(view);
+ const single=[combo.roles.manager,combo.roles.reviewer,...(combo.roles.qa?[combo.roles.qa]:[])];
+ const standard=many(combo.roles.programmer.standard)!;
+ if(single.some(item=>item.provider==='gemini')||!standard.length)return null;
  return {...combo,roles:{manager:view(combo.roles.manager),reviewer:view(combo.roles.reviewer),...(combo.roles.qa?{qa:view(combo.roles.qa)}:{}),
-  programmer:{standard:many(combo.roles.programmer.standard)!,...(combo.roles.programmer.basic?{basic:many(combo.roles.programmer.basic)}:{}),
+  programmer:{standard,...(combo.roles.programmer.basic?{basic:many(combo.roles.programmer.basic)}:{}),
    ...(combo.roles.programmer.delicate?{delicate:many(combo.roles.programmer.delicate)}:{})}}};
+}
+/** The fields the panel's Equipe editor cannot edit yet: accounts, a reserve chain longer than one, optional slots, Gemini
+ * entries and the delicate tier. Saving from that editor writes none of them. */
+function panelOnlyFields(combo:PersonalCombo){
+ const slots=[combo.roles.manager,combo.roles.reviewer,...(combo.roles.qa?[combo.roles.qa]:[]),...programmerSlots(combo)];
+ const entries=slots.flatMap(item=>[item,...item.reserves]);
+ return {account:entries.some(item=>item.account),chain:slots.some(item=>item.reserves.length>1),optional:slots.some(item=>item.optional),
+  gemini:entries.some(item=>item.provider==='gemini'),delicate:Boolean(combo.roles.programmer.delicate?.length)};
+}
+/** Refuses a panel save that would replace (or hide, for a built-in) a combo of the same name and drop fields the panel cannot
+ * edit. Those combos are edited in combos.json. */
+export async function assertPanelComboSave(dataDirectory:string,incoming:PersonalCombo){
+ const custom=await readOwnerCombos(dataDirectory);
+ const existing=custom.find(item=>item.name===incoming.name)??builtinCombos.find(item=>item.name===incoming.name);
+ if(!existing)return;
+ const before=panelOnlyFields(existing),after=panelOnlyFields(incoming);
+ if((Object.keys(before) as Array<keyof typeof before>).some(key=>before[key]&&!after[key]))throw new Refusal('COMBO_PANEL_EDIT_UNSUPPORTED',409);
 }
 
 /** Name stored on the project's assigned capacity policy. Null when no combo was applied. */
@@ -180,13 +202,14 @@ function slotsOf(combo:PersonalCombo):SlotUse[]{
  return uses;
 }
 
-type SkipReason='unmapped'|'missing'|'disabled'|'login'|'provider'|'ambiguous'|'unsupported';
+type SkipReason='unmapped'|'missing'|'disabled'|'login'|'provider'|'ambiguous'|'unsupported'|'cap';
 export type AppliedCombo={
  name:string;revision:number;maxProgrammersPerContext:number;qaModel:boolean;
  manager:string[];reviewer:string[];programmerStandard:string[];programmerBasic:string[];qa:string[];
  programmerDelicate?:string[];
- /** Reserves left out: a provider whose accounts have no login (no account at all is skipped silently), or an account-bound
- * reserve whose account is missing, disabled, without login, or named by an unmapped `@<role>`. */
+ /** Reserves left out: a provider whose accounts have no login (no account at all is skipped silently), a reserve above the
+ * cap of every account it could use (`cap`), or an account-bound reserve whose account is missing, disabled, without login,
+ * or named by an unmapped `@<role>`. */
  skippedReserves:Array<{role:Role;provider:string;account?:string;reason?:SkipReason}>;
  /** Optional programmer slots left out because their account is missing. */
  skippedSlots?:Array<{role:Role;provider:string;account?:string;reason:SkipReason}>;
@@ -198,7 +221,8 @@ export type AppliedCombo={
 const ROLE_TEXT:Partial<Record<Role,string>>={manager:'gerente',reviewer:'revisor',programmer:'programador',qa:'QA'};
 const PROVIDER_TEXT:Record<string,string>={codex:'Codex',claude:'Claude',grok:'Grok',gemini:'Gemini'};
 const REASON_TEXT:Record<SkipReason,string>={unmapped:'sem conta mapeada',missing:'sem conta',disabled:'conta desativada',login:'sem login',
- provider:'conta de outro provedor',ambiguous:'mais de uma conta com esse nome',unsupported:'provedor ainda sem suporte'};
+ provider:'conta de outro provedor',ambiguous:'mais de uma conta com esse nome',unsupported:'provedor ainda sem suporte',
+ cap:'acima do teto da conta'};
 function accountText(account:string|undefined,roles:AccountRoles|undefined){
  if(!account)return '';
  if(!account.startsWith('@'))return ` · conta ${account}`;
@@ -269,7 +293,7 @@ async function codexLoggedIn(c:Queryable,row:Record<string,unknown>){
 }
 
 type Entry={provider:string;model:string;effort:Effort;account?:string};
-type Target={accountId:string;label:string}|{skip:SkipReason};
+type Target={accountId:string;label:string}|{skip:SkipReason;label?:string};
 /**
  * Resolves the account of every titular and reserve. An entry without `account` uses the first enabled account per provider the
  * project can use; for Codex, the first one logged in, so a stale account left by an abandoned device login does not hide a good
@@ -277,7 +301,9 @@ type Target={accountId:string;label:string}|{skip:SkipReason};
  * account is left out and skipped, so a Claude-only project still applies the built-in combos (their reviewer reserve is Codex).
  * An entry with `account` uses exactly that account (id, label, or `@<role>` through `accountRoles`); a titular whose account is
  * unusable refuses with the account's name, an optional slot or a reserve is skipped and reported. Gemini has no runner yet, so a
- * Gemini entry is always "account missing". Caps (`accountCaps`) are checked on every resolved entry. Read-only.
+ * Gemini entry is always "account missing". Caps (`accountCaps`): an entry without `account` takes the first account of its
+ * provider whose cap allows its model and effort; a titular above every cap refuses with COMBO_ACCOUNT_CAP_EXCEEDED, a reserve
+ * or an optional slot above it is skipped (`cap`) and reported. Read-only.
  */
 async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:readonly SlotUse[],settings:AccountSettings|undefined){
  const accountRows=(await c.query(`SELECT a.id,a.provider,a.mode,a.label,a.enabled FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
@@ -300,35 +326,46 @@ async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:read
  }
  const resolveEntry=async(entry:Entry):Promise<Target>=>{
   if(entry.provider==='gemini')return {skip:entry.account&&resolveAccountAlias(entry.account,settings)===null?'unmapped':'unsupported'};
+  const allows=(row:Record<string,unknown>)=>accountCapAllows(settings,{id:String(row.id),label:String(row.label)},entry.model,entry.effort);
   if(!entry.account){
-   const id=accounts.get(entry.provider);
-   return id?{accountId:id,label:labels.get(id)!}:{skip:unlogged.has(entry.provider)?'login':'missing'};
+   if(!accounts.has(entry.provider))return {skip:unlogged.has(entry.provider)?'login':'missing'};
+   // The first enabled account of the provider (Codex: logged in) whose cap allows this model and effort.
+   for(const row of enabledRows){
+    if(String(row.provider)!==entry.provider||(entry.provider==='codex'&&!await loggedIn(row)))continue;
+    if(allows(row))return {accountId:String(row.id),label:String(row.label)};
+   }
+   return {skip:'cap',label:labels.get(accounts.get(entry.provider)!)};
   }
   const name=resolveAccountAlias(entry.account,settings);
   if(name===null)return {skip:'unmapped'};
   const hits=accountRows.filter(row=>String(row.id)===name||String(row.label)===name);
   if(!hits.length)return {skip:'missing'};
-  if(hits.length>1)return {skip:'ambiguous'};
-  const row=hits[0]!;
+  // An exact id wins. A label shared by several accounts names the enabled one, then the one of the entry's provider.
+  let candidates=hits.filter(row=>String(row.id)===name);
+  if(!candidates.length){
+   const enabled=hits.filter(row=>row.enabled===true);
+   if(!enabled.length)return {skip:'disabled'};
+   const sameProvider=enabled.filter(row=>String(row.provider)===entry.provider);
+   candidates=enabled.length>1&&sameProvider.length?sameProvider:enabled;
+  }
+  if(candidates.length>1)return {skip:'ambiguous'};
+  const row=candidates[0]!;
   if(row.enabled!==true)return {skip:'disabled'};
   if(String(row.provider)!==entry.provider)return {skip:'provider'};
   if(entry.provider==='codex'&&!await loggedIn(row))return {skip:'login'};
+  if(!allows(row))return {skip:'cap',label:String(row.label)};
   return {accountId:String(row.id),label:String(row.label)};
- };
- const checked=async(entry:Entry)=>{
-  const target=await resolveEntry(entry);
-  if('accountId' in target)assertAccountCap(settings,{id:target.accountId,label:target.label},entry.model,entry.effort);
-  return target;
  };
  const plan:Array<{use:SlotUse;titular:Target;reserves:Array<{entry:ComboReserve;target:Target}>}>=[];
  for(const use of uses){
-  const titularTarget=await checked(use.slot);
+  const titularTarget=await resolveEntry(use.slot);
   if('skip' in titularTarget&&!use.slot.optional){
+   if(titularTarget.skip==='cap')throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',titularTarget.label??use.slot.account??use.slot.provider,`${use.slot.model} ${use.slot.effort}`);
    if(titularTarget.skip==='unmapped')throw new ComboAccountRefusal('COMBO_ACCOUNT_ROLE_UNMAPPED',use.slot.account??use.slot.provider);
    throw new ComboAccountRefusal('COMBO_ACCOUNT_UNAVAILABLE',use.slot.account??use.slot.provider,titularTarget.skip);
   }
   const reserves=[];
-  for(const entry of use.slot.reserves)reserves.push({entry,target:await checked(entry)});
+  for(const entry of use.slot.reserves)reserves.push({entry,target:await resolveEntry(entry)});
   plan.push({use,titular:titularTarget,reserves});
  }
  return {plan,unlogged};
@@ -369,8 +406,10 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
    if('skip' in item.titular)skippedSlots.push({role:item.use.role,provider:item.use.slot.provider,...(item.use.slot.account?{account:item.use.slot.account}:{}),reason:item.titular.skip});
    for(const {entry,target} of item.reserves){
     if(!('skip' in target))continue;
-    // Without `account`, only a provider whose accounts lack login is reported; a provider with no account is skipped silently.
+    // Without `account`, only a provider whose accounts lack login, or are all capped below the entry, is reported;
+    // a provider with no account is skipped silently.
     const report=entry.account?{role:item.use.role,provider:entry.provider,account:entry.account,reason:target.skip}
+     :target.skip==='cap'?{role:item.use.role,provider:entry.provider,reason:target.skip}
      :unlogged.has(entry.provider)?{role:item.use.role,provider:entry.provider}:null;
     if(report&&!skippedReserves.some(seen=>seen.role===report.role&&seen.provider===report.provider&&seen.account===report.account))skippedReserves.push(report);
    }

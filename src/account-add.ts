@@ -179,8 +179,10 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
  const provider=Provider.parse(raw.provider);
  const label=z.string().trim().min(1).max(100).parse(raw.label);
  const root=config.accountHomesDirectory;if(!root)throw new Refusal('ACCOUNT_HOMES_NOT_CONFIGURED',403);
- // The default profiles stay within the cap that installation.json sets for this label, before any login or ledger write.
- for(const profile of ACCOUNT_ADD_ROLES[provider])assertAccountCap(config,{id:'',label},profile.model,'medium');
+ // The default profiles stay within the cap that installation.json sets for this account (its id, its label or an `@<role>`
+ // mapped to either), before any login or ledger write.
+ const accountId=randomUUID();
+ for(const profile of ACCOUNT_ADD_ROLES[provider])assertAccountCap(config,{id:accountId,label},profile.model,'medium');
  // Claude logs in interactively and saves its own refresh token. The panel and other non-terminal callers cannot drive it.
  if(provider==='claude'&&!options.interactive)throw new Refusal('CLAUDE_LOGIN_TERMINAL_REQUIRED',409);
  options.signal?.throwIfAborted();
@@ -206,7 +208,6 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   const capacity=new Capacity(ledger);
   if(!(await ledger.pool.query('SELECT 1 FROM ac_capacity_config WHERE id=1')).rowCount)
    await capacity.configure(owner,{programmingLimit:4,evaluationLimit:2});
-  const accountId=randomUUID();
   const subject=createHash('sha256').update(provider+'\0'+accountId).digest('hex');
   for(const profile of ACCOUNT_ADD_ROLES[provider])
    await capacity.registerModel(owner,{provider,model:profile.model,efforts:['low','medium','high'],roles:[...ACCOUNT_ADD_MODEL_ROLES],source:'personal://account-add'});

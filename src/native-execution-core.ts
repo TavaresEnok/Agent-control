@@ -15,6 +15,9 @@ import {assertNativeSyntheticFixture} from './native-synthetic-fixture.ts';
 import {QualityPolicy} from './quality-policy.ts';
 import {diskGuardFromEnvironment,type DiskGuard} from './disk-admission.ts';
 import {readPrivateWorkerFile} from './native-worker-security.ts';
+import {frontEndChangeRefusal,frontEndScopeFor} from './planning.ts';
+import {readManagedRecipe} from './managed-plan.ts';
+import {worktreeGit} from './simple-worktree.ts';
 import {nativeExecutionExecutorDigest} from './native-execution-contract.ts';
 import {Id,Hash,terminalWorkLockKey,readonlyDesignExam,NativeExecutionRequest,type Input,type NativeExecutionSupervisorConfig,Result,readonlySecurityExam,assertFreshReviewLaunch} from './native-execution-shared.ts';
 export abstract class NativeExecutionSupervisorCore{
@@ -168,6 +171,26 @@ export abstract class NativeExecutionSupervisorCore{
  protected async validateReplay(principal:string,authority:Authority,input:Input,row:Record<string,any>){
   await this.ledger.tx(async c=>{const context=await this.scope(c,principal,authority,input,true);await this.jobRepository(c,String(context.project_id));});
   if(row.context_id!==authority.contextId||row.intent_id!==input.intentId||row.grant_id!==input.grantId||row.session_id!==input.sessionId||row.input_digest!==digest(input)||row.executor_digest!==this.executorDigest||row.key_fingerprint!==this.fingerprint||Number(row.manager_epoch)>authority.epoch)throw new Refusal('NATIVE_EXECUTION_REPLAY_MISMATCH');
+ }
+ /** Backstop of the front-end rule after a programmer finished: a write path is a prefix, so `src` can reach `.tsx` files.
+  * Only on a combo policy (programmerTiers): FRONTEND_CHANGE_REQUIRES_DELICATE when the artifact changed a front-end file and
+  * its task is not delicate, so the manager re-plans the task as delicate. Null otherwise. */
+ protected async frontEndChangeFailure(input:Input,artifact:{base:string;commit:string}){
+  if(input.role!=='programmer')return null;
+  const row=(await this.ledger.pool.query(`SELECT i.context_id,i.parent_intent_id,i.parent_unit_id,x.project_id,i.command->'payload'->>'qualityRevision' quality,r.snapshot capacity
+   FROM ac_intents i JOIN ac_contexts x ON x.id=i.context_id JOIN ac_capacity_grants g ON g.id=$2 AND g.intent_id=i.id
+   LEFT JOIN ac_policy_revisions r ON r.project_id=g.project_id AND r.revision=g.policy_revision WHERE i.id=$1`,[input.intentId,input.grantId])).rows[0];
+  if(!row?.capacity?.programmerTiers)return null;
+  let level:string|undefined,quality=Number(row.quality);
+  if(row.parent_intent_id&&row.parent_unit_id){
+   const unit=(await readManagedRecipe(this.ledger,String(row.parent_intent_id))).units.find(item=>item.id===row.parent_unit_id);
+   level=unit?.taskLevel;if(unit)quality=unit.qualityRevision;
+  }
+  if(level==='delicate')return null;
+  const scope=Number.isInteger(quality)&&quality>0?await frontEndScopeFor(this.ledger.pool,String(row.context_id),quality):{};
+  const repository=await this.jobRepository(this.ledger.pool,String(row.project_id));
+  const changed=(await worktreeGit(repository,['diff','--name-only','--no-renames','-z',artifact.base,artifact.commit])).split('\0').filter(Boolean);
+  return frontEndChangeRefusal(changed,level,scope);
  }
  /** Checkout registered for the job's project. Compared after realpath.
   * config.repository, when present, is an extra pin: only that checkout is valid. */

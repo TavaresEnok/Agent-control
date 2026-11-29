@@ -363,7 +363,9 @@ export class Capacity {
       if(!wait.rowCount)throw new Refusal('ATTEMPT_PAYLOAD_CONFLICT');
       const preferred = (await c.query('SELECT profile_id FROM ac_regular_selections WHERE context_id=$1 AND role=$2 AND policy_revision=$3',
         [request.contextId,request.role,context.capacity_policy_revision])).rows[0]?.profile_id;
-      const regular = preferred && chain.regular.includes(preferred) ? [preferred,...chain.regular.filter(p=>p!==preferred)] : chain.regular;
+      // Combo programmers are balanced across accounts below, so the sticky selection does not reorder them.
+      const balanced = request.role === 'programmer' && Boolean(policy.programmerTiers) && !request.requiredProfileId && !request.preferredProfileId;
+      const regular = !balanced && preferred && chain.regular.includes(preferred) ? [preferred,...chain.regular.filter(p=>p!==preferred)] : chain.regular;
       const baseIds = [...regular,...chain.emergency];
       const priorityOrder = [
         ...(request.preferredProfileId ? [request.preferredProfileId] : []),
@@ -422,7 +424,25 @@ export class Capacity {
           }
         }
       } else {
-        choice =
+        if (balanced) {
+          // A combo's programmers are one per account: spread them. Among the usable titulars of the tier, an account with no
+          // running programmer wins, the one whose last programmer grant is oldest (never first), then chain order. When every
+          // titular account already runs one, the first titular is chosen and the request waits there, as before. The reserve
+          // chain is only reached when no titular is usable.
+          const titulars = loaded.filter(row => chain.regular.includes(row.profileId) && usable(row) && notAvoidedAccount(row));
+          if (titulars.length > 1) {
+            const {rows} = await c.query<{account_id: string; active: string; last: Date | null}>(
+              `SELECT account_id, count(*) FILTER (WHERE state<>'released') AS active, max(created_at) AS last FROM ac_capacity_grants
+               WHERE role='programmer' AND account_id=ANY($1::uuid[]) GROUP BY account_id`, [titulars.map(row => row.accountId)]);
+            const facts = new Map(rows.map(row => [row.account_id, {active: Number(row.active), last: row.last ? row.last.getTime() : null}]));
+            const free = titulars.filter(row => (facts.get(row.accountId!)?.active ?? 0) === 0);
+            const last = (row: LoadedProfile) => facts.get(row.accountId!)?.last ?? null;
+            choice = free.length
+              ? [...free].sort((a, b) => (last(a) ?? -Infinity) - (last(b) ?? -Infinity) || titulars.indexOf(a) - titulars.indexOf(b))[0]
+              : titulars[0];
+          } else choice = titulars[0];
+        }
+        choice ??=
           loaded.find(row => usable(row) && notAvoidedAccount(row))
           ?? loaded.find(usable);
       }
