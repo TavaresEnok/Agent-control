@@ -7,7 +7,7 @@ import {Id, Refusal} from './contracts.ts';
 import type {VerificationModule} from './ledger.ts';
 import type {ModuleExamResult} from './module-exam.ts';
 import {moduleCollectorHypothesis, moduleReviewTask} from './module-exam-proof.ts';
-import {hasKnownSecret, jsonHasKnownSecret, maskSecretFields} from './verify-redact.ts';
+import {hasKnownSecret, jsonHasKnownSecret, maskSecretFields, redactUnknownSecrets} from './verify-redact.ts';
 import {Achado, CoverageRow} from './verify-types.ts';
 import {ACHADO_FILE, ACHADO_ID, EXCERPT_LIMIT, MODULE_REPORT_DIR, MODULE_TITLES, ModuleCollectorOutput, ModuleReportSummary, ModuleToolCoverage, assertInside, assertModuleRepoRelativePath, assertSafeSegment, assertVerificationModule, documentationCoverage, isErrno, isProtectedLocation} from './verification-modules-contracts.ts';
 import {sanitizeText, validateModuleCollectorObject, validateSingleLineString, validateTextBlock} from './verification-modules-collector.ts';
@@ -86,6 +86,11 @@ export function moduleRawBody(raw: unknown): string {
 export function guardReportText(text: string): string {
   if (hasKnownSecret(text)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
   return text;
+}
+
+/** Markdown is masked first, so a quoted snippet does not discard the exam; a secret left after the mask still refuses. */
+export function guardReportMarkdown(text: string): string {
+  return guardReportText(redactUnknownSecrets(text));
 }
 
 function stampOf(createdAt: Date): string {
@@ -510,7 +515,7 @@ export async function writeModuleReport(input: {
   const planned: {segments: string[]; body: string}[] = [
     {
       segments: ['README.md'],
-      body: guardReportText(renderModuleReadme({
+      body: guardReportMarkdown(renderModuleReadme({
         module: input.module,
         runId: summary.id,
         directoryName,
@@ -524,10 +529,10 @@ export async function writeModuleReport(input: {
         achados,
       })),
     },
-    {segments: ['mapa.md'], body: guardReportText(mapMarkdown)},
-    {segments: ['cobertura.md'], body: guardReportText(coverageBody)},
+    {segments: ['mapa.md'], body: guardReportMarkdown(mapMarkdown)},
+    {segments: ['cobertura.md'], body: guardReportMarkdown(coverageBody)},
     {segments: ['achados.json'], body: guardReportText(`${JSON.stringify({achados}, null, 2)}\n`)},
-    ...achados.map(achado => ({segments: ['achados', `${achado.id}.md`], body: guardReportText(achadoMarkdown(achado))})),
+    ...achados.map(achado => ({segments: ['achados', `${achado.id}.md`], body: guardReportMarkdown(achadoMarkdown(achado))})),
     {segments: ['bruto', 'achados-brutos.json'], body: rawBody},
     ...(examOrigin !== undefined ? [{segments: ['bruto', 'exame.json'], body: examOrigin}] : []),
     ...Object.entries(doc?.artifacts ?? {}).flatMap(([name, artifact]) => artifact.status === 'present'

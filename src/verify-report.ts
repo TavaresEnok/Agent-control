@@ -2,7 +2,7 @@ import {randomBytes} from 'node:crypto';
 import {chmod, lstat, mkdir, readFile, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {Refusal} from './contracts.ts';
-import {hasKnownSecret, jsonHasKnownSecret, maskSecretFields} from './verify-redact.ts';
+import {hasKnownSecret, jsonHasKnownSecret, maskSecretFields, redactUnknownSecrets} from './verify-redact.ts';
 import {batchReceiptsMarkdown, type BatchCallReceipt} from './exam-batch-proof.ts';
 import {Achado, CoverageRow, ReportSummary, ToolResult, type PartialStop} from './verify-types.ts';
 
@@ -10,9 +10,11 @@ const REPORT_DIRECTORY = /^\d{8}-\d{6}(?:-[a-f0-9]{8})?-seguranca$/;
 const NEW_REPORT_DIRECTORY = /^\d{8}-\d{6}-[a-f0-9]{8}-seguranca$/;
 const ACHADO_FILE = /^ACH-\d{3}\.md$/;
 
+/** Markdown is masked first, so a quoted snippet does not discard the exam; a secret left after the mask still refuses. */
 function guard(text: string): string {
-  if (hasKnownSecret(text)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
-  return text;
+  const body = redactUnknownSecrets(text);
+  if (hasKnownSecret(body)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
+  return body;
 }
 
 /** JSON bodies are checked value by value: the text patterns over serialized JSON match our own keys (`inputTokens`). */
@@ -81,8 +83,18 @@ function parseAchados(value: readonly Achado[]): Achado[] {
     if (!parsed.success) throw new Refusal('VERIFY_REPORT_INVALID', 400);
     if (ids.has(parsed.data.id)) throw new Refusal('VERIFY_REPORT_INVALID', 400);
     ids.add(parsed.data.id);
-    return parsed.data;
+    return maskAchadoText(parsed.data);
   });
+}
+
+/** A snippet quoted in a finding is masked, so achados.json and ACH-*.md keep the same text and the exam is not discarded. */
+function maskAchadoText(achado: Achado): Achado {
+  const {title, reference, scenario, proof, suggestion, acceptance} = achado;
+  const masked = Achado.safeParse({...achado, title: redactUnknownSecrets(title), reference: redactUnknownSecrets(reference),
+    scenario: redactUnknownSecrets(scenario), proof: redactUnknownSecrets(proof), suggestion: redactUnknownSecrets(suggestion),
+    acceptance: redactUnknownSecrets(acceptance)});
+  if (!masked.success) throw new Refusal('VERIFY_REPORT_INVALID', 400);
+  return masked.data;
 }
 
 function parseCoverage(value: readonly CoverageRow[]): CoverageRow[] {

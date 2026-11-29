@@ -572,3 +572,36 @@ test('diretório symlink continua proibido na listagem', async () => {
     await assert.rejects(listSecurityReports(data, projectId), refused('VERIFY_PATH_FORBIDDEN'));
   });
 });
+
+test('markdown com trecho citado é mascarado e gravado: atribuição em outra linha e URL com senha não derrubam o exame', async () => {
+  const assignedValue = 'valorQualquer123';
+  const urlPassword = 'senhaFicticia';
+  const snippet = `postgres://u:${urlPassword}@host/base`;
+  const withSnippet: Achado[] = [{...achados[0]!, proof: `trecho citado: \`const url = '${snippet}'\``}, ...achados.slice(1)];
+  await withTemp(async data => {
+    const written = await writeSecurityReport(reportInput(data, {
+      mapMarkdown: `${mapMarkdown}\n\`\`\`yaml\npassword:\n  ${assignedValue}\n\`\`\`\n`,
+      achados: withSnippet,
+    }));
+    const files: string[] = [];
+    const walk = async (path: string): Promise<void> => {
+      for (const name of await readdir(path)) {
+        const full = join(path, name);
+        if ((await stat(full)).isDirectory()) await walk(full);
+        else files.push(full);
+      }
+    };
+    await walk(written.directory);
+    assert.ok(files.length > 0);
+    for (const file of files) {
+      const text = await readFile(file, 'utf8');
+      assert.equal(text.includes(assignedValue), false, file);
+      assert.equal(text.includes(urlPassword), false, file);
+    }
+    const map = await readFile(join(written.directory, 'mapa.md'), 'utf8');
+    assert.match(map, /pass… \(sha256:[0-9a-f]{64}\)/);
+    const finding = await readFile(join(written.directory, 'achados', 'ACH-001.md'), 'utf8');
+    assert.match(finding, /post…/);
+    assert.equal(finding.includes('host/base'), true);
+  });
+});

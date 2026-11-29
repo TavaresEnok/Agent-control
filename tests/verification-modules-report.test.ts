@@ -3,7 +3,8 @@ import {test} from 'node:test';
 import {isPublicModuleRule} from '../src/module-exam-collector-proof.ts';
 import {sanitizeText} from '../src/verification-modules-collector.ts';
 import {Refusal} from '../src/contracts.ts';
-import {moduleRawBody, renderModuleReadme} from '../src/verification-modules-report.ts';
+import {guardReportMarkdown, moduleRawBody, renderModuleReadme} from '../src/verification-modules-report.ts';
+import {hasKnownSecret} from '../src/verify-redact.ts';
 import type {Achado} from '../src/verify-types.ts';
 
 const base = {
@@ -69,4 +70,17 @@ test('módulos: nome secreto em palavra única, segredo repetido no vizinho e no
     tokens: {hunter2secretvalue: 'user1'}, keystore: 'Zq8hunterXYZ', apiKeys: ['Zq8hunterABC'], inputTokens: 5});
   for (const secret of ['hunter2', 'Xy7hunter2Q', 'hunter2secretvalue', 'Zq8hunterXYZ', 'Zq8hunterABC']) assert.equal(body.includes(secret), false, secret);
   assert.equal((JSON.parse(body) as {inputTokens: number}).inputTokens, 5);
+});
+
+test('módulos: markdown com trecho citado é mascarado em vez de recusado, e a máscara não volta a casar', () => {
+  const text = ['## ACH-001', '', '```yaml', 'password:', '  valorQualquer123', '```', '',
+    "Trecho: `const url = 'postgres://u:senhaFicticia@host/base'`", ''].join('\n');
+  assert.equal(hasKnownSecret(text), true);
+  const body = guardReportMarkdown(text);
+  for (const secret of ['valorQualquer123', 'senhaFicticia']) assert.equal(body.includes(secret), false, secret);
+  assert.match(body, /pass… \(sha256:[0-9a-f]{64}\)/);
+  assert.match(body, /post…/);
+  assert.equal(body.includes('host/base'), true);
+  assert.equal(hasKnownSecret(body), false);
+  assert.equal(guardReportMarkdown(body), body);
 });

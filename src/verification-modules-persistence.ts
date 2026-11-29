@@ -12,7 +12,7 @@ import {assertPersonalActivation} from './verify-intent.ts';
 import {Achado} from './verify-types.ts';
 import {MODULE_REPORT_DIR, ModuleCollectorOutput, ModuleReportSummary, ModuleToolCoverage, collectorMeasuredDetailFile, isErrno} from './verification-modules-contracts.ts';
 import {validateModuleCollectorObject} from './verification-modules-collector.ts';
-import {achadoMarkdown, assertNoLiveAccessKey, failureCounts, guardReportText, readTextInside, renderModuleReadme, reportDirectoryExists, requireDataDirectory, requiredModuleArtifacts, resolveProjectVerificationsDir, syncReportDirectory, writePrivate} from './verification-modules-report.ts';
+import {achadoMarkdown, assertNoLiveAccessKey, failureCounts, guardReportMarkdown, guardReportText, readTextInside, renderModuleReadme, reportDirectoryExists, requireDataDirectory, requiredModuleArtifacts, resolveProjectVerificationsDir, syncReportDirectory, writePrivate} from './verification-modules-report.ts';
 
 async function replacePrivateFile(directory: string, name: string, body: string): Promise<void> {
   const target = join(directory, name);
@@ -246,10 +246,10 @@ async function publishModuleReport(client: pg.PoolClient, row: PersistedModuleRe
   const counts = failureCounts(reconciled);
   await replacePrivateFile(directory, 'achados.json', guardReportText(`${JSON.stringify({achados: reconciled}, null, 2)}\n`));
   for (const finding of reconciled) {
-    await replacePrivateFile(findingsDirectory, `${finding.id}.md`, guardReportText(achadoMarkdown(finding)));
+    await replacePrivateFile(findingsDirectory, `${finding.id}.md`, guardReportMarkdown(achadoMarkdown(finding)));
   }
   await syncReportDirectory(findingsDirectory);
-  await replacePrivateFile(directory, 'README.md', guardReportText(renderModuleReadme({
+  await replacePrivateFile(directory, 'README.md', guardReportMarkdown(renderModuleReadme({
     module: summary.module, runId: summary.id, directoryName: summary.directoryName,
     createdAt: new Date(summary.createdAt), commit: summary.commit, note: summary.note,
     total: reconciled.length, counts, discarded: reconciled.filter(item => item.status === 'descartado').length,
