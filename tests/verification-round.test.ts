@@ -310,7 +310,17 @@ test('resuming the round runs again the modules that failed in the current phase
     assert.equal(failed.status, 'failed');
     assert.equal(failed.attempts, MAX_STEP_ATTEMPTS);
     const launchesBefore = Number(failed.detail.launches);
+    // A failed step of another phase and a failed correction stay as they are: only the exams of the current phase run again.
+    await db.ledger.pool.query(`INSERT INTO ac_verification_round_steps(round_id,phase,module,kind,ordinal,status,attempts,outcome)
+      VALUES($1,'reverificacao','qa','reverificacao',0,'failed',2,'OUTRA_FASE'),($1,'modulos','design','correcao',99,'failed',2,'CORRECAO')`, [round.id]);
     await resumeRound(db.ledger.pool, db.project);
+    for (const [phase, module, outcome] of [['reverificacao', 'qa', 'OUTRA_FASE'], ['modulos', 'design', 'CORRECAO']] as const) {
+      const intact = await stepRow(db.ledger, round.id, module, phase);
+      assert.equal(intact.status, 'failed', `${phase}:${module}`);
+      assert.equal(intact.attempts, 2);
+      assert.equal(intact.outcome, outcome);
+    }
+    await db.ledger.pool.query(`DELETE FROM ac_verification_round_steps WHERE round_id=$1 AND outcome IN ('OUTRA_FASE','CORRECAO')`, [round.id]);
     const reset = await stepRow(db.ledger, round.id, 'seguranca');
     assert.equal(reset.status, 'pending');
     assert.equal(reset.attempts, 0);
@@ -329,6 +339,36 @@ test('resuming the round runs again the modules that failed in the current phase
     await db.close();
   }
 });
+
+test('a resume that lands while the phase completes keeps the phase: the transition reads the steps again under the round lock',
+  {skip: !url, timeout: 60000}, async () => {
+    const db = await database('roundrace');
+    try {
+      const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
+      let resumed = false;
+      // planCorrections asks the policy after the tick read every step as terminal and before the phase changes.
+      const h = harness(db.ledger.pool, {async correctionPolicy() {
+        if (!resumed) { resumed = true; await resumeRound(db.ledger.pool, db.project); }
+        return {limit: 20, autoApprove: false};
+      }});
+      await h.driver.tick();
+      await h.finish('seguranca', {kind: 'failed', code: 'VERIFY_TOOLS_FAILED', runId: null});
+      await h.finish('seguranca', {kind: 'failed', code: 'VERIFY_TOOLS_FAILED', runId: null});
+      assert.equal((await stepRow(db.ledger, round.id, 'seguranca')).status, 'failed');
+      while (h.live.length) await h.finish(h.live[0]!.module);
+      assert.ok(resumed, 'the phase reached its completion');
+      assert.equal((await roundRow(db.ledger, round.id)).phase, 'modulos', 'the phase did not advance past the resumed module');
+      const step = await stepRow(db.ledger, round.id, 'seguranca');
+      assert.ok(step.status === 'pending' || step.status === 'running', step.status);
+      assert.ok(!h.notices.some(item => item.localId.endsWith('-fase-correcoes')));
+      await h.driver.tick();
+      assert.ok(h.live.some(item => item.module === 'seguranca'), 'module 1 runs again in the same phase');
+      await h.finish('seguranca');
+      assert.equal((await roundRow(db.ledger, round.id)).phase, 'correcoes');
+    } finally {
+      await db.close();
+    }
+  });
 
 test('quota out on one account holds only that account, retries every 15 minutes with one notice; a breaker waits for the owner',
   {skip: !url, timeout: 60000}, async () => {

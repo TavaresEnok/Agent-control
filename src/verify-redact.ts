@@ -168,28 +168,36 @@ export function redactJsonDocument(text: string): string | null {
   return redacted === compact ? text : `${redacted}\n`;
 }
 
-/**
- * A string filed under a key that names a secret is a secret, even when it has no known shape: `{"password":"hunter2"}`.
- * The key is read by its words (`apiKey`, `client_secret`) and also as `name=value` text, like the assignment pattern.
- * Numbers, booleans and null are never secrets, and an existing mask is not one either.
- */
-function isSecretField(key: string | null, value: unknown): value is string {
-  if (key === null || typeof value !== 'string' || secretText(value) === null) return false;
-  // A placeholder value: the name alone decides, so a known shape under any key is still refused, not masked.
-  return isSecretKey(key) || hasKnownSecret(`${key}=valor`);
+// Compound names written as one lowercase word, where isSecretKey sees no separate word. Compared without separators.
+const SECRET_COMPOUNDS = new Set(['authorization', 'authtoken', 'accesstoken', 'apikey', 'accesskey', 'secretkey', 'privatekey',
+  'clientsecret', 'dbpassword', 'connectionstring', 'pwd']);
+
+/** The key names a secret by its words (`apiKey`, `client_secret`) or as a known compound (`apikey`, `Authorization`). */
+function isSecretName(key: string): boolean {
+  return isSecretKey(key) || SECRET_COMPOUNDS.has(key.toLowerCase().replace(/[^a-z0-9]/g, ''));
 }
 
-function maskJson(value: unknown, key: string | null, text: (value: string) => string, keepKnown = false): unknown {
-  if (Array.isArray(value)) return value.map(item => maskJson(item, key, text, keepKnown));
+/**
+ * A string under a key that names a secret is a secret, even when it has no known shape: `{"password":"hunter2"}`. So is every
+ * string below that key, however deep: `{"password":{"value":"hunter2"}}`, `{"secrets":{"stripe":"x"}}`.
+ * Numbers, booleans, null, the empty string and an existing mask are never secrets.
+ */
+function isSecretString(value: unknown, underSecret: boolean): value is string {
+  return underSecret && typeof value === 'string' && secretText(value) !== null;
+}
+
+function maskJson(value: unknown, underSecret: boolean, text: (value: string) => string, keepKnown: boolean): unknown {
+  if (Array.isArray(value)) return value.map(item => maskJson(item, underSecret, text, keepKnown));
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [name, item] of Object.entries(value)) {
       // defineProperty: a plain assignment to "__proto__" would swap the prototype and drop the field.
-      Object.defineProperty(out, text(name), {value: maskJson(item, name, text, keepKnown), enumerable: true, writable: true, configurable: true});
+      Object.defineProperty(out, text(name), {value: maskJson(item, underSecret || isSecretName(name), text, keepKnown),
+        enumerable: true, writable: true, configurable: true});
     }
     return out;
   }
-  if (isSecretField(key, value) && !(keepKnown && hasKnownSecret(value))) return masked(value);
+  if (isSecretString(value, underSecret) && !(keepKnown && hasKnownSecret(value))) return masked(value);
   return typeof value === 'string' ? text(value) : value;
 }
 
@@ -198,12 +206,12 @@ function maskJson(value: unknown, key: string | null, text: (value: string) => s
  * refuses the whole file. Input must be plain JSON data.
  */
 export function maskSecretFields(value: unknown): unknown {
-  return maskJson(value, null, text => text, true);
+  return maskJson(value, false, text => text, true);
 }
 
 /** maskSecretFields plus the text patterns over every other string and key. Input must be plain JSON data. */
 export function redactJsonSecrets(value: unknown): unknown {
-  return maskJson(value, null, text => redactUnknownSecrets(text));
+  return maskJson(value, false, text => redactUnknownSecrets(text), false);
 }
 
 /**
@@ -212,23 +220,25 @@ export function redactJsonSecrets(value: unknown): unknown {
  * `"inputTokens": 5` or `"key": "<sha256>"`, and refused a whole report.
  */
 export function jsonHasKnownSecret(value: unknown): boolean {
-  const pending: {key: string | null; value: unknown}[] = [{key: null, value}];
-  const seen = new Set<object>();
+  const pending: {underSecret: boolean; value: unknown}[] = [{underSecret: false, value}];
+  // One set per context: an object shared by a plain and a secret path is checked under both.
+  const seen = {plain: new Set<object>(), secret: new Set<object>()};
   while (pending.length > 0) {
     const current = pending.pop()!;
     if (typeof current.value === 'string') {
-      if (hasKnownSecret(current.value) || isSecretField(current.key, current.value)) return true;
+      if (hasKnownSecret(current.value) || isSecretString(current.value, current.underSecret)) return true;
       continue;
     }
-    if (current.value === null || typeof current.value !== 'object' || seen.has(current.value)) continue;
-    seen.add(current.value);
+    const visited = current.underSecret ? seen.secret : seen.plain;
+    if (current.value === null || typeof current.value !== 'object' || visited.has(current.value)) continue;
+    visited.add(current.value);
     if (Array.isArray(current.value)) {
-      for (const item of current.value) pending.push({key: current.key, value: item});
+      for (const item of current.value) pending.push({underSecret: current.underSecret, value: item});
       continue;
     }
     for (const [name, item] of Object.entries(current.value)) {
       if (hasKnownSecret(name)) return true;
-      pending.push({key: name, value: item});
+      pending.push({underSecret: current.underSecret || isSecretName(name), value: item});
     }
   }
   return false;

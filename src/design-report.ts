@@ -7,6 +7,7 @@ import {captureProof} from './design-mark.ts';
 import {batchReceiptsMarkdown, type BatchCallReceipt} from './exam-batch-proof.ts';
 import {z} from 'zod';
 import {DesignAchado, DesignCoverageRow, DesignRawFinding, DesignReportSummary, type DesignBasis, type DesignExamCoverage} from './design-types.ts';
+import {maskSecretFields} from './verify-redact.ts';
 
 const REPORT_DIRECTORY = /^\d{8}-\d{6}-design$/;
 const ACHADO_FILE = /^ACH-\d{3}\.md$/;
@@ -730,16 +731,25 @@ function designImageArgumentText(): string {
   ].join('\n');
 }
 
+/**
+ * Checked value by value, never as serialized text: a string under a secret-looking key (`password`, `apiKey`) is masked, and
+ * an access key in any value or key refuses the file. This report keeps its narrow AKIA detector: the wider text patterns
+ * would take page and tool output (base64, hashes) for secrets.
+ */
 function serializedRaw(raw: unknown): string {
   assertNoLiveAccessKey(raw);
+  let masked: unknown;
   let body: string;
   try {
-    body = JSON.stringify(raw, null, 2);
+    const plain = JSON.stringify(raw);
+    if (typeof plain !== 'string') throw new Error('not JSON');
+    masked = maskSecretFields(JSON.parse(plain) as unknown);
+    body = JSON.stringify(masked, null, 2);
   } catch {
     throw new Refusal('DESIGN_REPORT_INVALID', 400);
   }
-  if (typeof body !== 'string') throw new Refusal('DESIGN_REPORT_INVALID', 400);
-  return guard(`${body}\n`);
+  assertNoLiveAccessKey(masked);
+  return `${body}\n`;
 }
 
 async function ensureDir(parentReal: string, name: string): Promise<string> {

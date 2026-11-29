@@ -30,15 +30,15 @@ function guardJson(value: unknown): string {
 
 /** A string under a secret-looking key is masked in the raw file; a known secret shape anywhere refuses it. */
 function serializedRaw(raw: unknown): string {
-  let plain: unknown;
+  let masked: unknown;
   try {
     const body = JSON.stringify(raw);
     if (typeof body !== 'string') throw new Error('not JSON');
-    plain = JSON.parse(body) as unknown;
+    masked = maskSecretFields(JSON.parse(body) as unknown);
   } catch {
     throw new Refusal('VERIFY_REPORT_INVALID', 400);
   }
-  return guardJson(maskSecretFields(plain));
+  return guardJson(masked);
 }
 
 function isErrno(error: unknown, code: string): boolean {

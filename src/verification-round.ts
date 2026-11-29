@@ -737,11 +737,26 @@ export class VerificationRoundDriver {
     }
   }
 
-  private async setPhase(round: RoundRow, phase: RoundPhase, fields: Record<string, string | null> = {}) {
+  /** Leaves the phase only while every step of it is terminal, read again with the round row locked: resumeRound, which locks
+   * it too, may have sent a failed module back to pending after this tick read the steps. False when the phase stays. */
+  private async leavePhase(roundId: string, update: (c: pg.PoolClient) => Promise<unknown>): Promise<boolean> {
+    return tx(this.deps.pool, async c => {
+      const row = (await c.query('SELECT phase FROM ac_verification_rounds WHERE id=$1 FOR UPDATE', [roundId])).rows[0];
+      if (!row) return false;
+      const busy = await c.query(`SELECT 1 FROM ac_verification_round_steps WHERE round_id=$1 AND phase=$2 AND status IN ('pending','running') LIMIT 1`,
+        [roundId, row.phase]);
+      if (busy.rowCount) return false;
+      await update(c);
+      return true;
+    });
+  }
+
+  private async setPhase(round: RoundRow, phase: RoundPhase, fields: Record<string, string | null> = {}): Promise<boolean> {
     const names = Object.keys(fields);
-    await this.deps.pool.query(`UPDATE ac_verification_rounds SET phase=$2,updated_at=clock_timestamp()${names.map((name, index) => `,${name}=$${index + 3}`).join('')}
-      WHERE id=$1`, [round.id, phase, ...names.map(name => fields[name])]);
-    await this.say(round, `rodada-${round.id}-fase-${phase}`, `Rodada de verificação: começa a fase de ${PHASE_LABEL[phase]}.`);
+    const moved = await this.leavePhase(round.id, c => c.query(`UPDATE ac_verification_rounds SET phase=$2,updated_at=clock_timestamp()${names.map((name, index) => `,${name}=$${index + 3}`).join('')}
+      WHERE id=$1`, [round.id, phase, ...names.map(name => fields[name])]));
+    if (moved) await this.say(round, `rodada-${round.id}-fase-${phase}`, `Rodada de verificação: começa a fase de ${PHASE_LABEL[phase]}.`);
+    return moved;
   }
 
   /** Phase (b) plan under the ceiling: every confirmed finding; probable ones while the total stays under the limit, none when
@@ -841,7 +856,7 @@ export class VerificationRoundDriver {
    * decision to finish without it. */
   private async enterDesign(round: RoundRow) {
     const current = await this.load(round.id);
-    if (current.phase !== 'design') await this.setPhase(current, 'design');
+    if (current.phase !== 'design' && !await this.setPhase(current, 'design')) return;
     if (current.skipDesign) {
       await tx(this.deps.pool, async c => insertSteps(c, round.id, 'design', 'exame', [{module: 'design', status: 'skipped', outcome: 'SEM_DESIGN'}]));
       await this.finish(current);
@@ -864,9 +879,13 @@ export class VerificationRoundDriver {
     const steps = await roundSteps(this.deps.pool, round.id);
     const text = roundSummaryText(current, steps);
     const status = unexamined(steps).length ? 'incomplete' : 'done';
-    const updated = await this.deps.pool.query(`UPDATE ac_verification_rounds SET status=$3,phase='fim',finished_at=clock_timestamp(),
-      updated_at=clock_timestamp(),summary=summary || jsonb_build_object('text',$2::text) WHERE id=$1 AND status='active'`, [round.id, text, status]);
-    if (updated.rowCount) await this.say(round, `rodada-${round.id}-fim`, text);
+    let finished = false;
+    await this.leavePhase(round.id, async c => {
+      const updated = await c.query(`UPDATE ac_verification_rounds SET status=$3,phase='fim',finished_at=clock_timestamp(),
+        updated_at=clock_timestamp(),summary=summary || jsonb_build_object('text',$2::text) WHERE id=$1 AND status='active'`, [round.id, text, status]);
+      finished = updated.rowCount === 1;
+    });
+    if (finished) await this.say(round, `rodada-${round.id}-fim`, text);
   }
 }
 

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {isPublicModuleRule} from '../src/module-exam-collector-proof.ts';
 import {sanitizeText} from '../src/verification-modules-collector.ts';
-import {renderModuleReadme} from '../src/verification-modules-report.ts';
+import {Refusal} from '../src/contracts.ts';
+import {moduleRawBody, renderModuleReadme} from '../src/verification-modules-report.ts';
 import type {Achado} from '../src/verify-types.ts';
 
 const base = {
@@ -47,4 +48,18 @@ test('a contagem por gravidade mostra o total e os confirmados, e a tabela por r
   assert.ok(legacy.includes('| Gravidade | Quantidade |'));
   assert.ok(legacy.includes('| alta | 1 |'));
   assert.ok(!legacy.includes('## Por regra'));
+});
+
+test('o bruto dos módulos 2 a 9 é conferido por valor: estrutura nossa passa, segredo real nunca chega ao arquivo', () => {
+  const hash = 'f'.repeat(64);
+  const ours = {coverage: [{tool: 'x', version: '1', status: 'ok', detail: 'd'}], findings: [], receipts: [{inputTokens: 5, key: hash, digest: hash}]};
+  const body = moduleRawBody(ours);
+  const saved = JSON.parse(body) as typeof ours;
+  assert.equal(saved.receipts[0]!.inputTokens, 5);
+  assert.equal(saved.receipts[0]!.digest, hash);
+  assert.deepEqual(saved.coverage, ours.coverage);
+  assert.equal(moduleRawBody({password: {value: 'hunter2'}}).includes('hunter2'), false);
+  const refused = (error: unknown) => error instanceof Refusal && error.code === 'VERIFY_SECRET_IN_REPORT';
+  assert.throws(() => moduleRawBody({findings: [{evidence: `ghp_${'a'.repeat(20)}`}]}), refused);
+  assert.throws(() => moduleRawBody({password: 'AKIAIOSFODNN7EXAMPLE'}), refused);
 });

@@ -446,18 +446,20 @@ test('segredo real no bruto nunca chega ao disco: valor sob nome de segredo masc
     const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
     for (const secret of ['hunter2', 'abc123xyz', 'segredo-do-cliente', 'tok-ficticio']) assert.equal(text.includes(secret), false, secret);
   });
-  for (const leak of [{nota: `achado ghp_${'a'.repeat(20)}`}, {chave: 'AKIAIOSFODNN7EXAMPLE'}, {password: `ghp_${'a'.repeat(20)}`}]) {
+  const ghp = `ghp_${'a'.repeat(20)}`;
+  const known: unknown[] = [{nota: `achado ${ghp}`}, {password: ghp}, {chave: 'AKIAIOSFODNN7EXAMPLE'}, {password: 'AKIAIOSFODNN7EXAMPLE'},
+    {credentials: {value: 'AKIAIOSFODNN7EXAMPLE'}}, {lista: [{x: ghp}]}];
+  for (const leak of known) {
     await withTemp(async data => {
-      const outcome = await writeSecurityReport(reportInput(data, {raw: leak})).then(written => written.directory, (error: unknown) => error);
-      if (typeof outcome === 'string') {
-        const text = await readFile(join(outcome, 'bruto', 'achados-brutos.json'), 'utf8');
-        assert.equal(/ghp_a{20}|AKIAIOSFODNN7EXAMPLE/.test(text), false);
-      } else assert.ok(refused('VERIFY_SECRET_IN_REPORT')(outcome));
+      await assert.rejects(writeSecurityReport(reportInput(data, {raw: leak})), refused('VERIFY_SECRET_IN_REPORT'), JSON.stringify(leak));
+      assert.deepEqual(await readdir(data), []);
     });
   }
+  const nested = {password: {value: 'hunter2'}, secrets: {stripe: 'abc123xyz'}, credentials: [{username: 'a', value: 'segredo-aninhado'}]};
   await withTemp(async data => {
-    await assert.rejects(writeSecurityReport(reportInput(data, {raw: {chave: 'AKIAIOSFODNN7EXAMPLE'}})), refused('VERIFY_SECRET_IN_REPORT'));
-    assert.deepEqual(await readdir(data), []);
+    const written = await writeSecurityReport(reportInput(data, {raw: nested}));
+    const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
+    for (const secret of ['hunter2', 'abc123xyz', 'segredo-aninhado']) assert.equal(text.includes(secret), false, secret);
   });
 });
 

@@ -7,7 +7,7 @@ import {Id, Refusal} from './contracts.ts';
 import type {VerificationModule} from './ledger.ts';
 import type {ModuleExamResult} from './module-exam.ts';
 import {moduleCollectorHypothesis, moduleReviewTask} from './module-exam-proof.ts';
-import {hasKnownSecret} from './verify-redact.ts';
+import {hasKnownSecret, jsonHasKnownSecret, maskSecretFields} from './verify-redact.ts';
 import {Achado, CoverageRow} from './verify-types.ts';
 import {ACHADO_FILE, ACHADO_ID, EXCERPT_LIMIT, MODULE_REPORT_DIR, MODULE_TITLES, ModuleCollectorOutput, ModuleReportSummary, ModuleToolCoverage, assertInside, assertModuleRepoRelativePath, assertSafeSegment, assertVerificationModule, documentationCoverage, isErrno, isProtectedLocation} from './verification-modules-contracts.ts';
 import {sanitizeText, validateModuleCollectorObject, validateSingleLineString, validateTextBlock} from './verification-modules-collector.ts';
@@ -62,6 +62,25 @@ export function assertNoLiveAccessKey(value: unknown): void {
       pending.push(item);
     }
   }
+}
+
+/**
+ * The raw JSON body, checked value by value: the text patterns over serialized JSON match our own keys (`inputTokens`,
+ * `"key": "<sha256>"`). A string under a secret-looking key is masked; a known secret shape anywhere refuses the file.
+ */
+export function moduleRawBody(raw: unknown): string {
+  let masked: unknown;
+  let body: string;
+  try {
+    const plain = JSON.stringify(raw);
+    if (typeof plain !== 'string') throw new Error('not JSON');
+    masked = maskSecretFields(JSON.parse(plain) as unknown);
+    body = JSON.stringify(masked, null, 2);
+  } catch {
+    throw new Refusal('VERIFY_REPORT_INVALID', 400);
+  }
+  if (jsonHasKnownSecret(masked)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
+  return `${body}\n`;
 }
 
 export function guardReportText(text: string): string {
@@ -434,7 +453,7 @@ export async function writeModuleReport(input: {
   const safeRaw = {...raw, coverage: toolCoverage};
   assertNoLiveAccessKey(safeRaw);
   assertNoLiveAccessKey(achados);
-  const rawBody = guardReportText(`${JSON.stringify(safeRaw, null, 2)}\n`);
+  const rawBody = moduleRawBody(safeRaw);
   const reserved = typeof input.directoryName === 'string';
   const directoryName = reserved
     ? input.directoryName!

@@ -406,3 +406,36 @@ test('JSON conferido por valor e nome de campo: estrutura nossa passa, valor sob
   assert.equal(jsonHasKnownSecret(redacted), false);
   assert.equal(redacted.n, 3);
 });
+
+test('depois de uma chave secreta toda string da subárvore é secreta, em objeto aninhado e em array de objetos', () => {
+  const nested: unknown[] = [
+    {password: {value: 'hunter2'}},
+    {secrets: {stripe: 'abc123xyz'}},
+    {credentials: {username: 'a', value: 'hunter2'}},
+    {credentials: [{user: 'a', value: 'hunter2'}, {user: 'b', value: 'outro-segredo'}]},
+    {apiKey: [['abc123xyz']]},
+  ];
+  for (const value of nested) {
+    assert.equal(jsonHasKnownSecret(value), true, JSON.stringify(value));
+    const masked = maskSecretFields(value);
+    const redacted = redactJsonSecrets(value);
+    for (const out of [masked, redacted]) {
+      assert.equal(jsonHasKnownSecret(out), false, JSON.stringify(out));
+      assert.equal(/hunter2|abc123xyz|outro-segredo/.test(JSON.stringify(out)), false, JSON.stringify(out));
+    }
+  }
+  // Below a secret key, numbers and literals are still not secrets; outside it, plain fields stay.
+  assert.deepEqual(maskSecretFields({credentials: {port: 5432, enabled: true, none: null}, nome: 'a'}),
+    {credentials: {port: 5432, enabled: true, none: null}, nome: 'a'});
+});
+
+test('nome de campo secreto: palavras e compostos conhecidos, sem o padrão sem âncora', () => {
+  for (const name of ['author', 'keywords', 'passed', 'passage', 'tokenizer', 'monkey']) {
+    assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), false, name);
+    assert.deepEqual(maskSecretFields({[name]: 'valor comum'}), {[name]: 'valor comum'}, name);
+  }
+  for (const name of ['apikey', 'dbpassword', 'Authorization', 'authtoken', 'privatekey', 'connectionstring', 'pwd', 'api_key', 'DB_PASSWORD']) {
+    assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), true, name);
+    assert.equal(JSON.stringify(maskSecretFields({[name]: 'valor comum'})).includes('valor comum'), false, name);
+  }
+});
