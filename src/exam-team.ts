@@ -40,12 +40,12 @@ export const ExamTeam = z.object(Object.fromEntries(EXAM_TEAM_MODULES.map(name =
     if (!entry) continue;
     const examiners = [entry.examiner, ...entry.reserves];
     const confirmers = [...(entry.confirmer ? [entry.confirmer] : []), ...entry.confirmerReserves];
-    // Module 1 examiner reads the artifact with read-only tools: only the isolated Claude exam does that, with Sonnet 5.5,
-    // at high on the ajust account (@claude).
+    // Module 1 examiner reads the artifact with read-only tools: only the isolated Claude exam does that, with Sonnet 5.5
+    // (medium or above on the ajust account, @claude; low is refused by EXAM_TEAM_EFFORT_TOO_LOW below).
     if (name === 'seguranca' && examiners.some(seat => seat.provider === 'codex')) {
       ctx.addIssue({code: 'custom', path: [name, 'examiner'], message: 'EXAM_TEAM_PROVIDER_UNSUPPORTED'});
     } else if (name === 'seguranca' && examiners.some(seat => seat.provider === 'claude'
-      && (seat.model !== 'claude-sonnet-5-5' || (seat.account === '@claude' && seat.effort !== 'high')))) {
+      && seat.model !== 'claude-sonnet-5-5')) {
       ctx.addIssue({code: 'custom', path: [name, 'examiner'], message: 'EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED'});
     }
     // Security, database and compliance never run below medium, examiner or confirmer.
@@ -88,13 +88,13 @@ const claudeEntry = (effort: ExamTeamSeat['effort']): ExamTeamEntry => ({
 });
 const codexEntry = (): ExamTeamEntry => ({
   examiner: sol, reserves: [gemini, sonnetReserva],
-  confirmer: seat('claude', 'claude-sonnet-5-5', 'high', '@claude'), confirmerReserves: [gemini, opusReserva],
+  confirmer: seat('claude', 'claude-sonnet-5-5', 'medium', '@claude'), confirmerReserves: [gemini, opusReserva],
 });
 
 /** The owner's team: ajust (@claude) and Codex share the work, Gemini comes next and the Max (@reserva) is the last reserve.
  * Design is examined and created on the Max by the owner's choice. */
 export const BUILT_IN_EXAM_TEAM: ExamTeam = ExamTeam.parse({
-  seguranca: claudeEntry('high'),
+  seguranca: claudeEntry('medium'),
   banco: claudeEntry('medium'),
   conformidade: claudeEntry('medium'),
   qa: codexEntry(), arquitetura: codexEntry(), dependencias: codexEntry(), prontidao: codexEntry(),
@@ -163,10 +163,11 @@ export function resolveExamTeam(module: ExamTeamModule, settings: ExamTeamSettin
   const examiner = resolveExamChain([entry.examiner, ...entry.reserves], settings, accounts);
   const confirmer = resolveExamChain([...(entry.confirmer ? [entry.confirmer] : []), ...entry.confirmerReserves], settings, accounts);
   if (module === 'seguranca') {
-    // A label or id naming the ajust account (@claude) must not bypass the rule: module 1 examines there at high only.
+    // A label or id naming the ajust account (@claude) must not bypass the rule: module 1 examines there with Sonnet 5.5 only,
+    // at medium or above.
     const ajustName = resolveAccountAlias('@claude', settings);
     const ajust = ajustName === null ? undefined : accounts.find(row => row.id === ajustName) ?? accounts.find(row => row.label === ajustName && row.enabled);
-    if (ajust && examiner.seats.some(item => item.accountId === ajust.id && (item.model !== 'claude-sonnet-5-5' || item.effort !== 'high'))) {
+    if (ajust && examiner.seats.some(item => item.accountId === ajust.id && (item.model !== 'claude-sonnet-5-5' || item.effort === 'low'))) {
       throw new Refusal('EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED', 409);
     }
   }

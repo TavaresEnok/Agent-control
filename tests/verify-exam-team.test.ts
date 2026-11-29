@@ -242,7 +242,7 @@ function createRecordingSupervisor(
 }
 
 
-test('módulo 1 com a equipe embutida: Sonnet high no ajust examina, Codex sem runtime é pulado e relatado, a Max confirma; o que não está na equipe nunca roda', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+test('módulo 1 com a equipe embutida: Sonnet medium no ajust examina, Codex sem runtime é pulado e relatado, a Max confirma; o que não está na equipe nunca roda', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
   const env = await setupEnvironment('examteam1', {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
   try {
     for (const [provider, model] of [['claude', 'claude-sonnet-5-5'], ['claude', 'claude-opus-5-5'], ['codex', 'gpt-6.2-sol']] as const) {
@@ -264,13 +264,13 @@ test('módulo 1 com a equipe embutida: Sonnet high no ajust examina, Codex sem r
     // Perfis fora da equipe vêm primeiro na cadeia: nunca são escolhidos.
     const pOpusHighMax = await profile(max, 'claude-opus-5-5', 'high');
     const pSonnetHighMax = await profile(max, 'claude-sonnet-5-5', 'high');
-    const pSonnetHighAjust = await profile(ajust, 'claude-sonnet-5-5', 'high');
+    const pSonnetMedAjust = await profile(ajust, 'claude-sonnet-5-5', 'medium');
     const pSonnetMedMax = await profile(max, 'claude-sonnet-5-5', 'medium');
     const pOpusMedMax = await profile(max, 'claude-opus-5-5', 'medium');
     const pSol = await profile(codex, 'gpt-6.2-sol', 'medium');
     const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
       schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
-      roles: {specialist: {regular: [pOpusHighMax, pSonnetHighMax, pSonnetHighAjust, pSonnetMedMax], emergency: [pOpusMedMax, pSol]}},
+      roles: {specialist: {regular: [pOpusHighMax, pSonnetHighMax, pSonnetMedAjust, pSonnetMedMax], emergency: [pOpusMedMax, pSol]}},
     }));
     const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
     await env.capacity.assignPolicy(env.principal, mainContext, rev);
@@ -292,7 +292,7 @@ test('módulo 1 com a equipe embutida: Sonnet high no ajust examina, Codex sem r
       const high = launches.find(l => l.phase === 'confirm' && l.task.includes('Achado critico do examinador'));
       const medium = launches.find(l => l.phase === 'confirm' && l.task.includes('Achado medio do examinador'));
       assert.ok(map && exam && high && medium);
-      for (const launch of [map, exam]) assert.deepEqual([launch.accountId, launch.profileId, launch.effort], [ajust, pSonnetHighAjust, 'high']);
+      for (const launch of [map, exam]) assert.deepEqual([launch.accountId, launch.profileId, launch.effort], [ajust, pSonnetMedAjust, 'medium']);
       // Confirmação pela reserva da equipe, em outra conta e sessão nova.
       assert.deepEqual([medium.accountId, medium.profileId], [max, pOpusMedMax]);
       // Achado alto: Opus 5.5 medium na vaga Opus da equipe, sessão distinta do examinador.
@@ -330,13 +330,13 @@ test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da M
     }
     await env.capacity.observeQuota(env.principal, ajust, {status: 'exhausted', source: 'fixture', ttlSeconds: 3600});
     await env.capacity.observeQuota(env.principal, max, {status: 'available', source: 'fixture', ttlSeconds: 3600});
-    const ids = {sonnetHighAjust: randomUUID(), sonnetMedMax: randomUUID(), opusMedMax: randomUUID()};
-    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetHighAjust, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    const ids = {sonnetMedAjust: randomUUID(), sonnetMedMax: randomUUID(), opusMedMax: randomUUID()};
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetMedAjust, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
     await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetMedMax, accountId: max, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
     await env.capacity.addProfile(env.principal, env.projectId, {id: ids.opusMedMax, accountId: max, model: 'claude-opus-5-5', effort: 'medium', role: 'specialist'});
     const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
       schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
-      roles: {specialist: {regular: [ids.sonnetHighAjust, ids.sonnetMedMax], emergency: [ids.opusMedMax]}},
+      roles: {specialist: {regular: [ids.sonnetMedAjust, ids.sonnetMedMax], emergency: [ids.opusMedMax]}},
     }));
     const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
     await env.capacity.assignPolicy(env.principal, mainContext, rev);
@@ -378,13 +378,13 @@ async function quotaJobRun(label: string, limited: (account: 'ajust' | 'max', at
       });
       await env.capacity.observeQuota(env.principal, id, {status: 'available', source: 'fixture', ttlSeconds: 3600});
     }
-    const ids = {sonnetHighAjust: randomUUID(), sonnetMedMax: randomUUID(), opusMedMax: randomUUID()};
-    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetHighAjust, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    const ids = {sonnetMedAjust: randomUUID(), sonnetMedMax: randomUUID(), opusMedMax: randomUUID()};
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetMedAjust, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
     await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetMedMax, accountId: max, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
     await env.capacity.addProfile(env.principal, env.projectId, {id: ids.opusMedMax, accountId: max, model: 'claude-opus-5-5', effort: 'medium', role: 'specialist'});
     const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
       schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
-      roles: {specialist: {regular: [ids.sonnetHighAjust, ids.sonnetMedMax], emergency: [ids.opusMedMax]}},
+      roles: {specialist: {regular: [ids.sonnetMedAjust, ids.sonnetMedMax], emergency: [ids.opusMedMax]}},
     }));
     const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
     await env.capacity.assignPolicy(env.principal, mainContext, rev);
@@ -601,7 +601,7 @@ test('política feita pelo combo: no módulo 1 o achado alto do examinador ganha
       const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
       await pending;
       const exam = launches.find(l => l.phase === 'exam'), high = launches.find(l => l.phase === 'confirm');
-      assert.deepEqual([exam?.accountId, exam?.model, exam?.effort], [team.ajust, 'claude-sonnet-5-5', 'high']);
+      assert.deepEqual([exam?.accountId, exam?.model, exam?.effort], [team.ajust, 'claude-sonnet-5-5', 'medium']);
       assert.deepEqual([high?.accountId, high?.profileId], [team.max, team.opusMax]);
       assert.notEqual(high?.sessionId, exam?.sessionId);
       const stored = (await env.db.pool.query<{payload: {verifier: {model: string} | null}}>('SELECT payload FROM ac_verify_findings WHERE run_id=$1', [begun.id])).rows;
@@ -632,7 +632,7 @@ test('política feita pelo combo: nos módulos 2 a 9 o Codex examina e o achado 
     const high = await reservations.reserveReviewer(examiner, {severity: 'alta', source: 'examinador', fromExaminer: true});
     assert.deepEqual([high.accountId, high.profileId, high.model], [team.max, team.opusMax, 'claude-opus-5-5']);
     await reservations.release(high, 'not_started');
-    // The ordinary confirmation is the other account's Sonnet high, the team's confirmer.
+    // The ordinary confirmation is the other account's Sonnet medium, the team's confirmer.
     const standard = await reservations.reserveReviewer(examiner, {severity: 'media', source: 'examinador', fromExaminer: true});
     assert.deepEqual([standard.accountId, standard.model], [team.ajust, 'claude-sonnet-5-5']);
     await reservations.release(standard, 'not_started');
@@ -650,7 +650,7 @@ test('confirmador da equipe esgotado no módulo 1: o relatório é parcial e diz
       mode: 'synthetic', eligibility: 'documented_supported', eligibilitySource: 'synthetic://examteam8', maxConcurrent: 4});
     await env.capacity.observeQuota(env.principal, ajust, {status: 'available', source: 'fixture', ttlSeconds: 3600});
     const high = randomUUID();
-    await env.capacity.addProfile(env.principal, env.projectId, {id: high, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: high, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
     const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
       schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2, roles: {specialist: {regular: [high], emergency: []}}}));
     const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());

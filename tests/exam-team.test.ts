@@ -42,7 +42,7 @@ test('sem accountRoles completos e sem examTeam: nenhum módulo muda (comportame
 test('equipe embutida: examinador, reservas, confirmador e reservas de cada módulo, nos tetos das contas', () => {
   const team = (module: typeof EXAM_TEAM_MODULES[number]) => resolveExamTeam(module, live, accounts)!;
   const seg = team('seguranca');
-  assert.deepEqual(short(seg.examiner), ['claude-sonnet-5-5 high ajust', 'claude-sonnet-5-5 medium max']);
+  assert.deepEqual(short(seg.examiner), ['claude-sonnet-5-5 medium ajust', 'claude-sonnet-5-5 medium max']);
   assert.deepEqual(short(seg.confirmer), ['gpt-6.2-sol medium chatgpt', 'claude-opus-5-5 medium max']);
   for (const module of ['banco', 'conformidade'] as const) {
     assert.deepEqual(short(team(module).examiner), ['claude-sonnet-5-5 medium ajust', 'claude-sonnet-5-5 medium max'], module);
@@ -50,7 +50,7 @@ test('equipe embutida: examinador, reservas, confirmador e reservas de cada mód
   }
   for (const module of ['qa', 'arquitetura', 'dependencias', 'prontidao', 'desempenho', 'documentacao'] as const) {
     assert.deepEqual(short(team(module).examiner), ['gpt-6.2-sol medium chatgpt', 'claude-sonnet-5-5 medium max'], module);
-    assert.deepEqual(short(team(module).confirmer), ['claude-sonnet-5-5 high ajust', 'claude-opus-5-5 medium max'], module);
+    assert.deepEqual(short(team(module).confirmer), ['claude-sonnet-5-5 medium ajust', 'claude-opus-5-5 medium max'], module);
   }
   const design = team('design');
   assert.deepEqual(short(design.examiner), ['claude-opus-5-5 medium max']);
@@ -67,7 +67,7 @@ test('equipe embutida: examinador, reservas, confirmador e reservas de cada mód
 });
 
 test('tetos das contas valem: assento acima do teto é pulado com o motivo, nunca rodado', () => {
-  const tight = {...roles, accountCaps: {'@claude': {maxEffort: 'medium' as const}, '@reserva': {models: ['claude-sonnet-5-5'], maxEffort: 'medium' as const}}};
+  const tight = {...roles, accountCaps: {'@claude': {models: ['claude-opus-5-5']}, '@reserva': {models: ['claude-sonnet-5-5'], maxEffort: 'medium' as const}}};
   const seg = resolveExamTeam('seguranca', tight, accounts)!;
   assert.deepEqual(short(seg.examiner), ['claude-sonnet-5-5 medium max']);
   assert.ok(seg.skipped.some(item => item.model === 'claude-sonnet-5-5' && item.account === '@claude' && item.reason === 'EXAM_TEAM_ACCOUNT_CAP_EXCEEDED'));
@@ -108,7 +108,7 @@ test('examTeam explícito: esquema estrito, confirmador distinto, módulo 1 só 
 test('perfis a preparar: cada assento resolvido uma vez, sem Gemini', () => {
   const seats = examTeamSeats(live, accounts);
   assert.deepEqual(seats.map(item => `${item.model} ${item.effort} ${item.label}`).sort(), [
-    'claude-opus-5-5 medium max', 'claude-sonnet-5-5 high ajust', 'claude-sonnet-5-5 medium ajust', 'claude-sonnet-5-5 medium max',
+    'claude-opus-5-5 medium max', 'claude-sonnet-5-5 medium ajust', 'claude-sonnet-5-5 medium max',
     'gpt-6.2-sol medium chatgpt',
   ]);
   assert.deepEqual(examTeamSeats(undefined, accounts), []);
@@ -309,7 +309,7 @@ test('Codex no exame: login só leitura e nunca renovado, sem ferramentas, sem g
   assert.doesNotMatch(codexBranch, /writeFile|copyFile|mkdtemp|refresh/);
 });
 
-test('regras do esquema: segurança, banco e LGPD nunca abaixo de medium; módulo 1 só Sonnet 5.5, high no ajust; contas resolvidas distintas', () => {
+test('regras do esquema: segurança, banco e LGPD nunca abaixo de medium; módulo 1 só Sonnet 5.5, medium ou acima no ajust; contas resolvidas distintas', () => {
   const issue = (value: unknown) => ExamTeam.safeParse(value).error?.issues.map(item => item.message);
   const sonnet = (effort: 'low' | 'medium' | 'high', account = '@claude') => ({provider: 'claude', model: 'claude-sonnet-5-5', effort, account}) as const;
   const sol = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', account: '@codex'} as const;
@@ -318,7 +318,8 @@ test('regras do esquema: segurança, banco e LGPD nunca abaixo de medium; módul
     assert.deepEqual(issue({[module]: {examiner: sonnet('medium'), confirmer: {...sol, effort: 'low'}}}), ['EXAM_TEAM_EFFORT_TOO_LOW'], module);
   }
   assert.equal(ExamTeam.safeParse({qa: {examiner: {...sol, effort: 'low'}, confirmer: sonnet('high')}}).success, true);
-  assert.deepEqual(issue({seguranca: {examiner: sonnet('medium'), confirmer: sol}}), ['EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED']);
+  assert.ok(ExamTeam.safeParse({seguranca: {examiner: sonnet('medium'), confirmer: sol}}).success);
+  assert.deepEqual(issue({seguranca: {examiner: sonnet('low'), confirmer: sol}}), ['EXAM_TEAM_EFFORT_TOO_LOW']);
   assert.deepEqual(issue({seguranca: {examiner: {...sonnet('high'), model: 'claude-opus-5-5'}, confirmer: sol}}), ['EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED']);
   assert.ok(ExamTeam.safeParse({seguranca: {examiner: sonnet('high'), reserves: [sonnet('medium', '@reserva')], confirmer: sol}}).success);
   // Sem `confirmer`, a primeira reserva é a titular e precisa ser distinta.
@@ -419,13 +420,17 @@ test('espera de cota da equipe: só pela conta do provedor que esgotou, nunca um
   assert.deepEqual(waits.map(item => [item.provider, item.accountId]), [['claude', claudeSeat.accountId]]);
 });
 
-test('módulo 1 no ajust por label ou id também só roda Sonnet 5.5 high: a regra vale na conta resolvida', () => {
+test('módulo 1 no ajust por label ou id também só roda Sonnet 5.5, medium ou acima: a regra vale na conta resolvida', () => {
   const sol = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', account: '@codex'} as const;
+  const issue = (value: unknown) => ExamTeam.safeParse(value).error?.issues.map(item => item.message);
   for (const account of ['ajust', ajust]) {
-    const examTeam = {seguranca: {examiner: {provider: 'claude', model: 'claude-sonnet-5-5', effort: 'medium', account} as const,
-      reserves: [], confirmer: sol, confirmerReserves: []}};
-    assert.ok(ExamTeam.safeParse(examTeam).success);
-    assert.throws(() => resolveExamTeam('seguranca', {...live, examTeam}, accounts), (error: Refusal) => error.code === 'EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED');
+    const examiner = {provider: 'claude', model: 'claude-sonnet-5-5', effort: 'medium', account} as const;
+    const examTeam = {seguranca: {examiner, reserves: [], confirmer: sol, confirmerReserves: []}};
+    assert.equal(resolveExamTeam('seguranca', {...live, examTeam}, accounts)!.examiner[0]!.effort, 'medium');
+    assert.deepEqual(issue({seguranca: {...examTeam.seguranca, examiner: {...examiner, model: 'claude-opus-5-5'}}}), ['EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED']);
+    assert.deepEqual(issue({seguranca: {...examTeam.seguranca, examiner: {...examiner, effort: 'low'}}}), ['EXAM_TEAM_EFFORT_TOO_LOW']);
   }
-  assert.equal(resolveExamTeam('seguranca', live, accounts)!.examiner[0]!.effort, 'high');
+  // A equipe embutida: Sonnet 5.5 medium no ajust examina o módulo 1 e confirma os módulos do Codex.
+  assert.equal(resolveExamTeam('seguranca', live, accounts)!.examiner[0]!.effort, 'medium');
+  assert.equal(resolveExamTeam('qa', live, accounts)!.confirmer[0]!.effort, 'medium');
 });

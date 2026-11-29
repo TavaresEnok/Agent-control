@@ -21,9 +21,9 @@ A equipe de exame fica em `examTeam` no `installation.json` (`src/exam-team.ts`)
 
 | Módulo | Examinador | Reservas do examinador | Confirmador (segunda opinião) | Reservas do confirmador |
 |---|---|---|---|---|
-| 1 segurança | Sonnet 5.5 `high` no ajust | Gemini, Sonnet 5.5 `medium` na Max | Codex `gpt-6.2-sol` `medium` | Gemini, Opus 5.5 `medium` na Max |
+| 1 segurança | Sonnet 5.5 `medium` no ajust | Gemini, Sonnet 5.5 `medium` na Max | Codex `gpt-6.2-sol` `medium` | Gemini, Opus 5.5 `medium` na Max |
 | 5 banco, 9 LGPD e licenças | Sonnet 5.5 `medium` no ajust | Gemini, Sonnet 5.5 `medium` na Max | Codex `gpt-6.2-sol` `medium` | Gemini, Opus 5.5 `medium` na Max |
-| 2, 3, 4, 6, 7, 8 | Codex `gpt-6.2-sol` `medium` | Gemini, Sonnet 5.5 `medium` na Max | Sonnet 5.5 `high` no ajust | Gemini, Opus 5.5 `medium` na Max |
+| 2, 3, 4, 6, 7, 8 | Codex `gpt-6.2-sol` `medium` | Gemini, Sonnet 5.5 `medium` na Max | Sonnet 5.5 `medium` no ajust | Gemini, Opus 5.5 `medium` na Max |
 | 10 design | Opus 5.5 `medium` na Max (cria, examina e faz a crítica visual) | nenhuma | Opus 5.5 `medium` na Max | nenhuma |
 
 Regras:

@@ -205,7 +205,7 @@ O `list` e a resposta de `apply` mostram, em cada vaga, a conta (com o label map
 
 #### Equipe de exame (`examTeam`)
 
-Quem examina e quem confirma cada módulo vem de `examTeam` no `installation.json` (`src/exam-team.ts`). Sem a chave, vale a equipe embutida sempre que `accountRoles` mapeia `claude`, `codex` e `reserva`: Sonnet 5.5 `high` no ajust examina o módulo 1, Sonnet 5.5 `medium` no ajust examina os módulos 5 e 9, o Codex `gpt-6.2-sol` `medium` examina os módulos 2, 3, 4, 6, 7 e 8, a confirmação é da outra conta e o design é Opus 5.5 `medium` na Max. A tabela completa está em [MODULOS-DE-VERIFICACAO.md](MODULOS-DE-VERIFICACAO.md#quem-examina-e-quem-confirma). Sem esses três papéis, os exames ficam como antes.
+Quem examina e quem confirma cada módulo vem de `examTeam` no `installation.json` (`src/exam-team.ts`). Sem a chave, vale a equipe embutida sempre que `accountRoles` mapeia `claude`, `codex` e `reserva`: Sonnet 5.5 `medium` no ajust examina os módulos 1, 5 e 9, o Codex `gpt-6.2-sol` `medium` examina os módulos 2, 3, 4, 6, 7 e 8, a confirmação é da outra conta e o design é Opus 5.5 `medium` na Max. A tabela completa está em [MODULOS-DE-VERIFICACAO.md](MODULOS-DE-VERIFICACAO.md#quem-examina-e-quem-confirma). Sem esses três papéis, os exames ficam como antes.
 
 Uma entrada por módulo (`seguranca`, `qa`, `arquitetura`, `dependencias`, `banco`, `prontidao`, `desempenho`, `documentacao`, `conformidade`, `design`) troca só aquele módulo:
 
