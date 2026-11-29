@@ -138,7 +138,7 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
         ...(avoid?.profileId ? {avoidProfileId: avoid.profileId} : {}),
         requiredModel: 'claude-opus-5-5',
         requiredEffort: 'medium',
-        ...(teamOpus ? {} : {firstAccountOnly: true}),
+        ...(teamOpus ? {admitTeamOnly: true} : {firstAccountOnly: true}),
         allowSameAccount: true,
         preferEmergencyFirst: true,
         unavailableCode: 'MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE',

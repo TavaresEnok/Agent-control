@@ -160,6 +160,14 @@ export function resolveExamTeam(module: ExamTeamModule, settings: ExamTeamSettin
   if (!entry) return null;
   const examiner = resolveExamChain([entry.examiner, ...entry.reserves], settings, accounts);
   const confirmer = resolveExamChain([...(entry.confirmer ? [entry.confirmer] : []), ...entry.confirmerReserves], settings, accounts);
+  if (module === 'seguranca') {
+    // A label or id naming the ajust account (@claude) must not bypass the rule: module 1 examines there at high only.
+    const ajustName = resolveAccountAlias('@claude', settings);
+    const ajust = ajustName === null ? undefined : accounts.find(row => row.id === ajustName) ?? accounts.find(row => row.label === ajustName && row.enabled);
+    if (ajust && examiner.seats.some(item => item.accountId === ajust.id && (item.model !== 'claude-sonnet-5-5' || item.effort !== 'high'))) {
+      throw new Refusal('EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED', 409);
+    }
+  }
   if (module !== 'design') {
     // The aliases may name the same account: the comparison is on the resolved accounts. The primary confirmer on the
     // primary examiner's account, or a confirmer reserve that is the examiner itself, refuses the team.
@@ -200,7 +208,7 @@ export function examTeamSeats(settings: ExamTeamSettings | undefined, accounts: 
     try { team = resolveExamTeam(module, settings, accounts); }
     catch (error) {
       // A module whose team refuses gets no profiles; its exam refuses with the same code when it runs.
-      if (error instanceof Refusal && error.code === 'EXAM_TEAM_CONFIRMER_NOT_DISTINCT') continue;
+      if (error instanceof Refusal && (error.code === 'EXAM_TEAM_CONFIRMER_NOT_DISTINCT' || error.code === 'EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED')) continue;
       throw error;
     }
     for (const item of [...(team?.examiner ?? []), ...(team?.confirmer ?? [])]) {

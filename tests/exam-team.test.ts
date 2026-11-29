@@ -416,3 +416,14 @@ test('espera de cota da equipe: só pela conta do provedor que esgotou, nunca um
   });
   assert.deepEqual(waits.map(item => [item.provider, item.accountId]), [['claude', claudeSeat.accountId]]);
 });
+
+test('módulo 1 no ajust por label ou id também só roda Sonnet 5.5 high: a regra vale na conta resolvida', () => {
+  const sol = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', account: '@codex'} as const;
+  for (const account of ['ajust', ajust]) {
+    const examTeam = {seguranca: {examiner: {provider: 'claude', model: 'claude-sonnet-5-5', effort: 'medium', account} as const,
+      reserves: [], confirmer: sol, confirmerReserves: []}};
+    assert.ok(ExamTeam.safeParse(examTeam).success);
+    assert.throws(() => resolveExamTeam('seguranca', {...live, examTeam}, accounts), (error: Refusal) => error.code === 'EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED');
+  }
+  assert.equal(resolveExamTeam('seguranca', live, accounts)!.examiner[0]!.effort, 'high');
+});

@@ -1,4 +1,4 @@
-import {codexAccessExpiresAt} from './exam-login.ts';
+import {codexAccessExpiresAt,readCredentialText} from './exam-login.ts';
 import {DISK_BLOCK_PERCENT,type SpaceVerdict} from './personal-disk.ts';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -118,12 +118,14 @@ export const CODEX_EXAM_TOKEN_WARNING_HOURS = 24;
 /** One notice per enabled Codex account whose access token (only its `exp` claim is read, never logged) expires within 24 h:
  * an exam would fail with EXAM_LOGIN_STALE and fall to the next reserve. Unreadable files and tokens without `exp` say nothing. */
 export async function codexExamTokenNotices(accountsRoot:string,accounts:readonly {id:string;provider:string}[],now:Date,installationFile='<instalação.json>',
- read:(path:string)=>Promise<string>=path=>readFile(path,'utf8')):Promise<HealthNotice[]>{
+ read:(path:string)=>Promise<string|undefined>=readCredentialText):Promise<HealthNotice[]>{
  const notices:HealthNotice[]=[];
  for(const account of accounts){
   if(account.provider!=='codex'||!/^[0-9a-f-]{36}$/.test(account.id))continue;
   let token:unknown;
-  try{token=(JSON.parse(await read(join(accountsRoot,account.id,'.codex','auth.json'))) as {tokens?:{access_token?:unknown}})?.tokens?.access_token;}
+  // Regular file only, no symlink followed, as the other login readers.
+  try{const text=await read(join(accountsRoot,account.id,'.codex','auth.json'));if(text===undefined)continue;
+   token=(JSON.parse(text) as {tokens?:{access_token?:unknown}})?.tokens?.access_token;}
   catch{continue;/* a missing or unreadable login is already reported by loginNotices */}
   const expiresAt=codexAccessExpiresAt(token);
   if(expiresAt===null)continue;

@@ -223,7 +223,9 @@ function partialMarkdown(partial: PartialStop): string[] {
   return [
     '## Relatório parcial',
     '',
-    `O exame parou ${partial.point}: o orçamento de ${partial.budget} chamadas do modelo acabou (${partial.calls} usadas). O que foi concluído está neste relatório; o resto ficou pendente e nada foi promovido a confirmado sem revisão.`,
+    partial.reason === 'EXAM_TEAM_CONFIRMER_UNAVAILABLE'
+      ? `Nenhum confirmador da equipe de exame estava disponível ${partial.point}: os achados abaixo ficaram prováveis, sem revisão independente. O exame não está completo.`
+      : `O exame parou ${partial.point}: o orçamento de ${partial.budget} chamadas do modelo acabou (${partial.calls} usadas). O que foi concluído está neste relatório; o resto ficou pendente e nada foi promovido a confirmado sem revisão.`,
     '',
     `- Arquivos pendentes: ${partial.pendingFiles.length}. A lista está em cobertura.md.`,
     `- Achados sem revisão independente: ${partial.unreviewed.length}.`,

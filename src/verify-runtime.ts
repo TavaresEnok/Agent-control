@@ -597,6 +597,11 @@ async function examine(
           plan.teamUnavailable = (error as Refusal & {lastCode?: string}).lastCode ?? error.code;
           return undefined;
         }
+        // A team retry on a reserve spent the last call: the finding stays unreviewed and the report is partial.
+        if (error instanceof Error && error.message === 'VERIFY_MODEL_BUDGET') {
+          stopAt('confirmacao', `no achado ${finding.file}:${finding.line ?? '-'}`);
+          return undefined;
+        }
         throw error;
       }
       let confirm;
@@ -655,6 +660,8 @@ async function examine(
   const strip = takeExamStripNote(intent.id);
   if (strip) notes.push(strip);
   const stopped = stop as {phase: PartialStop['phase']; point: string} | null;
+  // Findings left probable because no team confirmer was available: never a complete, clean security exam.
+  const teamUnreviewed = plans.filter(plan => 'teamUnavailable' in plan && plan.teamUnavailable).length;
   const partial: PartialStop | undefined = stopped ? {
     phase: stopped.phase,
     reason: 'VERIFY_MODEL_BUDGET',
@@ -663,10 +670,19 @@ async function examine(
     calls: trackedCalls.count,
     pendingFiles: [...pending].sort(),
     unreviewed,
+  } : teamUnreviewed ? {
+    phase: 'confirmacao',
+    reason: TEAM_CONFIRMER_UNAVAILABLE,
+    point: 'na confirmação',
+    budget: modelCallBudget,
+    calls: trackedCalls.count,
+    pendingFiles: [...pending].sort(),
+    unreviewed,
   } : undefined;
   // What matters most leads the note, because the stored summary is clipped.
   const headline: string[] = [];
-  if (partial) headline.push(`Relatório parcial: parou ${partial.point} por falta de orçamento (${partial.calls} de ${partial.budget} chamadas); ${partial.pendingFiles.length} arquivos pendentes e ${partial.unreviewed.length} achados sem revisão.`);
+  if (teamUnreviewed) headline.push(`${teamUnreviewed} achados sem revisão independente: nenhum confirmador da equipe disponível.`);
+  if (partial?.reason === 'VERIFY_MODEL_BUDGET') headline.push(`Relatório parcial: parou ${partial.point} por falta de orçamento (${partial.calls} de ${partial.budget} chamadas); ${partial.pendingFiles.length} arquivos pendentes e ${partial.unreviewed.length} achados sem revisão.`);
   const toolResults = input.toolResults ?? [];
   for (const tool of toolResults) {
     if (tool.state === 'indisponivel') headline.push(`Ferramenta ${tool.name} indisponível: ${tool.reason ?? 'sem motivo'}.`);
@@ -844,7 +860,7 @@ async function reserveAndRun(
         ? {
             requiredModel: 'claude-opus-5-5',
             requiredEffort: 'medium',
-            ...(opusAccounts ? {} : {firstAccountOnly: true}),
+            ...(opusAccounts ? {admitTeamOnly: true} : {firstAccountOnly: true}),
             allowSameAccount: true,
             preferEmergencyFirst: true,
             unavailableCode: 'MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE',
@@ -855,7 +871,7 @@ async function reserveAndRun(
               requiredModel: chosenReviewer.model,
               requiredEffort: chosenReviewer.effort,
               // With an exam team the confirmation is always another account's; without one, as before.
-              ...(team ? {avoidReviewerAccountIds: avoidAccounts ?? []} : {allowSameAccount: true}),
+              ...(team ? {avoidReviewerAccountIds: avoidAccounts ?? [], admitTeamOnly: true} : {allowSameAccount: true}),
               unavailableCode: 'VERIFY_REVIEWER_UNAVAILABLE',
             }
           : {
@@ -1013,7 +1029,11 @@ async function runTeamSeat(
       thrown = error;
       const code = error instanceof Refusal ? error.code : '';
       const item = chain.find(entry => entry.accountId === seat.accountId && entry.model === seat.model);
-      if (item && seatFailures.has(code) && !signal?.aborted) {
+      // A timeout or provider failure takes the seat out only when the supervisor proved the job exited; an unproven job
+      // stops the exam (the rule of module-exam-native.ts).
+      const proven = (error as {examJobExited?: unknown}).examJobExited === true;
+      const needsProof = code === 'MODULE_EXAM_TIMEOUT' || code === 'MODULE_EXAM_PROVIDER_FAILED';
+      if (item && seatFailures.has(code) && !signal?.aborted && (!needsProof || proven)) {
         state.skips.add(examSeatKey(item));
         state.lastCode = code;
         onSkip(item, code);

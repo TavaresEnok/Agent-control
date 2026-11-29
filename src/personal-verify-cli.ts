@@ -193,7 +193,7 @@ export async function runPersonalVerifySession(
     // The report is saved either way. Only the job's own outcome says it is complete: without it, the exam is not called done.
     if(outcome?.status!=='done'){
      const why=[...(outcome?.pending?[outcome.pending+' de '+outcome.total+' arquivos sem julgamento']:[]),
-      ...(outcome?.partial?['relatório parcial por falta de orçamento de chamadas do modelo']:[])];
+      ...(outcome?.partial?[outcome.partialReason==='EXAM_TEAM_CONFIRMER_UNAVAILABLE'?'achados sem revisão independente, nenhum confirmador da equipe disponível':'relatório parcial por falta de orçamento de chamadas do modelo']:[])];
      console.log('Verificação '+started.id+' incompleta: '+(why.length?why.join('; '):'o exame não devolveu o resultado')+'.');
      incomplete=new Refusal('VERIFY_EXAM_INCOMPLETE');
     }else console.log('Verificação '+started.id+' concluída.');

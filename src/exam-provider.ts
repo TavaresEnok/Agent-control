@@ -335,19 +335,20 @@ async function specialistExamPlanFrom(
 ): Promise<SpecialistExamPlan> {
   const specialist = row?.snapshot?.roles?.specialist;
   const teamOnly = new Set(Array.isArray(row?.snapshot?.teamOnlyProfiles) ? row.snapshot.teamOnlyProfiles.filter((id): id is string => typeof id === 'string') : []);
-  const regular = Array.isArray(specialist?.regular) ? specialist.regular.filter((id): id is string => typeof id === 'string') : [];
+  const regularAll = Array.isArray(specialist?.regular) ? specialist.regular.filter((id): id is string => typeof id === 'string') : [];
   const emergencyAll = Array.isArray(specialist?.emergency) ? specialist.emergency.filter((id): id is string => typeof id === 'string') : [];
-  // Team-only profiles stay out of every generic choice (examiner, reviewer, priority account); only `profiles` lists them,
-  // for the exam team, which reserves them by requiredProfileId.
+  // Team-only profiles stay out of every generic choice (examiner, create, reviewer, priority account), in either chain;
+  // only `profiles` lists them, flagged, for the exam team and the reservations that admit them by exact profile.
+  const regular = regularAll.filter(id => !teamOnly.has(id));
   const emergency = emergencyAll.filter(id => !teamOnly.has(id));
   const all = [...regular, ...emergency];
-  if (all.length === 0 && emergencyAll.length === 0) return {hasClaude: false, reviewerProfileIds: [], accountByProfileId: {}, profiles: []};
+  if (regularAll.length === 0 && emergencyAll.length === 0) return {hasClaude: false, reviewerProfileIds: [], accountByProfileId: {}, profiles: []};
   const profiles = (await pool.query(
     `SELECT p.id::text AS id, p.model, p.effort, a.provider, p.account_id::text AS account_id
      FROM ac_profiles p
      JOIN ac_accounts a ON a.id=p.account_id
      WHERE p.id = ANY($1::uuid[])`,
-    [[...regular, ...emergencyAll]],
+    [[...regularAll, ...emergencyAll]],
   )).rows as SpecialistProfileRow[];
   const byId = new Map(profiles.map(item => [item.id, item]));
   const allowedSet = allowedAccounts ? new Set(allowedAccounts) : undefined;
@@ -363,7 +364,7 @@ async function specialistExamPlanFrom(
   }
   const primaryClaudeAccountId = firstClaudeAccountInPolicy(all, byId, allowedSet);
   const orderedProfiles: SpecialistProfileDetail[] = [];
-  for (const [chain, list] of [['regular', regular], ['emergency', emergencyAll]] as const) {
+  for (const [chain, list] of [['regular', regularAll], ['emergency', emergencyAll]] as const) {
     for (const id of list) {
       const item = byId.get(id);
       const accountId = accountByProfileId[id];
@@ -483,6 +484,9 @@ export async function reserveSpecialistExamSeat(input: {
   requiredEffort?: string;
   firstAccountOnly?: boolean;
   allowSameAccount?: boolean;
+  /** Exam team: team-only profiles (policy `teamOnlyProfiles`) are candidates too, and every candidate is reserved by its exact
+   * profile (requiredProfileId), in order, the next one when Capacity has no eligible capacity on it. */
+  admitTeamOnly?: boolean;
   preferEmergencyFirst?: boolean;
   unavailableCode?: string;
   capacityWait?: ExamCapacityWaitOptions;
@@ -531,6 +535,8 @@ export async function reserveSpecialistExamSeat(input: {
     projectRestriction !== undefined
     && plan.profiles.some(p => p.provider === 'claude')
     && !plan.hasClaude
+    // Team-only profiles are not in the generic lists: with admitTeamOnly the candidates below decide.
+    && !(input.admitTeamOnly && plan.profiles.some(p => p.provider === 'claude' && p.teamOnly))
   ) {
     throw new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409);
   }
@@ -552,8 +558,9 @@ export async function reserveSpecialistExamSeat(input: {
       ? [...plan.profiles.filter(p => p.chain === 'emergency'), ...plan.profiles.filter(p => p.chain === 'regular')]
       : plan.profiles;
     const avoidProfileSet = new Set(avoidProfiles);
+    const avoidAccountSet = !input.allowSameAccount && input.admitTeamOnly ? new Set(avoidReviewerAccounts) : new Set<string>();
     const matching = ordered.filter(p =>
-      p.provider === 'claude' && !p.teamOnly
+      p.provider === 'claude' && (!p.teamOnly || input.admitTeamOnly === true) && !avoidAccountSet.has(p.accountId)
       && (!targetAccounts || targetAccounts.includes(p.accountId))
       && (input.requiredModel === undefined || p.model === input.requiredModel)
       && (input.requiredEffort === undefined || p.effort === input.requiredEffort)
@@ -565,8 +572,25 @@ export async function reserveSpecialistExamSeat(input: {
       .filter(p => (!targetAccounts || targetAccounts.includes(p.accountId)) && !matchingIds.has(p.id))
       .map(p => p.id);
     const combinedAvoidProfiles = uniqueReservationIds(avoidProfiles, nonMatchingOnTarget).slice(0, MAX_AVOID_PROFILES);
-    let reserved: ReservedSeatGrant;
-    try {
+    let reserved: ReservedSeatGrant | undefined;
+    if (input.admitTeamOnly) {
+      for (const candidate of matching) {
+        try {
+          reserved = await reserveWithCapacityQueue({
+            capacity: input.capacity, ledger: input.ledger, principal: input.principal, authority: input.authority,
+            ...(input.capacityWait ? {capacityWait: input.capacityWait} : {}),
+            ...(input.lane ? {lane: input.lane} : {}),
+            request: {intentId: input.intentId, contextId: input.authority.contextId, role: 'specialist', provider: 'claude',
+              allowedAccounts: [candidate.accountId], requiredProfileId: candidate.id},
+          });
+          break;
+        } catch (error) {
+          if (error instanceof Refusal && ['NO_ELIGIBLE_CAPACITY', 'ROLE_NOT_CONFIGURED', 'PROVIDER_USAGE_LIMIT'].includes(error.code)) continue;
+          throw error;
+        }
+      }
+      if (!reserved) throw new Refusal(unavailableCode, 409);
+    } else try {
       reserved = await reserveWithCapacityQueue({
         capacity: input.capacity,
         ledger: input.ledger,

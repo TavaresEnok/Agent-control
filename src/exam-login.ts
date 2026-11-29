@@ -550,7 +550,7 @@ function nonEmpty(value: unknown): value is string {
 }
 
 /** Regular file only. A symlink or a missing file is `undefined` and is not followed. */
-async function readCredentialText(file: string): Promise<string | undefined> {
+export async function readCredentialText(file: string): Promise<string | undefined> {
   let handle: FileHandle;
   try {
     handle = await open(file, READ_OWN);

@@ -194,7 +194,9 @@ export type VerificationProgress = {
 };
 
 /** How a job that saved its report ended: `incomplete` when files stayed without the examiner's judgment or the report is partial. */
-export type VerifyJobOutcome = {status: 'done' | 'incomplete'; pending: number; total: number; partial: boolean};
+export type VerifyJobOutcome = {status: 'done' | 'incomplete'; pending: number; total: number; partial: boolean;
+  /** Why the report is partial: the call budget, or no exam-team confirmer left. */
+  partialReason?: 'VERIFY_MODEL_BUDGET' | 'EXAM_TEAM_CONFIRMER_UNAVAILABLE'};
 
 type ReadyVerification = {
   simple?:boolean;
@@ -777,7 +779,9 @@ async function runJob(input: {
       const result = ready.staticPolicy
         ? await runResolvedPersonalSecurityVerification(verification)
         : await runSecurityVerification(verification);
-      if (result.partial) state.note = `Relatório parcial: parou ${result.partial.point} por falta de orçamento de chamadas do modelo.${state.note ? ` ${state.note}` : ''}`;
+      if (result.partial) state.note = (result.partial.reason === 'EXAM_TEAM_CONFIRMER_UNAVAILABLE'
+        ? `Relatório parcial: ${result.partial.unreviewed.length} achados sem revisão independente, nenhum confirmador da equipe disponível.`
+        : `Relatório parcial: parou ${result.partial.point} por falta de orçamento de chamadas do modelo.`) + (state.note ? ` ${state.note}` : '');
       const pending = result.pendingFiles.length;
       if (pending) state.note = `Exame incompleto: ${pending} de ${result.examFiles} arquivos sem julgamento do examinador.${state.note ? ` ${state.note}` : ''}`;
       const unavailable = collected.tools.filter(tool => tool.state === 'indisponivel' || tool.state === 'truncada');
@@ -790,7 +794,8 @@ async function runJob(input: {
       state.modelCalls = modelCalls.count;
       state.durationMs = Date.now() - startedMs;
       await writePrivateFile(progressPath, renderProgress(state));
-      return {status: state.status, pending, total: result.examFiles, partial: Boolean(result.partial)};
+      return {status: state.status, pending, total: result.examFiles, partial: Boolean(result.partial),
+        ...(result.partial ? {partialReason: result.partial.reason} : {})};
     } catch (error) {
       try {
         await progressWrites;

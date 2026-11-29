@@ -15,6 +15,10 @@ import {Ledger} from '../src/ledger.ts';
 import {beginPersonalVerification, resolvePersonalVerification as resolveVerification} from '../src/verify-command.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 import {createModuleExamFixture} from './fixtures/module-exam-native.ts';
+import {applyPersonalCombo} from '../src/personal-combos.ts';
+import {loadExamTeam} from '../src/exam-team.ts';
+import {createModuleExamReservations} from '../src/module-exam-native.ts';
+import type {Command} from '../src/contracts.ts';
 
 // The fixtures pin a made-up image ID: the exam's dependency check gets a Docker that has it, instead of the host's.
 const fixtureDocker = async () => '';
@@ -481,6 +485,116 @@ test('módulo 1 com a equipe: o revisor escolhido pelo projeto (economy.security
       const confirm = launches.find(l => l.phase === 'confirm');
       assert.deepEqual([confirm?.accountId, confirm?.profileId], [max, ids.other]);
       assert.ok(launches.filter(l => l.phase !== 'confirm').every(l => l.accountId === ajust));
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+});
+
+/** A fresh project on equilibrado: every exam-team profile is created by the combo and marked team-only. */
+async function comboBuiltTeam(label: string) {
+  const env = await setupEnvironment(label, {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
+  const ajust = randomUUID(), max = randomUUID(), codex = randomUUID();
+  for (const [id, provider, label2] of [[ajust, 'claude', 'ajust'], [max, 'claude', 'max'], [codex, 'codex', 'chatgpt']] as const) {
+    await env.capacity.addAccount(env.principal, env.projectId, {
+      id, provider, label: label2, resourceIdentity: `${provider}:${id}`, mode: 'synthetic',
+      eligibility: 'documented_supported', eligibilitySource: 'synthetic://' + label, maxConcurrent: 4,
+    });
+    await env.capacity.observeQuota(env.principal, id, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+  }
+  const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+  const settings = {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}};
+  const applied = await applyPersonalCombo(env.db, env.principal, env.projectId, 'equilibrado', env.dataDirectory, settings);
+  const snapshot = CapacityPolicy.parse((await env.db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',
+    [env.projectId, applied.revision])).rows[0].snapshot);
+  const profileOf = async (accountId: string, model: string, effort: string) => (await env.db.pool.query<{id: string}>(
+    "SELECT id::text AS id FROM ac_profiles WHERE account_id=$1 AND model=$2 AND effort=$3 AND role='specialist'", [accountId, model, effort])).rows[0]!.id;
+  return {env, ajust, max, codex, mainContext, settings, snapshot, opusMax: await profileOf(max, 'claude-opus-5-5', 'medium')};
+}
+
+test('política feita pelo combo: no módulo 1 o achado alto do examinador ganha a segunda opinião do Opus medium só da equipe', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const team = await comboBuiltTeam('examteam6');
+  const {env} = team;
+  try {
+    assert.ok(team.snapshot.teamOnlyProfiles?.includes(team.opusMax));
+    const {supervisor, launches} = createRecordingSupervisor(env.db, [team.ajust, team.max], [{title: 'Achado critico do examinador', severity: 'alta'}]);
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+      composeRuntime: async () => ({executions: [supervisor]}) as never,
+    });
+    try {
+      let pending = Promise.resolve();
+      const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
+      await pending;
+      const exam = launches.find(l => l.phase === 'exam'), high = launches.find(l => l.phase === 'confirm');
+      assert.deepEqual([exam?.accountId, exam?.model, exam?.effort], [team.ajust, 'claude-sonnet-5-5', 'high']);
+      assert.deepEqual([high?.accountId, high?.profileId], [team.max, team.opusMax]);
+      assert.notEqual(high?.sessionId, exam?.sessionId);
+      const stored = (await env.db.pool.query<{payload: {verifier: {model: string} | null}}>('SELECT payload FROM ac_verify_findings WHERE run_id=$1', [begun.id])).rows;
+      assert.deepEqual(stored.map(row => row.payload.verifier?.model), ['claude-opus-5-5']);
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+});
+
+test('política feita pelo combo: nos módulos 2 a 9 o Codex examina e o achado alto vai ao Opus medium só da equipe', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const team = await comboBuiltTeam('examteam7');
+  const {env} = team;
+  try {
+    const authority = await env.db.acquire(env.principal, team.mainContext, randomUUID(), 'examteam7', 60);
+    const command: Command = {schemaVersion: 1, intentId: randomUUID(), deliveryAttemptId: randomUUID(), contextId: team.mainContext,
+      policyRevision: Number((await env.db.pool.query('SELECT capacity_policy_revision FROM ac_contexts WHERE id=$1', [team.mainContext])).rows[0].capacity_policy_revision),
+      action: 'plan.start', payload: {workflow: 'baseline-synthetic-v1', messageRef: 'encrypted:examteam7'}};
+    const intentId = (await env.db.accept(env.principal, command, authority, 'api')).id;
+    const resolvedTeam = await loadExamTeam(env.db.pool, env.principal, 'qa', team.settings);
+    const reservations = createModuleExamReservations({ledger: env.db, principal: env.principal, authority, intentId, module: 'qa',
+      team: resolvedTeam, supportedSeats: new Map([['claude', new Set([team.ajust, team.max])], ['codex', new Set([team.codex])]])});
+    const examiner = await reservations.reserve('examiner');
+    assert.deepEqual([examiner.provider, examiner.accountId, examiner.model], ['codex', team.codex, 'gpt-6.2-sol']);
+    await reservations.release(examiner, 'not_started');
+    const high = await reservations.reserveReviewer(examiner, {severity: 'alta', source: 'examinador', fromExaminer: true});
+    assert.deepEqual([high.accountId, high.profileId, high.model], [team.max, team.opusMax, 'claude-opus-5-5']);
+    await reservations.release(high, 'not_started');
+    // The ordinary confirmation is the other account's Sonnet high, the team's confirmer.
+    const standard = await reservations.reserveReviewer(examiner, {severity: 'media', source: 'examinador', fromExaminer: true});
+    assert.deepEqual([standard.accountId, standard.model], [team.ajust, 'claude-sonnet-5-5']);
+    await reservations.release(standard, 'not_started');
+  } finally {
+    await env.close();
+  }
+});
+
+test('confirmador da equipe esgotado no módulo 1: o relatório é parcial e diz que nenhum confirmador estava disponível', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const env = await setupEnvironment('examteam8', {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
+  try {
+    await env.capacity.registerModel(env.principal, {provider: 'claude', model: 'claude-sonnet-5-5', efforts: ['medium', 'high'], roles: [...roles], source: 'synthetic://examteam8'});
+    const ajust = randomUUID();
+    await env.capacity.addAccount(env.principal, env.projectId, {id: ajust, provider: 'claude', label: 'ajust', resourceIdentity: `claude:${ajust}`,
+      mode: 'synthetic', eligibility: 'documented_supported', eligibilitySource: 'synthetic://examteam8', maxConcurrent: 4});
+    await env.capacity.observeQuota(env.principal, ajust, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+    const high = randomUUID();
+    await env.capacity.addProfile(env.principal, env.projectId, {id: high, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+      schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2, roles: {specialist: {regular: [high], emergency: []}}}));
+    const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+    await env.capacity.assignPolicy(env.principal, mainContext, rev);
+    const {supervisor} = createRecordingSupervisor(env.db, [ajust], [{title: 'Achado medio', severity: 'media'}]);
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {composeRuntime: async () => ({executions: [supervisor]}) as never});
+    try {
+      let pending = Promise.resolve();
+      let outcome: {status: string; partial: boolean; partialReason?: string} | undefined;
+      const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; },
+        onOutcome(value) { outcome = value; }});
+      await pending;
+      assert.deepEqual([outcome?.status, outcome?.partial, outcome?.partialReason], ['incomplete', true, 'EXAM_TEAM_CONFIRMER_UNAVAILABLE']);
+      const run = (await env.db.pool.query<{report_dir: string}>('SELECT report_dir FROM ac_verify_runs WHERE id=$1', [begun.id])).rows[0]!;
+      const readme = await readFile(join(run.report_dir, 'README.md'), 'utf8');
+      assert.match(readme, /1 achados sem revisão independente: nenhum confirmador da equipe disponível/);
+      assert.match(readme, /Nenhum confirmador da equipe de exame estava disponível/);
     } finally {
       await resolved.close();
     }

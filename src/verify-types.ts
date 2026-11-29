@@ -149,7 +149,8 @@ export type ToolResult = z.infer<typeof ToolResult>;
 /** Where a budget stop left the exam. Absent when the exam ran to the end. */
 export const PartialStop = z.object({
   phase: z.enum(['mapa', 'exame', 'confirmacao']),
-  reason: z.literal('VERIFY_MODEL_BUDGET'),
+  /** VERIFY_MODEL_BUDGET: the call budget ended. EXAM_TEAM_CONFIRMER_UNAVAILABLE: no confirmer of the exam team was left. */
+  reason: z.enum(['VERIFY_MODEL_BUDGET', 'EXAM_TEAM_CONFIRMER_UNAVAILABLE']),
   point: z.string().min(1).max(200),
   budget: z.number().positive(),
   calls: z.number().int().nonnegative(),
