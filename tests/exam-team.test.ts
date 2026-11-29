@@ -390,6 +390,38 @@ test('amostra de achados de examinadores diferentes: o confirmador evita a conta
   assert.deepEqual(sample.examiners.map(item => item.profileId).sort(), examiners.map(item => item.profileId).sort());
 });
 
+test('titular sem cota com volta marcada e reserva com login recusado: o exame espera a volta do titular e continua', async () => {
+  const titular = seatOf('codex', 'gpt-6.2-sol'), reserve = seatOf('claude', 'claude-sonnet-5-5');
+  const out = new Map<string, number>(); // account -> back (Infinity: out until the end)
+  const waits: {provider: string; accountId?: string}[] = [];
+  let titularFailures = 1;
+  const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), findings: [], commit: 'a'.repeat(40), scope: false,
+    map: {files: [{file: 'src/m.ts', code: body, reason: null}], routes: []},
+    reserve: async () => {
+      for (const seat of [titular, reserve]) if (!out.has(seat.accountId)) return {...seat, grantId: randomUUID()};
+      throw new Refusal('EXAM_TEAM_SEATS_SKIPPED');
+    },
+    release: async () => {},
+    examinerFallback: (seat, code) => {
+      out.set(seat.accountId, code === 'PROVIDER_USAGE_LIMIT' ? 1_000 : Infinity);
+      return [titular, reserve].some(item => !out.has(item.accountId));
+    },
+    examinerQuotaBack: () => { const backs = [...out.values()].filter(back => back !== Infinity); return backs.length ? Math.min(...backs) : null; },
+    resetExaminerSkips: () => { for (const [id, back] of out) if (back !== Infinity) out.delete(id); },
+    waitForClaudeQuota: async context => { waits.push(context); return true; },
+    worker: {run: async call => {
+      if (call.provider === 'codex' && titularFailures-- > 0) throw examJobExited(new Refusal('PROVIDER_USAGE_LIMIT'));
+      if (call.provider === 'claude') throw examJobExited(new Refusal('PROVIDER_AUTH_FAILED'));
+      const task = JSON.parse(call.task);
+      return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: []});
+    }},
+  });
+  // A última queda foi de login, mas o titular volta por cota: a espera não nomeia a conta do login recusado.
+  assert.deepEqual(waits.map(item => [item.provider, item.accountId]), [['unknown', undefined]]);
+  assert.equal(result.stopped, null);
+  assert.ok(result.coverage.every(row => row.status === 'lido' && row.examiner?.provider === 'codex'));
+});
+
 test('espera de cota da equipe: só pela conta do provedor que esgotou, nunca um Claude por padrão', async () => {
   const titular = seatOf('codex', 'gpt-6.2-sol');
   let gone = false;

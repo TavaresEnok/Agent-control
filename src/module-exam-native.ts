@@ -840,6 +840,7 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
         ...(team ? {sameProviderConfirmer: true, seatSkips: () => seatSkips} : {}),
         ...(reservations.examinerFallback ? {examinerFallback: reservations.examinerFallback} : {}),
         ...(reservations.resetExaminerSkips ? {resetExaminerSkips: reservations.resetExaminerSkips} : {}),
+        ...(reservations.examinerQuotaBack ? {examinerQuotaBack: reservations.examinerQuotaBack} : {}),
         now: () => clock.now(), seatResetAt: accountId => examAccountResetAt(input.ledger, accountId),
         ...(input.maxModelCalls !== undefined ? {maxModelCalls: input.maxModelCalls} : {}),
         ...(input.preflight ? {preflight: input.preflight} : {}),

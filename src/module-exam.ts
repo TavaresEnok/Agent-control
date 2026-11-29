@@ -157,6 +157,9 @@ export type ModuleExamInput = {
   examinerFallback?: (seat: ModuleExamSeat, code: string) => boolean | Promise<boolean>;
   /** After a quota wait the examiner seats taken out by a quota limit come back. */
   resetExaminerSkips?: () => void;
+  /** Exam team: when the first examiner seat out on a quota limit comes back (epoch ms), or null when none will. With every
+   * seat out, the exam waits for it whatever code took out the last seat (a login failure after a quota limit, say). */
+  examinerQuotaBack?: () => number | null;
   /** Clock of the timed seat skips (tests). Default Date.now. */
   now?: () => number;
   /** The account's recorded quota reset (epoch ms), for a confirmer seat taken out by a quota limit. */
@@ -569,9 +572,15 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           const raw = failure(error);
           // Every examiner seat of the team was taken out by this exam: the failure that took out the last one stands.
           const code = !seat && raw === 'EXAM_TEAM_SEATS_SKIPPED' ? lastExaminerSkip ?? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : raw;
+          // Team: true when another examiner seat is free now, false when this failure took out the last one.
+          const tookOut = seat && (!launched || exited) && EXAM_SEAT_WIDE_FAILURES.has(code) && input.examinerFallback
+            ? await input.examinerFallback(seat, code) : null;
+          const teamAllOut = tookOut === false || (!seat && raw === 'EXAM_TEAM_SEATS_SKIPPED');
+          // Every seat is out but one comes back at its quota reset: wait for it, whatever code took out the last seat.
+          const quotaBack = teamAllOut && input.waitForClaudeQuota && input.examinerQuotaBack?.() != null;
           if (!seat && capacityRefusal(code) && held > 0) {
             sibling = siblingSeat();
-          } else if (seat && (!launched || exited) && EXAM_SEAT_WIDE_FAILURES.has(code) && await input.examinerFallback?.(seat, code)) {
+          } else if (tookOut === true && seat) {
             // The account is out of quota or its login is stale or refused: the next reserve examines the same files. A quota
             // limit is timed: the seat comes back at the reset (or after 15 minutes) and is tried first again.
             lastExaminerSkip = code;
@@ -583,11 +592,13 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
               notes.add(`${examinerName(seat)} fora deste exame até o fim: ${code}. A reserva seguinte examina.`);
             }
             fallback = true;
-          } else if (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota
+          } else if (quotaBack || (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota
             // A team waits for whichever seat comes back first, of any provider; the waiter decides.
-            && (input.examinerFallback ? Boolean(seat ?? lastExaminerSeat) : (!seat || seat.provider === 'claude'))) {
+            && (input.examinerFallback ? Boolean(seat ?? lastExaminerSeat) : (!seat || seat.provider === 'claude')))) {
             if (seat && input.examinerFallback) { lastExaminerSkip = code; lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId}; }
-            waitSeat = seat ? {provider: seat.provider, accountId: seat.accountId} : input.examinerFallback ? lastExaminerSeat : null;
+            // A wait after a non-quota code names no account: only the team's earliest quota return is waited for.
+            waitSeat = code !== 'PROVIDER_USAGE_LIMIT' ? null
+              : seat ? {provider: seat.provider, accountId: seat.accountId} : input.examinerFallback ? lastExaminerSeat : null;
             waiting = true;
           } else {
             if (seat && input.examinerFallback && EXAM_SEAT_WIDE_FAILURES.has(code)) { lastExaminerSkip = code; lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId}; }
