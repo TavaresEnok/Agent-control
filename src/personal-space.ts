@@ -480,9 +480,9 @@ export function carryDockerFigures(report: SpaceReport, previous: unknown): Spac
     problems: [...report.problems, `Docker sem medição: mantidos os números de imagens, contêineres e volumes da medição de ${from}${since}`]};
 }
 
-/** Grava o último resultado em <dataDirectory>/space-last.json (0600, troca atômica), lido pelo portão de admissão.
+/** Grava o último resultado em <dataDirectory>/space-last.json (0600, troca atômica), lido pelo vigia e por outros leitores (`acBytes`, `budgetGB`).
  * Leitura com o Docker sem medição herda os números do Docker da anterior ({@link carryDockerFigures}); sem anterior, fica
- * gravada como incompleta e o portão não a trata como válida. */
+ * gravada como incompleta e o vigia a mede de novo. */
 export async function writeSpaceRecord(dataDirectory: string, report: SpaceReport): Promise<string> {
   const path = join(dataDirectory, SPACE_RECORD_FILE), temporary = path + '.' + process.pid + '.tmp';
   let previous: unknown = null;
@@ -497,11 +497,10 @@ export async function writeSpaceRecord(dataDirectory: string, report: SpaceRepor
 }
 
 const gb = gbText;
-const stateText: Record<SpaceState, string> = {ok: 'dentro do orçamento', alerta: 'em alerta', acima: 'ACIMA do orçamento'};
 
 export function renderSpaceReport(report: SpaceReport, options: {byProject?: boolean; installationFile?: string} = {}): string[] {
   const file = options.installationFile ?? '<instalação.json>';
-  const lines = [`Agent Control: ${gb(report.acBytes)} de ${gb(report.budgetGB * GB)} (${Math.round(100 * report.acBytes / (report.budgetGB * GB))}%), ${stateText[report.state]}. Projetos fora da conta.`];
+  const lines = [`Agent Control: ${gb(report.acBytes)} (meta de ${gb(report.budgetGB * GB)}). Projetos fora da conta.`];
   for (const item of report.categories) {
     lines.push(`  ${item.label}: ${gb(item.bytes)}`);
     for (const detail of item.detail?.slice(0, 5) ?? []) if (detail.bytes >= 0.05 * GB) lines.push(`      ${detail.name}: ${gb(detail.bytes)}`);
@@ -512,29 +511,22 @@ export function renderSpaceReport(report: SpaceReport, options: {byProject?: boo
     lines.push(`  ${project.label} (${project.id.slice(0, 8)}): ${gb(project.bytes)}`);
     for (const part of project.parts) lines.push(`      ${part.key}: ${gb(part.bytes)}`);
   }
-  if (report.state === 'acima') lines.push(`Novos exames e trabalhadores ficam bloqueados (PERSONAL_SPACE_BUDGET_EXCEEDED). Rode a retenção: npm run personal:maintenance -- ${file} --retencao-automatica (prévia) e depois com --aplicar.`);
-  else if (report.state === 'alerta') lines.push(`Perto do orçamento. Confira a retenção: npm run personal:maintenance -- ${file} --retencao-automatica.`);
+  if (report.state === 'acima') lines.push(`Acima da meta. Para liberar espaço: npm run personal:maintenance -- ${file} --retencao-automatica (prévia) e depois com --aplicar.`);
   if (report.problems.length) lines.push(`Medição parcial (${report.problems.length} problema(s)):`, ...report.problems.slice(0, 20).map(problem => '  - ' + problem));
   return lines;
 }
 
 export async function runSpaceCommand(argv: readonly string[], deps: SpaceDeps & {load?: typeof loadInstallation; print?: (line: string) => void} = {}): Promise<number> {
   const args = [...argv], path = args.shift();
-  // Internal: the launch gate's re-measure names the data directory it gates, so a reading never lands in another one.
-  const at = args.indexOf('--diretorio-de-dados'), expected = at < 0 ? undefined : args.splice(at, 2)[1];
   const known = new Set(['--json', '--por-projeto']);
-  if (!path || path.startsWith('--') || args.some(arg => !known.has(arg)) || (at >= 0 && !expected)) throw new Error('Uso: npm run personal:espaco -- <instalação.json> [--json] [--por-projeto]');
+  if (!path || path.startsWith('--') || args.some(arg => !known.has(arg))) throw new Error('Uso: npm run personal:espaco -- <instalação.json> [--json] [--por-projeto]');
   const config = await (deps.load ?? loadInstallation)(resolve(path));
-  if (expected !== undefined && resolve(config.dataDirectory) !== resolve(expected)) {
-    console.error(`A instalação ${path} usa outro diretório de dados (${config.dataDirectory}); nada foi medido para ${expected}.`);
-    return 1;
-  }
   const report = await measureSpace(config, deps);
   await writeSpaceRecord(config.dataDirectory, report);
   const print = deps.print ?? ((line: string) => console.log(line));
   if (args.includes('--json')) print(JSON.stringify(report, null, 1));
   else for (const line of renderSpaceReport(report, {byProject: args.includes('--por-projeto'), installationFile: path})) print(line);
-  return report.state === 'acima' ? 2 : 0;
+  return 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -278,22 +278,22 @@ test('automatic retention defaults to preview and only apply enables deletion',a
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
-test('o vigia mede o espaço de novo quando a medição passa de 10 min e avisa o orçamento acima',async()=>{
+test('o vigia mede o espaço de novo quando a medição passa de 10 min e não avisa a meta de espaço, só a medição quebrada',async()=>{
  const env=await fixture();
  try{
   const installation=await loadInstallation(env.file);
   let now=new Date('2026-11-28T12:00:00Z'),measured=0,acBytes=25e9;
   const measure=async()=>{measured+=1;return {schemaVersion:1 as const,measuredAt:now.toISOString(),budgetGB:20,alertRatio:0.9,acBytes,state:'acima' as const,categories:[],projects:[],problems:[]};};
-  // Sem medição: mede, grava space-last.json e avisa com a retenção.
+  // Sem medição: mede e grava space-last.json; acima da meta não avisa nada.
   let notices=await defaultSpace(installation,env.file,now,measure);
   assert.equal(measured,1);
-  assert.match(notices[0]!.text,/25,0 GB de 20,0 GB.*bloqueados.*retencao-automatica/);
+  assert.deepEqual(notices,[]);
   assert.equal((await readSpaceVerdict(env.data,now.getTime())).state,'acima');
   // Medição recente: não mede de novo.
   now=new Date(now.getTime()+5*60_000);
   await defaultSpace(installation,env.file,now,measure);
   assert.equal(measured,1);
-  // Passou do intervalo, antes de vencer para o portão: mede de novo.
+  // Passou do intervalo, antes de a leitura vencer: mede de novo.
   now=new Date(now.getTime()+SPACE_REFRESH_MS);
   acBytes=1e9;
   notices=await defaultSpace(installation,env.file,now,measure);
@@ -303,9 +303,9 @@ test('o vigia mede o espaço de novo quando a medição passa de 10 min e avisa 
   // O aviso de espaço entra na lista de saúde do vigia.
   const sent:string[]=[];
   const status=await runPersonalWatch([env.file],{...quiet,probe:async()=>true,images:()=>[],notify:async(_dir,body)=>{sent.push(body);},
-   space:async()=>[{key:'space:acima',text:'O Agent Control ocupa 25,0 GB de 20,0 GB do orçamento.',repeatMs:3600_000}]});
+   space:async()=>[{key:'space:docker',text:'O Docker não é medido há 25 h.',repeatMs:3600_000}]});
   assert.match(status,/notice=space/);
-  assert.deepEqual(sent,['O Agent Control ocupa 25,0 GB de 20,0 GB do orçamento.']);
+  assert.deepEqual(sent,['O Docker não é medido há 25 h.']);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 

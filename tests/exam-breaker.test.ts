@@ -35,7 +35,7 @@ test('falha de conteúdo não conta: o modelo respondeu', () => {
     assert.equal(isInfrastructureFailure(code), false, code);
   }
   for (const code of ['EXECUTION_TIMEOUT', 'EXECUTION_NATIVE_FAILED', 'WORKER_EXITED_WITHOUT_RESULT', 'MODULE_EXAM_EGRESS_UNAVAILABLE',
-    'NATIVE_IMAGE_MISSING', 'PERSONAL_DISK_FULL', 'PERSONAL_SPACE_BUDGET_EXCEEDED', 'STORAGE_LOW_SPACE']) {
+    'NATIVE_IMAGE_MISSING', 'PERSONAL_DISK_FULL', 'STORAGE_LOW_SPACE']) {
     assert.equal(isInfrastructureFailure(code), true, code);
   }
   assert.equal(breaker.stopped, null);
@@ -72,11 +72,18 @@ test('cinco falhas seguidas de infraestrutura com códigos alternados abrem o di
 });
 
 test('disco cheio para na primeira vez', () => {
-  for (const code of ['PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE', 'STORAGE_LOW_SPACE', 'PERSONAL_SPACE_BUDGET_EXCEEDED']) {
+  for (const code of ['PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE', 'STORAGE_LOW_SPACE']) {
     const breaker = new ExamBreaker();
     assert.equal(breaker.failure(code), true, code);
     assert.equal(breaker.stopped, code);
   }
+});
+
+test('o tamanho do AC contra a meta nunca para o exame', () => {
+  const breaker = new ExamBreaker();
+  assert.equal(isInfrastructureFailure('PERSONAL_SPACE_BUDGET_EXCEEDED'), false);
+  assert.equal(breaker.failure('PERSONAL_SPACE_BUDGET_EXCEEDED'), false);
+  assert.equal(breaker.stopped, null);
 });
 
 test('teto de chamadas: recusa antes da chamada que passaria do teto', () => {

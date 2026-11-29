@@ -131,7 +131,7 @@ export function finalModules(changedFiles: readonly string[] | null): RoundModul
   return changedFiles === null || changedFiles.some(isSecuritySensitivePath) ? ['seguranca', 'qa'] : ['qa'];
 }
 
-const SPACE_CODES = new Set(['PERSONAL_SPACE_BUDGET_EXCEEDED', 'PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE']);
+const SPACE_CODES = new Set(['PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE']);
 const MIGRATION_CODES = new Set(['MIGRATIONS_PENDING', 'MIGRATION_CHANGED', 'MIGRATIONS_AHEAD']);
 const BUSY_CODES = new Set(['VERIFY_ALREADY_RUNNING', 'DESIGN_BUSY', 'CAPACITY_BUSY', 'CAPACITY_QUEUED', 'ROUND_STEP_LOST', 'SINAL', 'EXAM_INTERRUPTED']);
 const QUOTA_CODES = new Set(['PROVIDER_USAGE_LIMIT', 'NO_ELIGIBLE_CAPACITY']);
@@ -370,7 +370,7 @@ const PHASE_LABEL: Record<RoundPhase | 'fim', string> = {
   fim: 'encerrada',
 };
 const PAUSE_LABEL: Record<string, string> = {
-  ESPACO: 'falta espaço em disco ou o orçamento estourou; tenta de novo sozinha',
+  ESPACO: 'falta espaço em disco; tenta de novo sozinha',
   MIGRACAO: 'há migração pendente; tenta de novo sozinha',
   DISJUNTOR: 'o disjuntor de infraestrutura parou um exame; confira e retome',
   URL_DESIGN: 'falta a URL de homologação para o design; retome com --url-design <url> ou --sem-design',

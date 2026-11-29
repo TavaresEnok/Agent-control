@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {link, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
+import {link, lstat, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {Refusal} from '../src/contracts.ts';
-import {assertDiskSpaceForLaunch, assertSpaceBudgetForLaunch, launchDataDirectory, readSpaceVerdict, remeasureInChild, sweepSpaceTemporaries, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useDiskMeasureForTests, useSpaceRemeasureForTests} from '../src/personal-disk.ts';
+import {assertDiskSpaceForLaunch, readSpaceVerdict, SPACE_RECORD_FILE, SPACE_RECORD_MAX_AGE_MS, useDiskMeasureForTests} from '../src/personal-disk.ts';
 import {assertBuildSpace} from '../src/personal-build-gate.ts';
-import {moduleCliFailureText} from '../src/personal-module-cli.ts';
 import {spaceNotice} from '../src/personal-health.ts';
-import {alignLayers, carryDockerFigures, dedicatedBuilder, GB, layerUnion, measureDocker, measureSpace, runSpaceCommand, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
+import {alignLayers, carryDockerFigures, dedicatedBuilder, GB, layerUnion, measureDocker, measureSpace, renderSpaceReport, runSpaceCommand, spaceState, writeSpaceRecord, type DockerRun, type SpaceReport} from '../src/personal-space.ts';
 
 const L = (n: number) => 'sha256:' + String(n).padStart(64, '0');
 
@@ -138,64 +136,57 @@ function record(acBytes: number, measuredAt: Date, budgetGB = 20): SpaceReport {
   return {schemaVersion: 1, measuredAt: measuredAt.toISOString(), budgetGB, alertRatio: 0.9, acBytes, state: spaceState(acBytes, budgetGB, 0.9), categories: [], projects: [], problems: []};
 }
 
-test('acima do orçamento recusa novos exames e trabalhadores, e o limite de disco continua valendo', async () => {
+test('acima da meta nada é recusado nem avisado: exame, trabalhador e build seguem; só o disco cheio bloqueia', async () => {
   const data = await mkdtemp(join(tmpdir(), 'personal-space-gate-'));
   try {
     assert.equal(spaceState(17.9 * GB, 20, 0.9), 'ok');
     assert.equal(spaceState(18 * GB, 20, 0.9), 'alerta');
     assert.equal(spaceState(20 * GB, 20, 0.9), 'acima');
-    await writeSpaceRecord(data, record(25 * GB, new Date()));
-    await assert.rejects(assertDiskSpaceForLaunch([data, '/'], async () => 50, data), (error: {code?: string; detail?: string}) =>
-      error.code === 'PERSONAL_SPACE_BUDGET_EXCEEDED' && /retencao-automatica/.test(error.detail ?? '') && /25,0 GB/.test(error.detail ?? ''));
-    // O disco cheio fala primeiro, com o código de sempre.
-    await assert.rejects(assertDiskSpaceForLaunch([data], async () => 95, data), {code: 'PERSONAL_DISK_FULL'});
-    // A CLI dos módulos mostra o texto com a retenção, não o código cru.
-    const refused = await assertDiskSpaceForLaunch([data], async () => 50, data).catch((error: unknown) => error);
-    assert.match(moduleCliFailureText(refused), /retencao-automatica.*personal:espaco/);
-    assert.match(moduleCliFailureText(new Refusal('PERSONAL_SPACE_BUDGET_EXCEEDED', 503)), /retencao-automatica.*personal:espaco/);
-    const verdict = await readSpaceVerdict(data);
-    assert.equal(verdict.state, 'acima');
-    assert.match(spaceNotice(verdict)!.text, /bloqueados/);
-    // Só a pasta de dados indicada é lida: um arquivo plantado no repositório de um projeto, nem como primeiro volume, bloqueia.
-    const other = await mkdtemp(join(tmpdir(), 'personal-space-repo-'));
-    try {
-      await writeSpaceRecord(other, record(99 * GB, new Date()));
-      await writeSpaceRecord(data, record(5 * GB, new Date()));
-      await assertDiskSpaceForLaunch([other, data], async () => 50, data);
-      // Sem pasta de dados conhecida (Ledger sem volumes), não lê o primeiro volume: avisa e libera.
-      const warned = await captureWarnings(() => assertDiskSpaceForLaunch([other], async () => 50));
-      assert.ok(warned.some(text => /não conferido/.test(text)), warned.join('|'));
-    } finally { await rm(other, {recursive: true, force: true}); }
-    assert.equal(launchDataDirectory({launchVolumes: [data, '/']}), data);
-    assert.equal(launchDataDirectory({}), undefined);
-    await writeSpaceRecord(data, record(19 * GB, new Date()));
-    await assertDiskSpaceForLaunch([data], async () => 50, data);
-    assert.match(spaceNotice(await readSpaceVerdict(data))!.text, /19,0 GB de 20,0 GB/);
+    for (const gb of [19, 25, 99]) {
+      await writeSpaceRecord(data, record(gb * GB, new Date()));
+      const warned = await captureWarnings(() => assertDiskSpaceForLaunch([data, '/'], async () => 50));
+      assert.deepEqual(warned, []);
+      const verdict = await readSpaceVerdict(data);
+      assert.equal(verdict.state, gb === 19 ? 'alerta' : 'acima');
+      assert.equal(spaceNotice(verdict), null);
+    }
+    // O disco cheio fala com o código de sempre, mesmo com o AC abaixo da meta.
+    await writeSpaceRecord(data, record(1 * GB, new Date()));
+    await assert.rejects(assertDiskSpaceForLaunch([data], async () => 95), {code: 'PERSONAL_DISK_FULL'});
+    await assert.rejects(assertDiskSpaceForLaunch([data], async () => Number.NaN), {code: 'PERSONAL_DISK_UNAVAILABLE'});
   } finally { await rm(data, {recursive: true, force: true}); }
 });
 
-test('medição vencida, ausente, do futuro ou ilegível que a nova medição não corrige não bloqueia, só avisa, e o aviso volta a cada hora', async () => {
+test('medição ausente, vencida, do futuro ou ilegível não bloqueia nem avisa', async () => {
   const data = await mkdtemp(join(tmpdir(), 'personal-space-stale-'));
   try {
-    const hour = 60 * 60 * 1000, start = Date.now();
+    const start = Date.now();
+    const quiet = async () => assert.deepEqual(await captureWarnings(() => assertDiskSpaceForLaunch([data], async () => 50)), []);
     assert.equal((await readSpaceVerdict(data)).state, 'ausente');
-    assert.match((await captureWarnings(() => assertSpaceBudgetForLaunch(data, start))).join('|'), /Medição de espaço ausente/);
-    // Dentro da mesma hora não repete; depois da hora, repete (servidor de vida longa).
-    assert.deepEqual(await captureWarnings(() => assertSpaceBudgetForLaunch(data, start + 1000)), []);
-    assert.match((await captureWarnings(() => assertSpaceBudgetForLaunch(data, start + hour + 1000))).join('|'), /ausente/);
-    assert.match(spaceNotice({state: 'ausente'})!.text, /personal:espaco/);
+    assert.equal(spaceNotice({state: 'ausente'}), null);
+    await quiet();
     await writeSpaceRecord(data, record(99 * GB, new Date(start - SPACE_RECORD_MAX_AGE_MS - 1000)));
     assert.equal((await readSpaceVerdict(data, start)).state, 'vencida');
-    assert.match((await captureWarnings(() => assertSpaceBudgetForLaunch(data, start + 3 * hour))).join('|'), /Medição de espaço vencida/);
+    assert.equal(spaceNotice({state: 'vencida'}), null);
     await writeSpaceRecord(data, record(99 * GB, new Date(start + 60 * 60 * 1000)));
     assert.equal((await readSpaceVerdict(data, start)).state, 'vencida');
-    await assertDiskSpaceForLaunch([data], async () => 50, data);
     await writeFile(join(data, SPACE_RECORD_FILE), '{quebrado');
     assert.equal((await readSpaceVerdict(data)).state, 'ilegivel');
-    assert.match((await captureWarnings(() => assertSpaceBudgetForLaunch(data, start + 5 * hour))).join('|'), /Medição de espaço ilegível/);
-    await assertDiskSpaceForLaunch([data], async () => 50, data);
+    assert.equal(spaceNotice({state: 'ilegivel'}), null);
+    await quiet();
     assert.equal(spaceNotice({state: 'ok', acBytes: 1, budgetGB: 20, measuredAt: new Date().toISOString()}), null);
   } finally { await rm(data, {recursive: true, force: true}); }
+});
+
+test('personal:espaco só informa: mostra o total contra a meta, sem alerta nem bloqueio', () => {
+  const over = {...record(25 * GB, new Date()), categories: [{key: 'dados', label: 'Dados', bytes: 25 * GB}]};
+  const lines = renderSpaceReport(over, {installationFile: 'i.json'});
+  assert.equal(lines[0], 'Agent Control: 25,00 GB (meta de 20,00 GB). Projetos fora da conta.');
+  assert.match(lines.join('\n'), /Acima da meta.*retencao-automatica/);
+  assert.doesNotMatch(lines.join('\n'), /ACIMA|alerta|bloquead|PERSONAL_SPACE/);
+  const near = renderSpaceReport({...record(19 * GB, new Date()), categories: []});
+  assert.equal(near[0], 'Agent Control: 19,00 GB (meta de 20,00 GB). Projetos fora da conta.');
+  assert.doesNotMatch(near.join('\n'), /Acima|alerta|bloquead|retencao/);
 });
 
 test('temporário de exame em andamento conta no projeto; órfão, de rodada encerrada ou sem banco conta no AC', async () => {
@@ -249,10 +240,10 @@ test('Docker sem medição não grava total menor: herda os números anteriores 
     const withDocker = (images: number, incomplete = false): SpaceReport => ({...record(1 * GB + images, at), categories: [
       {key: 'repositorio', label: 'r', bytes: 1 * GB}, {key: 'imagens', label: 'i', bytes: images}, {key: 'conteineres', label: 'c', bytes: 0}, {key: 'volumes', label: 'v', bytes: 0}],
       ...(incomplete ? {incomplete: true as const} : {})});
-    // Sem leitura anterior: incompleta, e o portão não a toma por válida.
+    // Sem leitura anterior: incompleta, e o vigia a mede de novo.
     await writeSpaceRecord(data, withDocker(0, true));
     assert.equal((await readSpaceVerdict(data)).state, 'incompleta');
-    // Uma leitura completa acima do orçamento, depois o Docker some: o total segue acima.
+    // Uma leitura completa acima da meta, depois o Docker some: o total segue acima.
     await writeSpaceRecord(data, withDocker(24 * GB));
     await writeSpaceRecord(data, withDocker(0, true));
     const saved = JSON.parse(await readFile(join(data, SPACE_RECORD_FILE), 'utf8')) as SpaceReport;
@@ -263,40 +254,15 @@ test('Docker sem medição não grava total menor: herda os números anteriores 
     await writeSpaceRecord(data, withDocker(0, true));
     assert.equal((JSON.parse(await readFile(join(data, SPACE_RECORD_FILE), 'utf8')) as SpaceReport).dockerFrom, at.toISOString());
     assert.match((JSON.parse(await readFile(join(data, SPACE_RECORD_FILE), 'utf8')) as SpaceReport).problems.join('|'), /da medição de .* \(há 0 h\)/);
-    // The age of the carried figure: a day later the watch notice says so, and the total still counts (fail-closed).
+    // The age of the carried figure: a day later the watch notice says so, and the total still counts.
     const verdict = await readSpaceVerdict(data);
     assert.equal('dockerFrom' in verdict && verdict.dockerFrom, at.toISOString());
-    assert.doesNotMatch(spaceNotice(verdict, 'i.json', at.getTime() + 60_000)!.text, /não é medido/);
-    assert.match(spaceNotice(verdict, 'i.json', at.getTime() + 25 * 3600_000)!.text, /bloqueados.*O Docker não é medido há 25 h/);
+    assert.equal(spaceNotice(verdict, 'i.json', at.getTime() + 60_000), null);
+    assert.match(spaceNotice(verdict, 'i.json', at.getTime() + 25 * 3600_000)!.text, /^O Docker não é medido há 25 h/);
     assert.deepEqual(spaceNotice({state: 'ok', acBytes: 1, budgetGB: 20, measuredAt: at.toISOString(), dockerFrom: at.toISOString()}, 'i.json', at.getTime() + 25 * 3600_000)?.key, 'space:docker');
     // measureDocker marca a leitura parcial.
     assert.equal((await measureDocker(async () => ({ok: false, stdout: ''}), new Set(), new Set(), [])).complete, false);
   } finally { await rm(data, {recursive: true, force: true}); }
-});
-
-test('sem medição válida o portão mede uma vez, com limite de tempo, antes de só avisar', async () => {
-  const data = await mkdtemp(join(tmpdir(), 'personal-space-remeasure-'));
-  let calls = 0;
-  const restore = useSpaceRemeasureForTests(async dir => { calls++; await writeSpaceRecord(dir, record(30 * GB, new Date())); });
-  try {
-    // The capacity reservation (inside its transaction) never measures: it only warns, and the launch that follows measures.
-    const warned = await captureWarnings(() => assertDiskSpaceForLaunch([data], async () => 50, data, {remeasure: false}));
-    assert.equal(calls, 0);
-    assert.match(warned.join('|'), /ausente/);
-    await assert.rejects(assertDiskSpaceForLaunch([data], async () => 50, data), {code: 'PERSONAL_SPACE_BUDGET_EXCEEDED'});
-    assert.equal(calls, 1);
-    // A leitura agora é recente: não mede de novo.
-    await assert.rejects(assertSpaceBudgetForLaunch(data), {code: 'PERSONAL_SPACE_BUDGET_EXCEEDED'});
-    assert.equal(calls, 1);
-  } finally { restore(); }
-  const hang = useSpaceRemeasureForTests(() => new Promise(() => { /* nunca termina */ }));
-  try {
-    await writeFile(join(data, SPACE_RECORD_FILE), '{quebrado');
-    const start = Date.now();
-    const warned = await captureWarnings(() => assertSpaceBudgetForLaunch(data, Date.now() + 10 * 60 * 60 * 1000, 50));
-    assert.ok(Date.now() - start < 5000);
-    assert.match(warned.join('|'), /ilegível/);
-  } finally { hang(); await rm(data, {recursive: true, force: true}); }
 });
 
 test('dependências Docker da instalação e o builder dedicado contam no AC, com seus volumes anônimos e o moby/buildkit', async () => {
@@ -321,7 +287,7 @@ test('dependências Docker da instalação e o builder dedicado contam no AC, co
   assert.ok(problems.some(problem => /1 volume\(s\) sem nome nem rótulo do AC/.test(problem)), problems.join('; '));
 });
 
-test('o build de imagem passa pelo mesmo portão dos exames: disco e orçamento', async () => {
+test('o build de imagem passa pelo mesmo portão dos exames: só o disco cheio recusa, a meta de espaço não', async () => {
   const root = await mkdtemp(join(tmpdir(), 'personal-space-build-'));
   const restoreDisk = useDiskMeasureForTests(async () => 50);
   try {
@@ -335,37 +301,15 @@ test('o build de imagem passa pelo mesmo portão dos exames: disco e orçamento'
     await writeSpaceRecord(data, record(5 * GB, new Date()));
     await assertBuildSpace(file);
     await writeSpaceRecord(data, record(25 * GB, new Date()));
-    await assert.rejects(assertBuildSpace(file), {code: 'PERSONAL_SPACE_BUDGET_EXCEEDED'});
+    await assertBuildSpace(file);
     restoreDisk();
     const full = useDiskMeasureForTests(async () => 96);
     try { await assert.rejects(assertBuildSpace(file), {code: 'PERSONAL_DISK_FULL'}); } finally { full(); }
   } finally { restoreDisk(); await rm(root, {recursive: true, force: true}); }
 });
 
-test('the gate re-measure never writes a reading into another data directory, and killed writers leave no temporary behind', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'personal-space-remeasure-'));
-  try {
-    const gated = join(root, 'gated'), other = join(root, 'other');
-    await mkdir(gated, {mode: 0o700}); await mkdir(other, {mode: 0o700});
-    // An installation.json under the gated directory that names another data directory: nothing is measured or written.
-    const config = {schemaVersion: 1, mode: 'administration-only', activation: 'personal', databaseUrl: 'postgresql://postgres@127.0.0.1:1/none', dataDirectory: other,
-      project: {id: randomUUID(), label: 'P', repo: join(root, 'repo'), owner: 'o'}, http: {listen: '127.0.0.1', port: 8765, publicOrigin: 'http://127.0.0.1:8765'}};
-    await writeFile(join(gated, 'installation.json'), JSON.stringify(config), {mode: 0o600});
-    assert.equal(await runSpaceCommand([join(gated, 'installation.json'), '--diretorio-de-dados', gated], {load: async () => config as never,
-      docker: async () => { throw new Error('measured'); }} as never), 1);
-    await remeasureInChild(gated, 60_000);
-    assert.deepEqual(await readdir(other), []);
-    assert.deepEqual(await readdir(gated), ['installation.json']);
-    // A timeout kills the child at once and still returns.
-    const started = Date.now();
-    await remeasureInChild(gated, 1);
-    assert.ok(Date.now() - started < 30_000);
-    // A temporary whose writer is gone leaves; one of a live writer stays.
-    await writeFile(join(gated, `${SPACE_RECORD_FILE}.99999999.tmp`), '{}');
-    await writeFile(join(gated, `${SPACE_RECORD_FILE}.${process.pid}.tmp`), '{}');
-    await sweepSpaceTemporaries(gated);
-    assert.deepEqual((await readdir(gated)).sort(), ['installation.json', `${SPACE_RECORD_FILE}.${process.pid}.tmp`]);
-  } finally { await rm(root, {recursive: true, force: true}); }
+test('a flag interna do portão antigo (--diretorio-de-dados) não existe mais em personal:espaco', async () => {
+  await assert.rejects(runSpaceCommand(['i.json', '--diretorio-de-dados', '/x']), /Uso: npm run personal:espaco/);
 });
 
 test('a carried Docker figure with an unreadable origin date says no "há NaN h"', () => {

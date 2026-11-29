@@ -456,7 +456,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
     const commit = input.commit ? {commit: input.commit} : {};
     const stopCodes = new Set(['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'EXAM_LOGIN_BUSY', 'EXAM_LOGIN_RESTORE_FAILED', 'PROVIDER_AUTH_FAILED', 'MODULE_EXAM_EXAMINER_UNAVAILABLE',
       'NO_ELIGIBLE_CAPACITY', 'ROLE_NOT_CONFIGURED', 'NATIVE_IMAGE_MISSING', 'MODULE_EXAM_EGRESS_UNAVAILABLE', 'CAPACITY_BUSY', 'CAPACITY_QUEUED',
-      'PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE', 'STORAGE_LOW_SPACE', 'PERSONAL_SPACE_BUDGET_EXCEEDED', EXAM_DEPENDENCY_DOWN, EXAM_MODEL_CALL_LIMIT]);
+      'PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE', 'STORAGE_LOW_SPACE', EXAM_DEPENDENCY_DOWN, EXAM_MODEL_CALL_LIMIT]);
     const progress = (phase: ModuleExamProgress['phase']) => {
       if (!input.onProgress) return;
       try {

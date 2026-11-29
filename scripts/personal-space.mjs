@@ -1,4 +1,4 @@
-// Espaço do próprio Agent Control, por categoria, contra o orçamento (storage.budgetGB).
+// Espaço do próprio Agent Control, por categoria, contra a meta (storage.budgetGB). Só informa: nada é recusado por ela.
 //   npm run personal:espaco -- <instalação.json> [--json] [--por-projeto]
 import {spawnSync} from 'node:child_process';
 import {resolve} from 'node:path';

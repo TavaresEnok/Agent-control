@@ -62,7 +62,7 @@ export type PersonalWatchDeps={
  recentLog?:(unit:string,minutes:number)=>Promise<string>;
  /** Highest percent in use among the installation's volumes. */
  diskUsedPercent?:()=>Promise<number>;
- /** Space budget notices; by default measures again (personal:espaco) when the last reading is older than SPACE_REFRESH_MS. */
+ /** Space measurement notices; by default measures again (personal:espaco) when the last reading is older than SPACE_REFRESH_MS. */
  space?:(config:Installation,installationFile:string,now:Date)=>Promise<HealthNotice[]>;
  /** Health notices about logins. */
  logins?:(config:Installation,installationFile:string,now:Date)=>Promise<HealthNotice[]>;
@@ -305,7 +305,7 @@ export async function retentionNotices(dataDirectory:string,installationFile:str
  return notices;
 }
 
-/** Keeps <dataDirectory>/space-last.json fresh for the launch gate and turns its verdict into a notice. */
+/** Keeps <dataDirectory>/space-last.json fresh and turns a broken Docker measurement into a notice. */
 export async function defaultSpace(config:Installation,installationFile:string,now:Date,measure=(c:Installation)=>measureSpace(c,{now:()=>now})):Promise<HealthNotice[]>{
  let verdict=await readSpaceVerdict(config.dataDirectory,now.getTime());
  const age='measuredAt' in verdict&&verdict.measuredAt?now.getTime()-Date.parse(verdict.measuredAt):Infinity;

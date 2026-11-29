@@ -46,7 +46,8 @@ test('aceitação: instalação sintética sem projetos fica dentro do orçament
     const text = printed.join('\n');
     for (const label of ['Repositório do produto', 'Worktrees', 'Dados da instalação', 'Temporários /tmp/ac-*', 'Backups', 'Logins dos trabalhadores',
       'Imagens Docker do AC (união das camadas)', 'Volumes Docker do AC', 'Projetos', 'Sintético']) assert.ok(text.includes(label), label);
-    assert.match(text, /dentro do orçamento/);
+    assert.match(text, /Agent Control: .* \(meta de 20,00 GB\)\. Projetos fora da conta\./);
+    assert.doesNotMatch(text, /orçamento|alerta|bloquead/);
     const saved = JSON.parse(await readFile(join(data, SPACE_RECORD_FILE), 'utf8')) as SpaceReport;
     assert.equal((await stat(join(data, SPACE_RECORD_FILE))).mode & 0o777, 0o600);
     assert.equal(saved.state, 'ok');
@@ -58,7 +59,7 @@ test('aceitação: instalação sintética sem projetos fica dentro do orçament
     assert.ok(saved.problems.some(problem => /volume\(s\) sem nome nem rótulo do AC/.test(problem)), saved.problems.join('; '));
     assert.equal(saved.projects[0]!.bytes, 0);
     assert.equal((await readSpaceVerdict(data)).state, 'ok');
-    await assertDiskSpaceForLaunch([data], async () => 50, data);
+    await assertDiskSpaceForLaunch([data], async () => 50);
     printed.length = 0;
     assert.equal(await runSpaceCommand([file, '--json'], deps), 0);
     assert.equal(JSON.parse(printed.join('\n')).schemaVersion, 1);

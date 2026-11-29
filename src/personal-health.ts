@@ -45,19 +45,15 @@ export function diskNotice(usedPercent:number):HealthNotice|null{
  return {key:'disk',text:`Disco do servidor em ${Math.round(usedPercent)}%. ${usedPercent>=DISK_BLOCK_PERCENT?'Novos exames e trabalhadores estão bloqueados. ':''}Confira a retenção com npm run personal:maintenance -- <instalação.json> --retencao-automatica.`,repeatMs:6*hourMs};
 }
 
-/** Orçamento do próprio Agent Control (src/personal-space.ts). Medição ausente ou vencida avisa uma vez por dia, sem bloquear. */
+/** Só a medição quebrada avisa: o Docker não medido há mais de um dia. O tamanho do AC contra a meta (`storage.budgetGB`) não avisa nem bloqueia. */
 /** Carried Docker figures older than this are reported in the watch notice (they still count, fail-closed). */
 export const DOCKER_CARRY_NOTICE_MS=24*hourMs;
 
 export function spaceNotice(verdict:SpaceVerdict,installationFile='<instalação.json>',now=Date.now()):HealthNotice|null{
- const gb=(bytes:number)=>(bytes/1e9).toFixed(1).replace('.',',');
- const measure=`npm run personal:espaco -- ${installationFile}`;
  const carriedMs='dockerFrom' in verdict&&verdict.dockerFrom?now-Date.parse(verdict.dockerFrom):0;
- const docker=carriedMs>DOCKER_CARRY_NOTICE_MS?`O Docker não é medido há ${Math.floor(carriedMs/hourMs)} h: imagens, contêineres e volumes seguem com os números de ${(verdict as {dockerFrom:string}).dockerFrom}. Confira o Docker e meça com ${measure}.`:'';
- if(verdict.state==='ok')return docker?{key:'space:docker',repeatMs:6*hourMs,text:docker}:null;
- if(verdict.state==='alerta'||verdict.state==='acima')return {key:'space:'+verdict.state,repeatMs:6*hourMs,
-  text:`O Agent Control ocupa ${gb(verdict.acBytes)} GB de ${gb(verdict.budgetGB*1e9)} GB do orçamento. ${verdict.state==='acima'?'Novos exames e trabalhadores estão bloqueados. ':''}Rode a retenção: npm run personal:maintenance -- ${installationFile} --retencao-automatica.${docker?' '+docker:''}`};
- return {key:'space:stale',repeatMs:dayMs,text:`O orçamento de espaço do Agent Control está sem medição recente. Meça com ${measure}.`};
+ if(!(carriedMs>DOCKER_CARRY_NOTICE_MS))return null;
+ return {key:'space:docker',repeatMs:6*hourMs,
+  text:`O Docker não é medido há ${Math.floor(carriedMs/hourMs)} h: imagens, contêineres e volumes seguem com os números de ${(verdict as {dockerFrom:string}).dockerFrom}. Confira o Docker e meça com npm run personal:espaco -- ${installationFile}.`};
 }
 
 const providerName:Record<string,string>={claude:'Claude',grok:'Grok',codex:'Codex',gemini:'Gemini'};

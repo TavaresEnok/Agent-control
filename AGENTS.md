@@ -46,13 +46,13 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 
 ## Disco
 
-- **Orçamento:** o Agent Control sem projetos usa no máximo `storage.budgetGB` (20 GB). Isso inclui:
+- **Meta:** o Agent Control sem projetos tem a meta `storage.budgetGB` (20 GB). Isso inclui:
   - repositório e worktrees;
   - dados da instalação e temporários;
   - backups;
   - imagens e volumes Docker do AC;
   - logins dos trabalhadores.
-- **Medição:** `npm run personal:espaco -- <instalação>`. Acima do orçamento, novos exames e trabalhadores são recusados (`PERSONAL_SPACE_BUDGET_EXCEEDED`).
+- **Medição:** `npm run personal:espaco -- <instalação>`. A meta não avisa nem bloqueia: só a medição informa.
 - **Disco inteiro:** alerta a partir de 90% e bloqueio a partir de 95%.
 - **Retenção:** é automática (`retention.automatic`), por timer próprio, e remove:
   - pastas de job terminadas;

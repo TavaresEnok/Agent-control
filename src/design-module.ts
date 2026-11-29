@@ -159,7 +159,7 @@ export async function runDesignModule(input: DesignModuleInput): Promise<DesignM
     throw new Refusal('DESIGN_MODULE_INVALID', 400);
   }
   const target = assertDesignTarget(input.targetUrl);
-  await assertDiskSpaceForLaunch(launchVolumesOf({launchVolumes: input.launchVolumes}, input.dataDirectory), undefined, input.dataDirectory);
+  await assertDiskSpaceForLaunch(launchVolumesOf({launchVolumes: input.launchVolumes}, input.dataDirectory));
   // Before the image runs or any seat is reserved: a dependency down refuses the exam (EXAM_DEPENDENCY_DOWN).
   await input.preflight?.();
   const rawDesignConfig = await readRepoDesignConfig(input.repo, input.files);

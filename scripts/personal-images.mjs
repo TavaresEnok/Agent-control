@@ -83,7 +83,7 @@ async function main(){
  if(!elf)throw Error('CODEX_ELF_NOT_FOUND');
  const sha=createHash('sha256').update(await readFile(elf)).digest('hex');
  // The same check as a new exam or worker, before the contexts (hundreds of MB) and the builds.
- try{assertBuildSpace({installationFile:file});}catch{console.error('Imagens não reconstruídas: espaço insuficiente (disco ou orçamento do Agent Control).');process.exit(2);}
+ try{assertBuildSpace({installationFile:file});}catch{console.error('Imagens não reconstruídas: espaço insuficiente no disco.');process.exit(2);}
  const prepare=(script)=>{
   const result=spawnSync(process.execPath,[resolve(import.meta.dirname,script),elf,sha],{env,encoding:'utf8',stdio:['inherit','pipe','inherit']});
   if(result.error||result.status)process.exit(result.status??1);

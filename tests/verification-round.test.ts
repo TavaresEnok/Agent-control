@@ -61,7 +61,7 @@ test('child outcomes are classified by code, never by the wording: waits, busy s
   assert.deepEqual(classifyExamOutcome({exitCode: 0, stdout: `${run}\n/data/rel\n`, stderr: ''}), {kind: 'done', runId: run});
   assert.deepEqual(classifyExamOutcome({exitCode: 0, stdout: 'ACH-001 fechado\nACH-002 reaberto\nACH-003 fechado\n', stderr: ''}),
     {kind: 'done', runId: null, recheck: {fechado: 2, reaberto: 1}});
-  for (const code of ['PERSONAL_SPACE_BUDGET_EXCEEDED', 'PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE']) assert.deepEqual(exit(code), {kind: 'wait', reason: 'ESPACO', code, runId: null});
+  for (const code of ['PERSONAL_DISK_FULL', 'PERSONAL_DISK_UNAVAILABLE']) assert.deepEqual(exit(code), {kind: 'wait', reason: 'ESPACO', code, runId: null});
   assert.deepEqual(exit('MIGRATIONS_PENDING'), {kind: 'wait', reason: 'MIGRACAO', code: 'MIGRATIONS_PENDING', runId: null});
   for (const code of ['VERIFY_ALREADY_RUNNING', 'DESIGN_BUSY', 'CAPACITY_BUSY', 'CAPACITY_QUEUED', 'ROUND_STEP_LOST']) assert.equal(exit(code).kind, 'requeue', code);
   assert.deepEqual(classifyExamOutcome({exitCode: null, stdout: '', stderr: ''}), {kind: 'requeue', code: 'SINAL', runId: null});
@@ -242,7 +242,7 @@ test('every outcome code maps to its handling; a round with a module never exami
     h.findings.design = {};
     await h.driver.tick();
     // Space: the round pauses (ESPACO) with a timed retry; the launch does not count.
-    await h.finish('seguranca', {kind: 'wait', reason: 'ESPACO', code: 'PERSONAL_SPACE_BUDGET_EXCEEDED', runId: null});
+    await h.finish('seguranca', {kind: 'wait', reason: 'ESPACO', code: 'PERSONAL_DISK_FULL', runId: null});
     let row = await roundRow(db.ledger, round.id);
     assert.equal(row.status, 'paused');
     assert.equal(row.pause_reason, 'ESPACO');

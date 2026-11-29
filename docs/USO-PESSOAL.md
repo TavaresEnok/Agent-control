@@ -447,7 +447,7 @@ Os resultados são lidos pelo código de recusa (a linha `AC_EXAM_CODE=` que cad
 | Código | O que a rodada faz |
 |---|---|
 | `PROVIDER_USAGE_LIMIT` | Só os módulos daquela conta titular esperam 15 min (aviso `COTA` uma vez por pausa); a outra conta segue. Não conta tentativa. |
-| `PERSONAL_SPACE_BUDGET_EXCEEDED`, `PERSONAL_DISK_FULL`, `PERSONAL_DISK_UNAVAILABLE` | Pausa `ESPACO`, nova tentativa em 15 min. Não conta tentativa. |
+| `PERSONAL_DISK_FULL`, `PERSONAL_DISK_UNAVAILABLE` | Pausa `ESPACO`, nova tentativa em 15 min. Não conta tentativa. |
 | `MIGRATIONS_PENDING` | Pausa `MIGRACAO`, nova tentativa em 15 min. Não conta tentativa. |
 | `VERIFY_ALREADY_RUNNING`, `DESIGN_BUSY`, `CAPACITY_BUSY`, `CAPACITY_QUEUED`, morte por sinal, unidade perdida | Volta à fila sem gastar tentativa (no máximo 6 vezes). |
 | Disjuntor (andamento `stopped`) | Pausa `DISJUNTOR` até o dono retomar. |

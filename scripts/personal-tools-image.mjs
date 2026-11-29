@@ -72,7 +72,7 @@ export function writePin({dataDirectory,image,builder,now=new Date()}){
  }finally{rmSync(temporary,{force:true});}
 }
 
-/** The launch check of exams and workers (disk at 95%, AC over storage.budgetGB), before any build. Throws when it refuses. */
+/** The launch check of exams and workers (disk at 95%), before any build. Throws when it refuses. */
 export function assertBuildSpace({run=defaultRun,productRoot=root,installationFile}){
  const result=run(process.execPath,['--import','tsx','src/personal-build-gate.ts',installationFile],{cwd:productRoot,stdio:['ignore','inherit','inherit']});
  if(!ok(result))throw new Error('BUILD_SPACE_REFUSED');

@@ -15,7 +15,7 @@ export const EXAM_DEPENDENCY_DOWN = 'EXAM_DEPENDENCY_DOWN';
  */
 export function isInfrastructureFailure(code: string): boolean {
   return /^EXECUTION_/u.test(code) || code === 'WORKER_EXITED_WITHOUT_RESULT' || /_EGRESS_/u.test(code)
-    || /^NATIVE_/u.test(code) || /^PERSONAL_DISK_/u.test(code) || code === 'PERSONAL_SPACE_BUDGET_EXCEEDED'
+    || /^NATIVE_/u.test(code) || /^PERSONAL_DISK_/u.test(code)
     || code === 'STORAGE_LOW_SPACE' || code === EXAM_DEPENDENCY_DOWN || code === 'MODULE_EXAM_TIMEOUT' || /^DOCKER_/u.test(code)
     || code === 'MODULE_EXAM_TOOLS_CREATE_LOST';
 }
@@ -33,7 +33,7 @@ export function preLaunchFailureCode(code: unknown): unknown {
 /** Codes that stop the exam at the first occurrence: no space, a dependency down or the call ceiling reached. */
 export function isImmediateStop(code: string): boolean {
   return code === 'PERSONAL_DISK_FULL' || code === 'PERSONAL_DISK_UNAVAILABLE' || code === 'STORAGE_LOW_SPACE'
-    || code === 'PERSONAL_SPACE_BUDGET_EXCEEDED' || code === EXAM_DEPENDENCY_DOWN || code === EXAM_MODEL_CALL_LIMIT;
+    || code === EXAM_DEPENDENCY_DOWN || code === EXAM_MODEL_CALL_LIMIT;
 }
 
 /** Thrown inside an exam once the breaker opens: every caller up to the exam loop lets it through. */
