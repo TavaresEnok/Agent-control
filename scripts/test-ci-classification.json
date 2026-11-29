@@ -112,6 +112,7 @@
   "engineering.test.ts",
   "evaluator-output.test.ts",
   "exam-context-isolation.test.ts",
+  "exam-seat-return.test.ts",
   "exam-team.test.ts",
   "verify-exam-team.test.ts",
   "gemini-provider.test.ts",

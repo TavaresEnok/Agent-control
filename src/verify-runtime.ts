@@ -8,7 +8,7 @@ import {Capacity} from './capacity.ts';
 import {Refusal, type Authority} from './contracts.ts';
 import {finishExamIntent, finishExamIntentTx} from './exam-intent.ts';
 import {clearExamContextCapacityWaits, DEFAULT_EXAM_CAPACITY_WAIT_DEADLINE_MS, reserveSpecialistExamSeat, type SpecialistExamSeat} from './exam-provider.ts';
-import {EXAM_SEAT_WIDE_FAILURES, examSeatKey, reserveExamTeamSeat, skippedSeatText, type ResolvedExamTeam} from './exam-team.ts';
+import {EXAM_SEAT_WIDE_FAILURES, examAccountResetAt, examSeatBackText, examSeatKey, examSeatSkips, reserveExamTeamSeat, skippedSeatText, type ResolvedExamTeam} from './exam-team.ts';
 import {Ledger, type Intent} from './ledger.ts';
 import {readMountedCredentialSecrets} from './native-worker-security.ts';
 import {loadSecurityChecklist} from './verify-checklist.ts';
@@ -90,6 +90,8 @@ export type SecurityVerificationInput = {
   importExamJobs?: () => Promise<readonly ImportedExamJob[]>;
   /** Round start timestamp in ms (defaults to Date.now()). */
   startedMs?: number;
+  /** Clock of the timed team seat skips (tests). Default Date.now. */
+  now?: () => number;
   /** Round ceiling / capacity queue wait deadline in ms (defaults to EXAM_TIME_LIMIT_MS = 6h). */
   timeLimitMs?: number;
   /** Optional sleep hook for capacity queue waiting. */
@@ -948,11 +950,11 @@ async function reserveAndRun(
 }
 
 /** Team seats this run took out (quota, stale or refused login), by run input, and the seats passed over for the report. */
-const teamSkips = new WeakMap<SecurityVerificationInput, {skips: Set<string>; texts: string[]; lastCode?: string}>();
+const teamSkips = new WeakMap<SecurityVerificationInput, {skips: ReturnType<typeof examSeatSkips>; texts: string[]; lastCode?: string}>();
 function teamState(input: SecurityVerificationInput) {
   let state = teamSkips.get(input);
   if (!state) {
-    state = {skips: new Set<string>(), texts: (input.examTeam?.skipped ?? []).map(item => skippedSeatText(item))};
+    state = {skips: examSeatSkips(input.now ?? Date.now), texts: (input.examTeam?.skipped ?? []).map(item => skippedSeatText(item))};
     teamSkips.set(input, state);
     if (state.texts.length) input.onSeatSkip?.([...state.texts]);
   }
@@ -1035,9 +1037,11 @@ async function runTeamSeat(
       const proven = (error as {examJobExited?: unknown}).examJobExited === true;
       const needsProof = code === 'MODULE_EXAM_TIMEOUT' || code === 'MODULE_EXAM_PROVIDER_FAILED';
       if (item && seatFailures.has(code) && !signal?.aborted && (!needsProof || proven)) {
-        state.skips.add(examSeatKey(item));
+        // A quota limit takes the seat out until the account's reset, or 15 minutes; the next call tries it first again.
+        const resetAt = code === 'PROVIDER_USAGE_LIMIT' ? await examAccountResetAt(input.ledger, seat.accountId) : null;
+        const back = state.skips.take(examSeatKey(item), code, resetAt);
         state.lastCode = code;
-        onSkip(item, code);
+        onSkip(item, back === Infinity ? code : `${code}, ${examSeatBackText(back)}`);
         if (chain.some(entry => !state.skips.has(examSeatKey(entry)))) { thrown = undefined; continue; }
         if (purpose === 'reviewer') throw Object.assign(new Refusal(TEAM_CONFIRMER_UNAVAILABLE, 409), {lastCode: code});
       }

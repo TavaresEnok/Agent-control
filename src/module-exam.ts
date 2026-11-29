@@ -16,7 +16,7 @@ import {scanModuleExamSource} from './module-exam-syntax.ts';
 import {isModuleExamTerminalNotice, parseModuleExamJsonObject} from './module-exam-worker.ts';
 import {distinctExamSessions, examFindingId, examFindingIdentity, examSubjectDigest, HIGH_REVIEWER_MODEL, HIGH_REVIEWER_PROVIDER, HIGH_SESSION_UNPROVEN} from './module-exam-sessions.ts';
 import {moduleExamScope} from './module-exam-scope.ts';
-import {EXAM_SEAT_WIDE_FAILURES} from './exam-team.ts';
+import {EXAM_SEAT_WIDE_FAILURES, examSeatSkips} from './exam-team.ts';
 import {EXAM_DEPENDENCY_DOWN, EXAM_MODEL_CALL_LIMIT, ExamBreaker, ExamStop, examStopText, isInfrastructureFailure} from './exam-breaker.ts';
 
 const checklist: Record<VerificationModule, string> = {
@@ -152,10 +152,15 @@ export type ModuleExamInput = {
   /** Called after each examiner or reviewer call, for the progress file. */
   onProgress?: (progress: ModuleExamProgress) => void;
   /** Exam team (src/exam-team.ts): takes an examiner seat out after a quota, stale-login or refused-login failure.
+   * A quota limit takes it out until the account's reset, or 15 minutes; a login failure until the end of the exam.
    * True sends the same files to the next reserve; false leaves the failure as it is. */
-  examinerFallback?: (seat: ModuleExamSeat, code: string) => boolean;
-  /** After a quota wait the examiner seats taken out come back. */
+  examinerFallback?: (seat: ModuleExamSeat, code: string) => boolean | Promise<boolean>;
+  /** After a quota wait the examiner seats taken out by a quota limit come back. */
   resetExaminerSkips?: () => void;
+  /** Clock of the timed seat skips (tests). Default Date.now. */
+  now?: () => number;
+  /** The account's recorded quota reset (epoch ms), for a confirmer seat taken out by a quota limit. */
+  seatResetAt?: (accountId: string) => Promise<number | null>;
   /** Exam team: a confirmer of the examiner's provider is accepted on another account and profile (a reserve), in a fresh
    * session. Without it the confirmer must be another provider, as before. */
   sameProviderConfirmer?: boolean;
@@ -392,6 +397,9 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
     quotaGate ??= input.waitForClaudeQuota!(context).finally(() => { quotaGate = null; });
   const concurrency = input.concurrency ?? 1;
   let lastExaminerSkip: string | null = null;
+  // Examiner seats out by a quota limit: when one of them examines again, the notes say it came back.
+  const limitedExaminers = new Set<string>();
+  const examinerName = (seat: {provider: string; model: string}) => `Examinador ${providerNames[seat.provider] ?? seat.provider} (${seat.model})`;
   // The seat that code took out: a quota wait is only ever for that provider's account, never a default one.
   let lastExaminerSeat: {provider: string; accountId: string} | null = null;
   // Reservations go one at a time: concurrent ones of the same intent would share one capacity queue attempt.
@@ -536,6 +544,9 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           const output = await worker.run(prepare.call as never);
           exited = true;
           breaker.success();
+          if (limitedExaminers.delete(seat.accountId + '\0' + seat.model)) {
+            notes.add(`${examinerName(seat)} voltou ao exame depois do limite de cota.`);
+          }
           checkAbort(input.signal);
           return await onOutput(output, seat, prepare.call);
         } catch (error) {
@@ -546,11 +557,17 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           const code = !seat && raw === 'EXAM_TEAM_SEATS_SKIPPED' ? lastExaminerSkip ?? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : raw;
           if (!seat && capacityRefusal(code) && held > 0) {
             sibling = siblingSeat();
-          } else if (seat && (!launched || exited) && EXAM_SEAT_WIDE_FAILURES.has(code) && input.examinerFallback?.(seat, code)) {
-            // The account is out of quota or its login is stale or refused: the next reserve examines the same files.
+          } else if (seat && (!launched || exited) && EXAM_SEAT_WIDE_FAILURES.has(code) && await input.examinerFallback?.(seat, code)) {
+            // The account is out of quota or its login is stale or refused: the next reserve examines the same files. A quota
+            // limit is timed: the seat comes back at the reset (or after 15 minutes) and is tried first again.
             lastExaminerSkip = code;
             lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId};
-            notes.add(`Examinador ${providerNames[seat.provider] ?? seat.provider} (${seat.model}) fora deste exame: ${code}. A reserva seguinte examina.`);
+            if (code === 'PROVIDER_USAGE_LIMIT') {
+              limitedExaminers.add(seat.accountId + '\0' + seat.model);
+              notes.add(`${examinerName(seat)} fora por um intervalo: ${code}. A reserva seguinte examina até a vaga voltar (na liberação da cota, ou em 15 minutos sem horário).`);
+            } else {
+              notes.add(`${examinerName(seat)} fora deste exame até o fim: ${code}. A reserva seguinte examina.`);
+            }
             fallback = true;
           } else if (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota
             && (input.examinerFallback ? (seat ?? lastExaminerSeat)?.provider === 'claude' : (!seat || seat.provider === 'claude'))) {
@@ -711,11 +728,17 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
     // Standard reviewer seats taken out of this exam, by provider and account (or the whole provider for its quota).
     // Another distinct provider keeps reviewing; when none is left the reservation stops the standard lane itself.
     const skippedSeats: {provider: string; accountId?: string}[] = [];
+    // A seat out by a quota limit comes back at the account's reset, or after 15 minutes; any other skip lasts the exam.
+    const seatSkips = examSeatSkips(input.now ?? Date.now);
+    const seatKey = (seat: {provider: string; accountId?: string}) => seat.provider + '\0' + (seat.accountId ?? '');
+    const activeSkips = () => skippedSeats.filter(seat => seatSkips.has(seatKey(seat)));
     const seatFailures = new Map<string, number>();
     // Why the last seat was taken out: once no seat is left, the remaining findings keep that code and provider.
     let lastSkip: {code: string; provider: string} | null = null;
-    const skipSeat = (provider: string, accountId?: string) => {
+    const skipSeat = async (provider: string, accountId: string | undefined, code: string) => {
       if (!skippedSeats.some(seat => seat.provider === provider && seat.accountId === accountId)) skippedSeats.push({provider, ...(accountId ? {accountId} : {})});
+      const resetAt = code === 'PROVIDER_USAGE_LIMIT' && accountId && input.seatResetAt ? await input.seatResetAt(accountId) : null;
+      return seatSkips.take(seatKey({provider, ...(accountId ? {accountId} : {})}), code, resetAt);
     };
     const collectorReview = input.collectorReview?.intentId === input.intentId ? {
       ...input.collectorReview, coverage: coverageByFile,
@@ -790,7 +813,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           breaker.admit();
           const worst = members.reduce((top, s) => severityRank[s.finding.severity] < severityRank[top] ? s.finding.severity : top, lead.finding.severity);
           seat = await reserveSeat('reviewer', lead.examiner!, {severity: worst, source: lead.finding.source, fromExaminer: lead.fromExaminer,
-            ...(!high && skippedSeats.length ? {skip: [...skippedSeats]} : {}),
+            ...(!high && activeSkips().length ? {skip: activeSkips()} : {}),
             examiners: members.map(s => ({accountId: s.examiner!.accountId, profileId: s.examiner!.profileId}))});
           checkAbort(input.signal);
           breaker.admit();
@@ -817,8 +840,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
             && seat.accountId !== lead.examiner!.accountId) {
             // Exam team: a confirmer out of quota or with a stale or refused login leaves this exam by account, and the next
             // reserve confirms the same findings.
-            skipSeat(seat.provider, seat.accountId); lastSkip = {code, provider: seat.provider};
-            notes.add(`Confirmador ${providerNames[seat.provider] ?? seat.provider} (${seat.model}) fora deste exame: ${code}. A reserva seguinte confirma.`);
+            const back = await skipSeat(seat.provider, seat.accountId, code); lastSkip = {code, provider: seat.provider};
+            notes.add(`Confirmador ${providerNames[seat.provider] ?? seat.provider} (${seat.model}) ${back === Infinity ? 'fora deste exame até o fim' : 'fora por um intervalo'}: ${code}. A reserva seguinte confirma${back === Infinity ? '' : ' até a vaga voltar (na liberação da cota, ou em 15 minutos sem horário)'}.`);
             teamRetry = true;
           } else if (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota && (!seat || seat.provider === 'claude') && code === raw) {
             waiting = true;
@@ -831,7 +854,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
             const failures = code === 'MODULE_EXAM_PROVIDER_FAILED' && seat ? (seatFailures.get(key) ?? 0) + 1 : 0;
             if (seat) { if (failures) seatFailures.set(key, failures); else seatFailures.delete(key); }
             // The quota of another provider's reviewer is that provider's alone: the examiner and the high lane keep going.
-            if (code === 'PROVIDER_USAGE_LIMIT' && otherProvider) { skipSeat(seat!.provider); lastSkip = {code, provider: seat!.provider}; }
+            if (code === 'PROVIDER_USAGE_LIMIT' && otherProvider) { await skipSeat(seat!.provider, undefined, code); lastSkip = {code, provider: seat!.provider}; }
             // Every distinct seat was taken out: the standard lane stops with the code that took out the last one.
             else if (code !== raw) stopStandardReview = code;
             else if (code === 'PROVIDER_USAGE_LIMIT' || capacityRefusal(code) || (launched && !exited)) stopReview = code;
@@ -839,7 +862,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
             // A stale or refused login, or the same seat failing again and again, fails every later call of that seat the same
             // way: that seat leaves the standard lane instead of reserving, preparing and releasing a job per remaining finding.
             else if (otherProvider && (code === 'EXAM_LOGIN_STALE' || code === 'PROVIDER_AUTH_FAILED'
-              || failures >= MODULE_EXAM_SEAT_FAILURE_LIMIT)) { skipSeat(seat!.provider, seat!.accountId); lastSkip = {code, provider: seat!.provider}; }
+              || failures >= MODULE_EXAM_SEAT_FAILURE_LIMIT)) { await skipSeat(seat!.provider, seat!.accountId, code); lastSkip = {code, provider: seat!.provider}; }
             else if (!high && (code === 'MODULE_EXAM_REVIEWER_UNAVAILABLE' || code === 'MODULE_EXAM_REVIEWER_SEATS_SKIPPED' || code === 'MODULE_EXAM_PROVIDER_NOT_DISTINCT'
               || code === 'EXAM_LOGIN_STALE' || code === 'PROVIDER_AUTH_FAILED')) stopStandardReview = code;
             return;

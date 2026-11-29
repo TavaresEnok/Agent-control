@@ -37,7 +37,7 @@ import {NativeExecutionRequest, NativeExecutionSupervisor} from './native-execut
 import {renewPersonalQuota} from './personal-runtime.ts';
 import type {ModuleRecheckReview, VerificationModuleRunInput} from './verification-modules.ts';
 import {containFailure} from './failure-log.ts';
-import {examSeatKey, reserveExamTeamSeat, skippedSeatText, type ResolvedExamSeat, type ResolvedExamTeam} from './exam-team.ts';
+import {examAccountResetAt, examSeatBackText, examSeatKey, examSeatSkips, reserveExamTeamSeat, skippedSeatText, type ResolvedExamSeat, type ResolvedExamTeam} from './exam-team.ts';
 
 /** Uses the dedicated exam context and Capacity's project, profile and quota policy.
  * A reviewer is never silently downgraded to the examiner's provider. */
@@ -76,9 +76,10 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
     target?: ModuleExamReviewTarget,
   ) => Promise<ModuleExamSeat>;
   lastAttemptProvider: () => string | undefined;
-  /** Team mode: takes the examiner seat out of this exam. True when another examiner seat of the chain is left to try. */
-  examinerFallback?: (seat: ModuleExamSeat, code: string) => boolean;
-  /** Team mode: the examiner seats taken out come back, after a quota wait. */
+  /** Team mode: takes the examiner seat out (a quota limit until its reset, or 15 minutes; a login failure until the end).
+   * True when another examiner seat of the chain is free to try now. */
+  examinerFallback?: (seat: ModuleExamSeat, code: string) => Promise<boolean>;
+  /** Team mode: the examiner seats taken out by a quota limit come back, after a quota wait. */
   resetExaminerSkips?: () => void;
 } {
   const capacity = new Capacity(input.ledger);
@@ -91,7 +92,7 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
     reported.add(text);
     input.onSeatSkip?.(text);
   };
-  const examinerSkips = new Set<string>();
+  const examinerSkips = examSeatSkips(input.capacityWait?.now ?? Date.now);
   const supported = (provider: string, accountId: string) =>
     Boolean(input.supportedSeats.get(provider as ModuleExamProvider)?.has(accountId));
   const allowedSet = input.allowedAccountIds ? new Set(input.allowedAccountIds) : undefined;
@@ -238,15 +239,19 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
     }
     throw new Refusal('MODULE_EXAM_REVIEWER_UNAVAILABLE');
   };
-  const examinerFallback = team ? (seat: ModuleExamSeat, code: string) => {
+  const examinerFallback = team ? async (seat: ModuleExamSeat, code: string) => {
     const item = team.examiner.find(entry => entry.accountId === seat.accountId && entry.model === seat.model);
-    if (item) { examinerSkips.add(examSeatKey(item)); onSkip(item, code); }
+    if (item) {
+      const resetAt = code === 'PROVIDER_USAGE_LIMIT' ? await examAccountResetAt(input.ledger, seat.accountId) : null;
+      const back = examinerSkips.take(examSeatKey(item), code, resetAt);
+      onSkip(item, back === Infinity ? code : `${code}, ${examSeatBackText(back)}`);
+    }
     return team.examiner.some(entry => !examinerSkips.has(examSeatKey(entry)));
   } : undefined;
   return {
     release,
     reserveReviewer,
-    ...(examinerFallback ? {examinerFallback, resetExaminerSkips: () => examinerSkips.clear()} : {}),
+    ...(examinerFallback ? {examinerFallback, resetExaminerSkips: () => examinerSkips.clearLimits()} : {}),
     lastAttemptProvider: () => lastProvider,
     async reserve(purpose, avoid, target) {
       if (purpose === 'reviewer') {
@@ -791,6 +796,7 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
         ...(team ? {sameProviderConfirmer: true, seatSkips: () => seatSkips} : {}),
         ...(reservations.examinerFallback ? {examinerFallback: reservations.examinerFallback} : {}),
         ...(reservations.resetExaminerSkips ? {resetExaminerSkips: reservations.resetExaminerSkips} : {}),
+        now: () => clock.now(), seatResetAt: accountId => examAccountResetAt(input.ledger, accountId),
         ...(input.maxModelCalls !== undefined ? {maxModelCalls: input.maxModelCalls} : {}),
         ...(input.preflight ? {preflight: input.preflight} : {}),
         ...(input.onProgress ? {onProgress: input.onProgress} : {}),

@@ -226,6 +226,42 @@ export const examSeatKey = (item: {accountId: string; model: string}) => item.ac
  * its login is stale or refused. A busy seat is not one of them: it waits. */
 export const EXAM_SEAT_WIDE_FAILURES: ReadonlySet<string> = new Set(['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'PROVIDER_AUTH_FAILED']);
 
+/** A seat taken out by PROVIDER_USAGE_LIMIT with no known reset is tried again after this (the owner's 15-minute rule). */
+export const EXAM_SEAT_LIMIT_RETRY_MS = 15 * 60 * 1000;
+
+/**
+ * Seats this exam took out. A quota limit is timed: the seat comes back at the known reset, or 15 minutes later without one,
+ * and the next call tries it first again (the chain order). A stale or refused login stays out until the end of the exam.
+ */
+export function examSeatSkips(now: () => number = Date.now) {
+  const until = new Map<string, number>();
+  return {
+    /** Takes the seat out and returns when it comes back (Infinity: until the end of the exam). */
+    take(key: string, code: string, resetAt?: number | null): number {
+      const at = now();
+      const back = code !== 'PROVIDER_USAGE_LIMIT' ? Infinity
+        : resetAt !== null && resetAt !== undefined && resetAt > at ? resetAt : at + EXAM_SEAT_LIMIT_RETRY_MS;
+      until.set(key, Math.max(until.get(key) ?? 0, back));
+      return back;
+    },
+    has: (key: string) => (until.get(key) ?? 0) > now(),
+    /** After a quota wait the timed seats come back; a stale or refused login stays out. */
+    clearLimits() { for (const [key, back] of until) if (back !== Infinity) until.delete(key); },
+  };
+}
+
+/** The account's recorded quota reset (`exhausted_until`, from the provider's resetsAt/usageWindows), or null. */
+export async function examAccountResetAt(ledger: Pick<Ledger, 'pool'>, accountId: string): Promise<number | null> {
+  const row = (await ledger.pool.query<{until: Date | string | null}>('SELECT exhausted_until AS until FROM ac_accounts WHERE id=$1', [accountId])).rows[0];
+  const at = row?.until ? new Date(row.until).getTime() : NaN;
+  return Number.isFinite(at) ? at : null;
+}
+
+/** The note part that says when a seat taken out comes back. */
+export function examSeatBackText(back: number): string {
+  return back === Infinity ? 'fora até o fim do exame' : `volta a ser tentada às ${new Date(back).toISOString().slice(0, 16)}Z`;
+}
+
 export function skippedSeatText(item: SkippedExamSeat): string {
   return `${item.provider} ${item.model} em ${item.account}: ${item.reason}`;
 }
