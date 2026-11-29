@@ -10,10 +10,11 @@ Projeto reaberto no AC em 29/11/2026, a partir do ramo `teste/ondas-1-4` (commit
   - exame morto contando como em andamento (`VERIFY_ALREADY_RUNNING`).
 - `6fbf7b37` (29/11, 14:44 UTC): pausada às 18:37 pelo disjuntor. Motivos:
   - o módulo 1 falhou duas vezes com `VERIFY_SECRET_IN_REPORT`, porque os relatórios em markdown recusavam em vez de mascarar (correção em andamento);
-  - o QA parou por limite de cota;
-  - o banco parou depois de 3 falhas nativas seguidas.
+  - o QA parou por limite de cota do Codex ou do ajust;
+  - o banco parou depois de 3 falhas nativas seguidas na Max, sem relação com cota.
 
 ## Cota
 
 - COTA 29/11 14:43 UTC: a conta Codex (`4edff80b`) chegou ao limite de uso durante o módulo 2. Boa parte da cota tinha ido nas respostas recusadas da rodada anterior. Pela fila de reservas, o exame passou para a Max.
-- COTA 29/11 18:22 UTC: a Max atingiu o limite de uso no módulo 2 (`PROVIDER_USAGE_LIMIT`). O módulo 5 (banco) parou às 18:37 depois de 3 `EXECUTION_NATIVE_FAILED` seguidas na conta `85790410`, provavelmente pela mesma falta de cota.
+- COTA 29/11 18:22 UTC: o QA parou com `PROVIDER_USAGE_LIMIT` na conta do Codex ou na do ajust (confirmador). Segundo o titular, só essas duas esgotaram hoje; a Max não esgotou nenhuma vez.
+- 29/11 18:37 UTC: o banco parou depois de 3 `EXECUTION_NATIVE_FAILED` seguidas na Max (`85790410`), que era a reserva do ajust esgotado. A causa não é cota, e o worker não registrou detalhes.
