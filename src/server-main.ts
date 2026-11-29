@@ -74,6 +74,15 @@ async function main(){
   }finally{process.off('SIGINT',abort);process.off('SIGTERM',abort);await ledger.close();}
   return;
  }
+ if(command==='gemini-repin'){
+  const [ref]=extra;
+  if(!path||!ref||extra.length!==1)throw Error('INVALID_INSTALLATION_COMMAND');
+  const config=await loadInstallation(path);
+  const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);
+  try{const {repinGeminiAccount}=await import('./account-add.ts');console.log(JSON.stringify(await repinGeminiAccount(config,ledger,ref)));}
+  finally{await ledger.close();}
+  return;
+ }
  if(command==='account-remove'){
   const {accountRemoveFailureText,runAccountRemoveCli}=await import('./account-remove.ts');
   try{for(const line of await runAccountRemoveCli(path,extra))console.log(line);}
@@ -231,7 +240,7 @@ async function main(){
    }catch(error){await runtime.close();throw error;}
   });
   let stopGateway=()=>{};
-  const personalPanel=config.activation==='personal'?{roots:config.projectRoots,projectRepos:[config.project.repo,...config.projects.map(project=>project.repo)],installationPath:path,dataDirectory:config.dataDirectory,projectId:config.project.id,owner:config.project.owner,accountSettings:{accountRoles:config.accountRoles,accountCaps:config.accountCaps,examTeam:config.examTeam},scheduleRestart(){setTimeout(()=>stopGateway(),1000);}}:undefined;
+  const personalPanel=config.activation==='personal'?{roots:config.projectRoots,projectRepos:[config.project.repo,...config.projects.map(project=>project.repo)],installationPath:path,dataDirectory:config.dataDirectory,projectId:config.project.id,owner:config.project.owner,accountSettings:{accountRoles:config.accountRoles,accountCaps:config.accountCaps,examTeam:config.examTeam,activation:config.activation,...(config.isolation?{isolation:config.isolation}:{})},scheduleRestart(){setTimeout(()=>stopGateway(),1000);}}:undefined;
   const pairCodeLogin=config.activation==='personal'?personalCodeLogin(config,ledger,sessions):undefined;
   const passwordLogin=config.activation==='personal'?personalPasswordLogin(config,ledger,sessions):undefined;
   const appFor=(runtime:InstanceType<typeof CezarRuntime>)=>createApi(ledger,runtime,verify,contextId=>managerTransports.get(runtime.projectId)?.authority(contextId),{sessions,providerAdapters:quotaRegistry.adapters,managerStatus:async contextId=>{const status=await managerTransports.get(runtime.projectId)?.status(contextId);const active=prepared.report.state==='active';return status?{...status,executionEnabled:active,semanticManagerEnabled:active}:undefined;},quotaRegistry,configurationControl:configurationControls.get(runtime.projectId),personalAccounts:config.activation==='personal'?{add:(_principal,input)=>import('./account-add.ts').then(m=>m.addProviderAccount(config,ledger,input,{signal:shutdownAbort.signal})),status:(_principal,accountId)=>import('./account-add.ts').then(m=>m.providerLogin(accountId)),readConversation:(principal,query)=>{const registry=managerTransports.get(runtime.projectId);if(!registry)throw new Refusal('CONVERSATION_UNAVAILABLE',503);return registry.readPanelConversation(principal,query.after,query.limit);},sendMessage:(principal,input)=>{const registry=managerTransports.get(runtime.projectId);if(!registry)throw new Refusal('CONVERSATION_UNAVAILABLE',503);return registry.enqueuePanelMessage(principal,input.text,input.localId);}} :undefined,personalPanel,pairCodeLogin,passwordLogin,...(config.activation==='personal'&&personalRuntime?{personalVerification:(()=>{
@@ -363,7 +372,9 @@ main().catch(error=>{
   :error instanceof Refusal&&(code==='CLAUDE_LOGIN_NOT_SAVED'||code==='CLAUDE_LOGIN_FAILED')?'O claude auth login não gravou .credentials.json com refresh token; nenhuma conta foi registrada. Rode o account-add de novo e conclua o login.'
   :error instanceof Refusal&&code==='GEMINI_LOGIN_TERMINAL_REQUIRED'?'O login do Gemini (agy) é interativo. Rode num terminal do servidor: npm run gateway -- account-add <instalação> gemini <nome>, entre na conta e saia do agy; ou adote um login já feito com --adotar-home <pasta dentro de accounts/>.'
   :error instanceof Refusal&&(code==='GEMINI_LOGIN_NOT_SAVED'||code==='GEMINI_LOGIN_FAILED')?'O agy não gravou .gemini/antigravity-cli/antigravity-oauth-token; nenhuma conta ativa foi registrada. Rode o account-add de novo e conclua o login.'
-  :error instanceof Refusal&&code.startsWith('ACCOUNT_ADOPT_')?'A pasta a adotar precisa estar direto em accounts/ da instalação, ser uma pasta 0700 sua (não link) e ter .gemini/antigravity-cli/antigravity-oauth-token privado. Nada foi movido.'
+  :error instanceof Refusal&&code.startsWith('ACCOUNT_ADOPT_')?'A pasta a adotar precisa estar direto em accounts/ da instalação, não se chamar .login-*, ser uma pasta 0700 sua (não link), sem links dentro de .gemini e .config, sem processo usando a pasta (feche o agy) e ter .gemini/antigravity-cli/antigravity-oauth-token privado. Nada foi movido.'
+  :error instanceof Refusal&&code==='GEMINI_ACCOUNT_CONFIG_PRESENT'?'A home da conta Gemini tem configuração de usuário do agy (GEMINI.md, AGENTS.md, hooks.json, mcp_config.json com servidor, ou pastas de skills, plugins, extensões, regras ou agentes não vazias, ou um link). Revise e retire, depois rode npm run gateway -- gemini-repin <instalação> <conta>.'
+  :error instanceof Refusal&&(code==='GEMINI_CLI_CHANGED'||code==='GEMINI_CLI_MISSING')?'O binário agy no PATH não é o fixado para a conta (atualização ou troca). Confira a versão e rode npm run gateway -- gemini-repin <instalação> <conta>.'
   :error instanceof Refusal&&code==='ACCOUNT_ADD_CANCELED'?'Cancelado; nenhuma conta ativa foi registrada.'
   :error instanceof Refusal&&code==='AUTH_FILE_COPY_REFUSED'?'Login copiado não é aceito: as duas cópias dividem o mesmo refresh token e a primeira renovação derruba a outra (talvez o seu próprio CLI). Faça o login próprio da conta num terminal do servidor: npm run gateway -- account-add <instalação> <provider> <nome>'
   :'inspect private configuration, initialization and service availability; secrets are not logged.';

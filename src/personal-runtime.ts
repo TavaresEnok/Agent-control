@@ -35,7 +35,8 @@ export async function renewPersonalQuota(ledger:Ledger){
  await ledger.pool.query(`INSERT INTO ac_quota_observations(account_id,status,source,observed_at,expires_at)
   SELECT id,'available','personal://refresh',clock_timestamp(),clock_timestamp()+interval '1 hour' FROM ac_accounts
   WHERE enabled AND mode='subscription_cli' AND (exhausted_until IS NULL OR exhausted_until<=clock_timestamp())
-  ON CONFLICT(account_id) DO UPDATE SET status=excluded.status,source=excluded.source,observed_at=excluded.observed_at,expires_at=excluded.expires_at`);
+  ON CONFLICT(account_id) DO UPDATE SET status=excluded.status,source=excluded.source,observed_at=excluded.observed_at,expires_at=excluded.expires_at
+  WHERE ac_quota_observations.status<>'auth_required' OR ac_quota_observations.expires_at<=clock_timestamp()`);
 }
 
 const JOB_CONTAINER_PREFIXES=['ac-native-plan-','ac-native-worker-','ac-native-tools-','ac-native-qa-','ac-native-qa-prepare-','ac-native-qa-db-'];

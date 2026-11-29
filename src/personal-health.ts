@@ -2,7 +2,7 @@ import {codexAccessExpiresAt,readCredentialText} from './exam-login.ts';
 import {DISK_BLOCK_PERCENT,type SpaceVerdict} from './personal-disk.ts';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {GEMINI_TOKEN_FILE} from './gemini-cli.ts';
+import {GEMINI_TOKEN_FILE,geminiConfigState} from './gemini-cli.ts';
 
 /** One phone notice the watch may send. The same key is not sent again before `repeatMs`. */
 export type HealthNotice={key:string;text:string;repeatMs:number};
@@ -170,10 +170,17 @@ export function agentConfigRisks(path:string,text:string):string[]{
 
 /** One notice per account whose own config runs hooks, MCP servers or plugins. The launches turn those off
  * (src/claude-hardening.ts, CODEX_HARDENING_ARGS), so this is a warning that a job or a person planted one. */
-export async function agentConfigNotices(accountsRoot:string,accounts:readonly {id:string}[],read:(path:string)=>Promise<string>=path=>readFile(path,'utf8')):Promise<HealthNotice[]>{
+export async function agentConfigNotices(accountsRoot:string,accounts:readonly {id:string;provider?:string}[],read:(path:string)=>Promise<string>=path=>readFile(path,'utf8')):Promise<HealthNotice[]>{
  const notices:HealthNotice[]=[];
  for(const account of accounts){
   if(!/^[0-9a-f-]{36}$/.test(account.id))continue;
+  // agy has no switch for its user-level configuration: the product refuses to run that account instead.
+  if(account.provider==='gemini'){
+   const present=(await geminiConfigState(join(accountsRoot,account.id)).catch(()=>({present:[] as string[]}))).present;
+   if(present.length)notices.push({key:'agent-config:'+account.id+':'+present.join(','),
+    text:`A conta Gemini ${account.id.slice(0,8)} tem configuração de usuário do agy (${present.join(', ')}). O Agent Control não roda o Gemini nessa conta enquanto ela existir (GEMINI_ACCOUNT_CONFIG_PRESENT). Confira quem gravou, retire e rode npm run gateway -- gemini-repin <instalação> ${account.id}.`,repeatMs:dayMs});
+   continue;
+  }
   const risks:string[]=[];
   for(const file of agentConfigFiles){
    let text:string;try{text=await read(join(accountsRoot,account.id,file));}catch{continue;}

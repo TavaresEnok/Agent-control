@@ -6,14 +6,11 @@ import {z} from 'zod';
 
 const HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
-/** Provider endpoints found in the Claude 2.1.329, Codex 0.166.0 and Grok 1.0.70 binaries (21/11/2026) and in agy 1.5.19
- * (29/11/2026): the Gemini subscription answers through cloudcode-pa, the OAuth token refreshes at oauth2 and the account info
- * comes from www.googleapis.com. Telemetry (play.googleapis.com), the staging/sandbox endpoints and the login page stay closed. */
+/** Provider endpoints found in the Claude 2.1.329, Codex 0.166.0 and Grok 1.0.70 binaries (21/11/2026). */
 export const PERSONAL_EGRESS_HOSTS = [
   'api.anthropic.com', 'platform.claude.com', 'claude.ai',
   'chatgpt.com', 'auth.openai.com', 'api.openai.com',
   'cli-chat-proxy.grok.com', 'api.x.ai', 'accounts.x.ai',
-  'cloudcode-pa.googleapis.com', 'oauth2.googleapis.com', 'www.googleapis.com',
 ] as const;
 
 /** Installation `egress`: off keeps the shared provider network as it is; observe learns destinations; enforce blocks the rest. */

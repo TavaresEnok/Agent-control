@@ -15,7 +15,8 @@ import {addSimpleWorktree,removeSimpleWorktree,sharedSimpleWorktree,worktreeGit}
 import {claudeLimitFromText} from './quota-exhaustion.ts';
 import {providerFailureCode} from './exam-login.ts';
 import {CLAUDE_NO_AUTO_MEMORY_ENV} from './claude-hardening.ts';
-import {assertFreshGeminiSession,GEMINI_BIN,geminiCliArgs,readGeminiOutput} from './gemini-cli.ts';
+import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs,readGeminiOutput} from './gemini-cli.ts';
+import {basename} from 'node:path';
 
 export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok'|'gemini';model:string;effort:string};
 
@@ -32,8 +33,9 @@ export function assertFreshCliSession(provider:HostJob['provider'],args:readonly
 /** Same account home for every role: auto-memory stays off so no note of one run reaches the next. agy keeps its login and
  * state under HOME (`.gemini/`, `.config/antigravity/`); with no D-Bus session bus in this environment it uses the token file,
  * never a keyring, and the programmer's token refresh lands in the real account home. */
-export function simpleCliEnv(home:string,scratch:string){
- return {HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',CLAUDE_CONFIG_DIR:home,CODEX_HOME:join(home,'.codex'),TMPDIR:scratch,...CLAUDE_NO_AUTO_MEMORY_ENV};
+export function simpleCliEnv(home:string,scratch:string,provider?:HostJob['provider']){
+ return {HOME:home,PATH:process.env.PATH,LANG:'C.UTF-8',CLAUDE_CONFIG_DIR:home,CODEX_HOME:join(home,'.codex'),TMPDIR:scratch,...CLAUDE_NO_AUTO_MEMORY_ENV,
+  ...(provider==='gemini'?GEMINI_CLI_ENV:{})};
 }
 
 export function simpleCliArgs(job:HostJob,cwd:string,task:string){
@@ -60,13 +62,18 @@ export function simpleCliArgs(job:HostJob,cwd:string,task:string){
 async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  const {input,provider,home}=job;
  const writer=input.role==='programmer';
- const env=simpleCliEnv(home,scratch);
+ const env=simpleCliEnv(home,scratch,provider);
  const args=simpleCliArgs(job,cwd,task);
  let geminiReply:{out:string;err:string;code:number}|undefined;
+ // Gemini runs only the agy binary and on the account configuration the owner pinned, checked again after the run.
+ const geminiBin=provider==='gemini'?await assertGeminiPinned(job.dataDirectory,basename(home),home,env.PATH):undefined;
  const stdout=await new Promise<string>((done,fail)=>{
   const wrapper=fileURLToPath(new URL('../scripts/personal-readonly-cli.py',import.meta.url));
-  const bin=provider==='gemini'?GEMINI_BIN:provider;
-  const child=execFile(writer?bin:'/usr/bin/python3',writer?args:['-I','-S',wrapper,bin,...args],{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
+  // Every role but a Claude, Codex or Grok programmer runs under Landlock: writes only to HOME and TMPDIR, and the Gemini
+  // programmer also to its own worktree.
+  const confined=!writer||provider==='gemini';
+  const command=geminiBin??provider;
+  const child=execFile(confined?'/usr/bin/python3':command,confined?['-I','-S',wrapper,...(writer?['--write',cwd]:[]),command,...args]:args,{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
    // agy reports its own failures in the JSON reply on stdout; it is read below.
    if(provider==='gemini'){geminiReply={out,err,code:error?(typeof error.code==='number'?error.code:1):0};done(out);return;}
    if(error){const limit=claudeLimitFromText([err,out]);fail(new Refusal(limit?.failureCode??providerFailureCode(err)??'EXECUTION_NATIVE_FAILED'));}
@@ -78,6 +85,7 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  let usageCounters=null;
  if(provider==='gemini'){
   const reply=geminiReply!;
+  await assertGeminiPinned(job.dataDirectory,basename(home),home,env.PATH);
   const read=readGeminiOutput(reply.out,reply.err,reply.code,Boolean(input.outputSchema)&&!writer);
   output=read.output;tokens=read.tokensUsed;usageCounters=read.counters;
  }else if(provider==='claude'){

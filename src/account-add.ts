@@ -6,7 +6,7 @@ import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
 import {Capacity} from './capacity.ts';
 import {assertAccountCap,GEMINI_MODEL} from './account-roles.ts';
-import {GEMINI_BIN,GEMINI_TOKEN_FILE} from './gemini-cli.ts';
+import {GEMINI_BIN,GEMINI_CLI_ENV,GEMINI_TOKEN_FILE,pinGeminiAccount} from './gemini-cli.ts';
 import {Refusal} from './contracts.ts';
 import {syncInstallationActivation, type Installation} from './installation.ts';
 import type {Ledger} from './ledger.ts';
@@ -113,6 +113,7 @@ function cliEnv(home:string,provider:'codex'|'claude'|'grok'|'gemini'){
  }
  if(provider==='codex')env.CODEX_HOME=resolve(home,'.codex');
  if(provider==='claude')env.CLAUDE_CONFIG_DIR=home;
+ if(provider==='gemini')Object.assign(env,GEMINI_CLI_ENV);
  return env;
 }
 
@@ -273,7 +274,11 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   const login:ProviderLogin={accountId,provider,label,state:'pending'};
   if(adoptName!==undefined){
    await homes.adopt(owner,projectId,accountId,adoptName,GEMINI_TOKEN_FILE);
-   await assertGeminiLoginSaved(resolve(root,accountId));
+   const home=resolve(root,accountId);
+   // The pin (agy binary and account configuration) is what every later run is checked against. If it cannot be recorded,
+   // the login goes back to the folder the owner named and the account stays disabled.
+   try{await assertGeminiLoginSaved(home);await pinGeminiAccount(config.dataDirectory,accountId,home);}
+   catch(error){await homes.unadopt(home,join(resolve(root),adoptName));throw error;}
    finished=true;
    rememberTerminal(login,'active');
    return sessions.get(accountId)!;
@@ -284,6 +289,7 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
    // agy keeps its state in two folders of HOME; both move (rename) into the account home.
    for(const name of ['.gemini','.config'])if(await lstat(join(staging,name)).then(info=>info.isDirectory()&&!info.isSymbolicLink(),()=>false))await rename(join(staging,name),join(home,name));
    await assertGeminiLoginSaved(home);
+   await pinGeminiAccount(config.dataDirectory,accountId,home);
    finished=true;
    rememberTerminal(login,'active');
    return sessions.get(accountId)!;
@@ -323,4 +329,17 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   release?.();
   if(staging)await rm(staging,{recursive:true,force:true});
  }
+}
+
+/** After the owner reviewed an agy update or the account's configuration: records a new pin (refused while user-level
+ * configuration is present) and makes the account available again. `ref` is the account id or label. */
+export async function repinGeminiAccount(config:Installation,ledger:Ledger,ref:string){
+ const root=config.accountHomesDirectory;if(!root)throw new Refusal('ACCOUNT_HOMES_NOT_CONFIGURED',403);
+ const rows=(await ledger.pool.query("SELECT id FROM ac_accounts WHERE provider='gemini' AND enabled AND (id::text=$1 OR label=$1)",[ref])).rows;
+ if(rows.length!==1)throw new Refusal(rows.length?'GEMINI_ACCOUNT_AMBIGUOUS':'GEMINI_ACCOUNT_NOT_FOUND',404);
+ const accountId=String(rows[0]!.id);
+ await new AccountHomes(ledger,root,[config.project.repo,...config.projects.map(project=>project.repo)]).inspect(config.project.owner,config.project.id,accountId);
+ const pin=await pinGeminiAccount(config.dataDirectory,accountId,resolve(root,accountId));
+ await new Capacity(ledger).observeQuota(config.project.owner,accountId,{status:'available',source:'personal://gemini-repin',ttlSeconds:3600});
+ return {accountId,binary:pin.binary.path,pinnedAt:pin.pinnedAt};
 }

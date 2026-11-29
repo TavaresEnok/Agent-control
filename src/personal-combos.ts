@@ -7,7 +7,7 @@ import {Id,Refusal} from './contracts.ts';
 import {Effort} from './effort.ts';
 import type {Ledger} from './ledger.ts';
 import {examTeamSeats} from './exam-team.ts';
-import {AccountRef,accountCapAllows,ComboAccountRefusal,GEMINI_MODEL,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
+import {AccountRef,accountCapAllows,ComboAccountRefusal,GEMINI_MODEL,geminiHostRunsAllowed,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
 
 /** Gemini runs through the Antigravity CLI (`agy`) on the host (simple isolation); its entries resolve like any other provider's. */
 const Provider=z.enum(['claude','grok','codex','gemini']);
@@ -206,7 +206,7 @@ function slotsOf(combo:PersonalCombo):SlotUse[]{
  return uses;
 }
 
-type SkipReason='unmapped'|'missing'|'disabled'|'login'|'provider'|'ambiguous'|'unsupported'|'cap';
+type SkipReason='unmapped'|'missing'|'disabled'|'login'|'provider'|'ambiguous'|'unsupported'|'cap'|'isolation';
 export type AppliedCombo={
  name:string;revision:number;maxProgrammersPerContext:number;qaModel:boolean;
  manager:string[];reviewer:string[];programmerStandard:string[];programmerBasic:string[];qa:string[];
@@ -226,7 +226,7 @@ const ROLE_TEXT:Partial<Record<Role,string>>={manager:'gerente',reviewer:'reviso
 const PROVIDER_TEXT:Record<string,string>={codex:'Codex',claude:'Claude',grok:'Grok',gemini:'Gemini'};
 const REASON_TEXT:Record<SkipReason,string>={unmapped:'sem conta mapeada',missing:'sem conta',disabled:'conta desativada',login:'sem login',
  provider:'conta de outro provedor',ambiguous:'mais de uma conta com esse nome',unsupported:'provedor ainda sem suporte',
- cap:'acima do teto da conta'};
+ cap:'acima do teto da conta',isolation:'só roda no isolamento simples'};
 function accountText(account:string|undefined,roles:AccountRoles|undefined){
  if(!account)return '';
  if(!account.startsWith('@'))return ` · conta ${account}`;
@@ -328,6 +328,8 @@ async function comboAccounts(c:Queryable,owner:string,projectId:string,uses:read
   else{accounts.delete('codex');unlogged.add('codex');}
  }
  const resolveEntry=async(entry:Entry):Promise<Target>=>{
+  // Gemini (agy) runs only as a host job in simple isolation: in strict mode its seats are skipped, never scheduled to fail.
+  if(entry.provider==='gemini'&&!geminiHostRunsAllowed(settings))return {skip:'isolation'};
   const allows=(row:Record<string,unknown>)=>accountCapAllows(settings,{id:String(row.id),label:String(row.label)},entry.model,entry.effort);
   if(!entry.account){
    if(!accounts.has(entry.provider))return {skip:unlogged.has(entry.provider)?'login':'missing'};

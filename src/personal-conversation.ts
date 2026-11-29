@@ -21,12 +21,15 @@ export function personalFailureText(code:string|null|undefined){
  if(code==='REVIEW_SESSION_NOT_FRESH')return REVIEW_SESSION_NOT_FRESH_TEXT;
  if(code==='FRONTEND_CHANGE_REQUIRES_DELICATE')return FRONTEND_CHANGE_REQUIRES_DELICATE_TEXT;
  if(code==='PLAN_DELICATE_TIER_REQUIRED')return PLAN_DELICATE_TIER_REQUIRED_TEXT;
+ if(code==='GEMINI_ACCOUNT_CONFIG_PRESENT')return 'A conta Gemini parou: a home dela ganhou configuração de usuário do agy (regras, hooks, MCP, plugins, skills ou um link) ou mudou desde a fixação. Revise a home e rode npm run gateway -- gemini-repin <instalação> <conta>.';
+ if(code==='GEMINI_CLI_CHANGED'||code==='GEMINI_CLI_MISSING')return 'A conta Gemini parou: o agy no PATH não é o binário fixado (atualização ou troca). Confira e rode npm run gateway -- gemini-repin <instalação> <conta>.';
+ if(code==='GEMINI_SIMPLE_ISOLATION_REQUIRED')return 'O Gemini só roda no isolamento simples, no host; no modo strict, em design e nos exames a vaga Gemini fica de fora.';
  if(code==='PLAN_FRONTEND_REQUIRES_DELICATE')return 'O plano tem tarefa que escreve front-end sem level "delicate". Peça o plano de novo; o planejador marca essas tarefas como delicadas.';
  return null;
 }
 const ACCOUNT_PROBLEM:Record<string,string>={missing:'não existe nesta instalação',disabled:'está desativada',login:'está sem login',
  provider:'é de outro provedor',ambiguous:'tem o mesmo nome de outra conta (use o id)',unsupported:'é de um provedor ainda sem suporte',
- cap:'não aceita esse modelo e esforço (accountCaps no installation.json)'};
+ cap:'não aceita esse modelo e esforço (accountCaps no installation.json)',isolation:'só roda no isolamento simples'};
 /** `account` names the account an account-bound slot needs (ComboAccountRefusal). */
 export function personalComboRefusal(code:string,account?:{account:string;detail?:string}){
  const name=account?.account??'';

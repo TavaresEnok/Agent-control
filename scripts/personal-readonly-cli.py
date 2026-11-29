@@ -1,4 +1,5 @@
-"""Launch a host reader with writable access only to its account and scratch."""
+"""Launch a host CLI with writable access only to its account and scratch, plus one checkout given as
+`--write <dir>` (the Gemini programmer's worktree)."""
 import ctypes
 import os
 import platform
@@ -29,10 +30,16 @@ def main():
     if abi < 3:
         raise RuntimeError('Landlock ABI 3 required')
     writes = (1 << 1) | sum(1 << bit for bit in range(4, 15))
+    argv = sys.argv[1:]
+    extra = []
+    if argv[:1] == ['--write']:
+        if len(argv) < 3 or not os.path.isabs(argv[1]):
+            raise RuntimeError('invalid --write')
+        extra, argv = [(argv[1], writes)], argv[2:]
     rules = checked(libc.syscall(CREATE, ctypes.byref(ctypes.c_uint64(writes)), 8, 0))
     try:
         for path, access in [(os.environ['HOME'], writes), (os.environ['TMPDIR'], writes),
-                             ('/dev/null', 1 << 1)]:
+                             ('/dev/null', 1 << 1)] + extra:
             fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
             try:
                 rule = Beneath(access, fd)
@@ -43,7 +50,7 @@ def main():
         checked(libc.syscall(RESTRICT, rules, 0))
     finally:
         os.close(rules)
-    os.execvp(sys.argv[1], sys.argv[1:])
+    os.execvp(argv[0], argv)
 
 
 if __name__ == '__main__':

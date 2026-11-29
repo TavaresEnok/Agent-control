@@ -392,7 +392,13 @@ export class Capacity {
       if(personal)await assertDiskSpaceForLaunch(this.ledger.launchVolumes??['/'],undefined,launchDataDirectory(this.ledger),{remeasure:false});
       // Reviewer and judge may share the writer's provider and account: independence is a fresh session (assertFreshReviewLaunch).
       const teamOnly = new Set(policy.teamOnlyProfiles ?? []);
+      // agy keeps conversations and user configuration in the account home, which its programmer can write: an evaluator never
+      // runs on a Gemini account that held a Gemini programmer grant in this context (a hard filter, not a preference).
+      const geminiWriters = ['reviewer','qa','judge'].includes(request.role) ? new Set((await c.query<{account_id:string}>(
+        `SELECT DISTINCT g.account_id FROM ac_capacity_grants g JOIN ac_accounts a ON a.id=g.account_id
+         WHERE g.context_id=$1 AND g.role='programmer' AND a.provider='gemini'`,[request.contextId])).rows.map(row=>String(row.account_id))) : new Set<string>();
       const matchesRequest = (row: LoadedProfile) => !(request.provider&&row.provider!==request.provider)
+        && !(row.provider==='gemini' && row.accountId!==null && geminiWriters.has(row.accountId))
         && (!teamOnly.has(row.profileId) || request.requiredProfileId === row.profileId)
         && (!request.requiredProfileId || request.requiredProfileId === row.profileId)
         && !request.avoidProfiles?.includes(row.profileId)

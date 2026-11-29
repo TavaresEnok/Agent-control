@@ -24,7 +24,13 @@ export type AccountCap=z.infer<typeof AccountCap>;
 export const AccountCaps=z.record(AccountRef,AccountCap).refine(caps=>Object.keys(caps).length<=16,'ACCOUNT_CAPS_TOO_MANY');
 export type AccountCaps=z.infer<typeof AccountCaps>;
 /** The installation settings that combos and exam teams read. All optional. */
-export type AccountSettings={accountRoles?:AccountRoles;accountCaps?:AccountCaps;examTeam?:import('./exam-team.ts').ExamTeam};
+export type AccountSettings={accountRoles?:AccountRoles;accountCaps?:AccountCaps;examTeam?:import('./exam-team.ts').ExamTeam;
+ /** The installation's mode: Gemini runs only on the host, in simple isolation (installation.ts simpleIsolation). */
+ activation?:string;isolation?:'simple'|'strict'};
+/** False when the installation says it is not in simple isolation; unknown counts as simple (the supervisor still refuses). */
+export function geminiHostRunsAllowed(settings:AccountSettings|undefined){
+ return settings?.isolation!=='strict'&&(settings?.activation===undefined||settings.activation==='personal');
+}
 
 const EFFORT_RANK:Record<Effort,number>={low:0,medium:1,high:2,xhigh:3,max:4};
 

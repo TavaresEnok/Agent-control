@@ -53,6 +53,18 @@ async function directWorkerPid(root:string){
  }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
 }
 
+/** Codes after which a Gemini account must not take the next seat: its login, its pinned agy binary or its configuration. */
+export const GEMINI_ACCOUNT_BLOCKING=new Set(['PROVIDER_AUTH_FAILED','GEMINI_ACCOUNT_CONFIG_PRESENT','GEMINI_CLI_CHANGED','GEMINI_CLI_MISSING']);
+/** A Gemini host job that hit its limit marks the account exhausted until the reset; one refused for its login, binary or
+ * configuration marks it `auth_required` for a day (the quota renewal leaves that alone), so the reserve chain moves on until
+ * the owner logs in again or runs gemini-repin. */
+export async function noteGeminiHostFailure(c:{query:(sql:string,values:unknown[])=>Promise<unknown>},accountId:string,failureCode:string|null){
+ if(failureCode==='PROVIDER_USAGE_LIMIT')await c.query("UPDATE ac_accounts SET exhausted_until=clock_timestamp()+interval '1 hour' WHERE id=$1 AND (exhausted_until IS NULL OR exhausted_until<clock_timestamp()+interval '1 hour')",[accountId]);
+ else if(failureCode&&GEMINI_ACCOUNT_BLOCKING.has(failureCode))await c.query(`INSERT INTO ac_quota_observations(account_id,status,source,observed_at,expires_at)
+  VALUES($1,'auth_required','personal://gemini-host',clock_timestamp(),clock_timestamp()+interval '24 hours')
+  ON CONFLICT(account_id) DO UPDATE SET status=excluded.status,source=excluded.source,observed_at=excluded.observed_at,expires_at=excluded.expires_at`,[accountId]);
+}
+
 export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
  private async hostRow(id:string){
   return (await this.ledger.pool.query('SELECT * FROM ac_native_execution_jobs WHERE id=$1 AND launch_digest=ANY($2::text[])',[id,hostLaunchDigests])).rows[0];
@@ -180,6 +192,7 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
     await c.query("UPDATE ac_native_execution_jobs SET state=$2,receipt=$3 WHERE id=$1",[input.jobId,result.exitCode===0?'completed':'failed',receipt]);
     await c.query("UPDATE ac_capacity_grants SET state='released',physical_receipt=$2 WHERE id=$1",[input.grantId,physical]);
     if(input.role==='programmer')await c.query("UPDATE ac_operations SET state='completed',receipt=$2 WHERE id=$1",[input.jobId,{operationId:input.jobId,...artifact,exitCode:result.exitCode,synthetic:false,nativeExecution:receipt,failureCode:result.failureCode}]);
+    if(this.config.provider==='gemini')await noteGeminiHostFailure(c,row.account_id,result.failureCode);
    });
   });
   const updated=await this.hostRow(input.jobId);
