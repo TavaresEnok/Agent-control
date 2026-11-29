@@ -570,7 +570,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
             }
             fallback = true;
           } else if (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota
-            && (input.examinerFallback ? (seat ?? lastExaminerSeat)?.provider === 'claude' : (!seat || seat.provider === 'claude'))) {
+            // A team waits for whichever seat comes back first, of any provider; the waiter decides.
+            && (input.examinerFallback ? Boolean(seat ?? lastExaminerSeat) : (!seat || seat.provider === 'claude'))) {
             if (seat && input.examinerFallback) { lastExaminerSkip = code; lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId}; }
             waitSeat = seat ? {provider: seat.provider, accountId: seat.accountId} : input.examinerFallback ? lastExaminerSeat : null;
             waiting = true;

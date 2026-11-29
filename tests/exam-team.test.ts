@@ -401,8 +401,10 @@ test('espera de cota da equipe: só pela conta do provedor que esgotou, nunca um
     waitForClaudeQuota: async context => { waits.push(context); return false; },
     worker: {run: async () => { throw examJobExited(new Refusal('PROVIDER_USAGE_LIMIT')); }},
   });
-  assert.equal(waits.length, 0);
+  // A equipe espera pela vaga que esgotou, de qualquer provedor: a espera nomeia a conta Codex, nunca um Claude padrão.
+  assert.deepEqual(waits.map(item => [item.provider, item.accountId]), [['codex', titular.accountId]]);
   assert.equal(result.stopped, 'PROVIDER_USAGE_LIMIT');
+  waits.length = 0;
   // Quando quem esgotou é Claude, a espera nomeia essa conta.
   const claudeSeat = seatOf('claude', 'claude-sonnet-5-5');
   gone = false;

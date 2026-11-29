@@ -86,9 +86,13 @@ test('examinador da equipe (nativo): limite tira a vaga até a liberação grava
   clock.advance(41 * MIN);
   await reservations.examinerFallback!(titular, 'PROVIDER_USAGE_LIMIT');
   assert.ok(texts.at(-1)!.endsWith(`às ${new Date(clock.now() + 15 * MIN).toISOString().slice(0, 16)}Z`));
+  // A espera de cota da equipe vai até a primeira vaga que volta por cota; login vencido não conta.
+  assert.equal(reservations.examinerQuotaBack!(), clock.now() + 15 * MIN);
   // A Max também sem cota: nenhuma vaga livre agora; depois da espera de cota as duas voltam.
   assert.equal(await reservations.examinerFallback!(seatOf('claude', 'claude-sonnet-5-5', maxAccount), 'EXAM_LOGIN_STALE'), false);
+  assert.equal(reservations.examinerQuotaBack!(), clock.now() + 15 * MIN);
   reservations.resetExaminerSkips!();
+  assert.equal(reservations.examinerQuotaBack!(), null);
   // A Max com login vencido fica fora; o titular volta.
   assert.equal(await reservations.examinerFallback!(seatOf('claude', 'claude-sonnet-5-5', maxAccount), 'EXAM_LOGIN_STALE'), true);
   assert.equal(texts.at(-1), 'claude claude-sonnet-5-5 em max: EXAM_LOGIN_STALE');

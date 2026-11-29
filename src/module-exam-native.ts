@@ -81,6 +81,8 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
   examinerFallback?: (seat: ModuleExamSeat, code: string) => Promise<boolean>;
   /** Team mode: the examiner seats taken out by a quota limit come back, after a quota wait. */
   resetExaminerSkips?: () => void;
+  /** Team mode: when the first examiner seat out on a quota limit comes back (epoch ms), or null when none is. */
+  examinerQuotaBack?: () => number | null;
 } {
   const capacity = new Capacity(input.ledger);
   let lastProvider: string | undefined;
@@ -251,7 +253,11 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
   return {
     release,
     reserveReviewer,
-    ...(examinerFallback ? {examinerFallback, resetExaminerSkips: () => examinerSkips.clearLimits()} : {}),
+    ...(examinerFallback && team ? {examinerFallback, resetExaminerSkips: () => examinerSkips.clearLimits(),
+      examinerQuotaBack: () => {
+        const backs = team.examiner.map(item => examinerSkips.back(examSeatKey(item))).filter(back => back > 0 && back !== Infinity);
+        return backs.length ? Math.min(...backs) : null;
+      }} : {}),
     lastAttemptProvider: () => lastProvider,
     async reserve(purpose, avoid, target) {
       if (purpose === 'reviewer') {
@@ -749,7 +755,20 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
         ...(signal ? {signal} : {}),
       },
     });
-    const waitForClaudeQuota = input.waitForClaudeQuota
+    // Team mode: every examiner seat is out and one comes back at its quota reset. The exam waits for it (at most 15 minutes
+    // at a time, never past the deadline) and goes on with what it already judged, with or without --esperar-cota.
+    const teamQuotaWait = team && reservations.examinerQuotaBack
+      ? async ({purpose, file, signal: waitSignal}: Parameters<NonNullable<ModuleExamInput['waitForClaudeQuota']>>[0]) => {
+          const back = purpose === 'examiner' ? reservations.examinerQuotaBack!() : null;
+          if (back === null || back > deadlineAt) return false;
+          const pause = Math.min(Math.max(back - clock.now(), 1000), CLAUDE_QUOTA_RETRY_INTERVAL_MS);
+          input.onQuotaWait?.({purpose, file, delayMs: pause});
+          await clock.sleep(pause, waitSignal ?? signal);
+          if ((waitSignal ?? signal)?.aborted) throw new Refusal('EXAM_INTERRUPTED');
+          return true;
+        }
+      : undefined;
+    const claudeQuotaWait = input.waitForClaudeQuota
       ? async ({purpose, provider, accountId, file, signal: waitSignal}: Parameters<NonNullable<ModuleExamInput['waitForClaudeQuota']>>[0]) => {
           const activeSignal = waitSignal ?? signal;
           if (activeSignal?.aborted) throw new Refusal('EXAM_INTERRUPTED');
@@ -787,6 +806,10 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
           return true;
         }
       : undefined;
+    const waitForClaudeQuota = claudeQuotaWait && teamQuotaWait
+      ? async (context: Parameters<NonNullable<ModuleExamInput['waitForClaudeQuota']>>[0]) =>
+        await claudeQuotaWait(context) || await teamQuotaWait(context)
+      : claudeQuotaWait ?? teamQuotaWait;
     try {
       return await examineFunctionalModule({intentId, module, map, findings, commit: input.commit, signal, mapEnabled: input.mapEnabled,
         ...(input.batch === false ? {} : {batch: input.batch ?? DEFAULT_MODULE_EXAM_BATCH}),
