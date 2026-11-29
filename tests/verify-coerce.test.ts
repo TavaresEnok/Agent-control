@@ -61,3 +61,25 @@ test('json vazio continua inválido', () => {
   assert.equal(ConfirmResult.safeParse(coerceConfirmResult({})).success, false);
   assert.equal(ConfirmResult.safeParse(coerceConfirmResult({status: 'talvez', proof: 'x'})).success, false);
 });
+
+test('módulo 1: achado, filesRead, checklist, routes e surfaces como string JSON são preservados; JSON inválido segue como antes', () => {
+  const finding = {title: 'Consulta montada com texto do usuário', severity: 'high', file: 'src/db.js', line: 3, detail: 'Concatena o parâmetro.', fix: 'Usar parâmetros.', cwe: 'CWE-89'};
+  const plain = ExamResult.parse(coerceExamResult({kind: 'exame', filesRead: ['src/db.js'], checklist: ['ASVS5-V1'], findings: [finding]}));
+  const encoded = ExamResult.parse(coerceExamResult({kind: 'exame', filesRead: JSON.stringify(['src/db.js']),
+    checklist: ` ${JSON.stringify(['ASVS5-V1'])}`, findings: JSON.stringify([finding])}));
+  assert.deepEqual(encoded, plain);
+  assert.equal(encoded.findings.length, 1);
+  assert.equal(encoded.findings[0]?.severity, 'alta');
+  // JSON inválido: o comportamento de antes (lista vazia e marcadores).
+  const broken = ExamResult.parse(coerceExamResult({kind: 'exame', filesRead: '["src/db.js"', checklist: 'nada', findings: '[{"title":'}));
+  assert.deepEqual(broken.findings, []);
+  assert.deepEqual(broken.filesRead, ['desconhecido']);
+  assert.deepEqual(broken.checklist, ['SEM-ITEM']);
+  const route = {method: 'GET', path: '/admin', file: 'src/app.js', line: 6};
+  const map = MapResult.parse(coerceMapResult({kind: 'mapa', routes: JSON.stringify([route]), surfaces: JSON.stringify(['http'])}));
+  assert.deepEqual(map.routes, [route]);
+  assert.deepEqual(map.surfaces, ['http']);
+  assert.deepEqual(MapResult.parse(coerceMapResult({kind: 'mapa', routes: '[{', surfaces: []})).routes, []);
+  // proof é texto: continua texto, sem decodificação.
+  assert.equal(ConfirmResult.parse(coerceConfirmResult({kind: 'confirmacao', status: 'confirmado', reason: 'r', proof: '{"a":1}'})).proof, '{"a":1}');
+});

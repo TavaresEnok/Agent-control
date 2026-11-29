@@ -1,3 +1,4 @@
+import {decodeModuleJsonFields} from './module-exam-proof.ts';
 import {Refusal} from './contracts.ts';
 import {detectLanguage, extractTSSignatures, extractGoSignatures, extractPySignatures, formatRepoMap} from './repo-map.ts';
 import {EXAM_LOGIN_STALE_TEXT, providerFailureCode, safeFailureCode} from './exam-login.ts';
@@ -158,7 +159,11 @@ function fileToken(value: unknown): string {
 }
 
 /** A real model keeps the fields and drifts on names. The bench already matches the schema. */
-function normalizeDesignExam(value: unknown, fallback: {file: string; checklist: readonly string[]}): unknown {
+/** The list fields of one design exam answer that a model may send encoded as a JSON string. */
+const DESIGN_EXAM_JSON_FIELDS = {filesRead: 'array', checklist: 'array-or-object', findings: 'array'} as const;
+export function normalizeDesignExam(raw: unknown, fallback: {file: string; checklist: readonly string[]}): unknown {
+  // A list sent as a JSON string is decoded first: otherwise it would become [] below and the findings would vanish.
+  const value = decodeModuleJsonFields(raw, DESIGN_EXAM_JSON_FIELDS);
   if (!value || typeof value !== 'object' || (value as {kind?: unknown}).kind !== 'exame') return value;
   const row = value as {filesRead?: unknown; checklist?: unknown; findings?: unknown};
   const files = (Array.isArray(row.filesRead) ? row.filesRead : []).map(fileToken).filter(item => item.length > 0).slice(0, 80);
@@ -478,11 +483,13 @@ function batchableScreen(screen: DesignExamineInput['screens'][number], referenc
   return (references ?? []).filter(usableReference).length === 0;
 }
 
-function batchItems(value: unknown): Record<string, unknown>[] {
+export function batchItems(raw: unknown): Record<string, unknown>[] {
+  const value = decodeModuleJsonFields(raw, {results: 'array'});
   if (!value || typeof value !== 'object' || (value as {kind?: unknown}).kind !== 'exame-lote') return [];
   const results = (value as {results?: unknown}).results;
   if (!Array.isArray(results)) return [];
-  return results.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item));
+  return results.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item))
+    .map(item => decodeModuleJsonFields(item, DESIGN_EXAM_JSON_FIELDS) as Record<string, unknown>);
 }
 
 type ModelHit = {output: string; failure: string | null};
@@ -645,7 +652,8 @@ function confirmationBatchTask(
 }
 
 /** Itens da resposta em lote que valem: índice dentro do pedido, sem repetição, e veredito válido. */
-function confirmationBatchVerdicts(value: unknown, count: number): Map<number, DesignConfirmResult> {
+export function confirmationBatchVerdicts(raw: unknown, count: number): Map<number, DesignConfirmResult> {
+  const value = decodeModuleJsonFields(raw, {results: 'array'});
   const rows = value && typeof value === 'object' && Array.isArray((value as {results?: unknown}).results)
     ? (value as {results: unknown[]}).results
     : [];

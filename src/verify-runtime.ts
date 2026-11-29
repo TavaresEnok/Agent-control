@@ -1,3 +1,4 @@
+import {decodeModuleJsonFields} from './module-exam-proof.ts';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {lstat, readFile, realpath} from 'node:fs/promises';
@@ -1297,7 +1298,9 @@ const SEVERITY_WORDS: Record<string, VerifySeverity> = {
 };
 
 /** Live models answer in English and rename fields. Keep a strict ExamResult. */
-export function coerceExamResult(value: unknown): unknown {
+export function coerceExamResult(raw: unknown): unknown {
+  // A list sent as a JSON string is decoded first: otherwise it would become [] below and the findings would vanish.
+  const value = decodeModuleJsonFields(raw, {filesRead: 'array', checklist: 'array', findings: 'array'});
   if (!isRecord(value)) return value;
   if (!('findings' in value) && !('filesRead' in value) && !('checklist' in value) && value.kind !== 'exame') return value;
   const checklist = Array.isArray(value.checklist) ? value.checklist : [];
@@ -1341,7 +1344,8 @@ export function coerceExamResult(value: unknown): unknown {
 }
 
 /** A surface object is data. The map schema stores a short text. */
-export function coerceMapResult(value: unknown): unknown {
+export function coerceMapResult(raw: unknown): unknown {
+  const value = decodeModuleJsonFields(raw, {routes: 'array', surfaces: 'array'});
   if (!isRecord(value)) return value;
   if (!('routes' in value) && !('surfaces' in value)) return value;
   const routes = (Array.isArray(value.routes) ? value.routes : []).flatMap(raw => {

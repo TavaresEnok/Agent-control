@@ -348,7 +348,7 @@ export function moduleReviewTask(evidence: ReviewEvidence): string {
  * trimmed text opens with the expected bracket and parses to that shape is replaced by the parsed value, once. Fields the schema
  * expects as text are never listed, so they stay as they are; a string that does not parse stays and the schema refuses it.
  */
-export function decodeModuleJsonFields(value: unknown, fields: Readonly<Record<string, 'array' | 'object'>>): unknown {
+export function decodeModuleJsonFields(value: unknown, fields: Readonly<Record<string, 'array' | 'object' | 'array-or-object'>>): unknown {
   const isObject = (item: unknown): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item);
   if (!isObject(value)) return value;
   let decoded: Record<string, unknown> | null = null;
@@ -356,10 +356,12 @@ export function decodeModuleJsonFields(value: unknown, fields: Readonly<Record<s
     const raw = Object.hasOwn(value, key) ? value[key] : undefined;
     if (typeof raw !== 'string') continue;
     const text = raw.trim();
-    if (!text.startsWith(shape === 'array' ? '[' : '{')) continue;
+    const list = text.startsWith('[');
+    if (!list && !text.startsWith('{')) continue;
+    if ((shape === 'array' && !list) || (shape === 'object' && list)) continue;
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch { continue; }
-    if (shape === 'array' ? !Array.isArray(parsed) : !isObject(parsed)) continue;
+    if (list ? !Array.isArray(parsed) : !isObject(parsed)) continue;
     (decoded ??= {...value})[key] = parsed;
   }
   return decoded ?? value;
