@@ -30,7 +30,7 @@ import {linkReadonlyCheckout,pinReadonlyCheckout,sharedSimpleWorktree} from './s
 import {rememberExamStripNote} from './exam-strip-note.ts';
 import {reviewDiffDocument} from './review-diff.ts';
 import {describeBind,examAccountMount,examWorkerEnv,formatExamStripNote,stripExamHostileConfig} from './verify-exam-isolation.ts';
-import {examLoginNeedsRefresh,postgresAccountLoginLock,prepareClaudeExamAccessToken,renewClaudeLoginInPlace,safeFailureCode} from './exam-login.ts';
+import {codexExamLoginStale,examLoginNeedsRefresh,postgresAccountLoginLock,prepareClaudeExamAccessToken,renewClaudeLoginInPlace,safeFailureCode} from './exam-login.ts';
 import {nativeReviewMapScope,nativeTaskWithRepoMap} from './native-repo-map.ts';
 import {Id,PreLaunchExamReason,withGrantLaunchLock,UnstartedExamRetirementPending,readonlyDesignExam,NativeExecutionRequest,toolsEntrypoint,moduleExamCompanion,workerEntrypoint,retireNativePrivateNetwork,readonlySecurityExam,readonlyExamIsolation,stageDesignExamCaptures} from './native-execution-shared.ts';
 import {NativeExecutionTerminalWork} from './native-execution-terminal-work.ts';
@@ -156,7 +156,10 @@ export class NativeExecutionSupervisor extends NativeExecutionTerminalWork{
     else if(input.moduleExam){
      const codexHome=join(accountRoot,'.codex'), info=await lstat(codexHome);
      if(!info.isDirectory()||info.isSymbolicLink()||await realpath(codexHome)!==codexHome)throw new Refusal('EXAM_LOGIN_STALE');
-     accountSecrets=(await assertCodexSubscriptionIdentity(this.subjects.get(g.account_id)!,accountRoot)).secrets;
+     const codexLogin=await assertCodexSubscriptionIdentity(this.subjects.get(g.account_id)!,accountRoot);
+     accountSecrets=codexLogin.secrets;
+     // Read-only and never refreshed here: a token that cannot last the exam is stale, and the team's next reserve takes over.
+     if(codexExamLoginStale(codexLogin.accessToken,Date.now(),input.timeoutMs))throw new Refusal('EXAM_LOGIN_STALE');
     }
     else if(!synthetic)accountSecrets=personal?await readMountedCredentialSecrets(this.config.provider??'codex',accountRoot):(await assertCodexSubscriptionIdentity(this.subjects.get(g.account_id)!,accountRoot)).secrets;
     else{
@@ -183,7 +186,8 @@ export class NativeExecutionSupervisor extends NativeExecutionTerminalWork{
   const designCreate=personal&&input.role==='specialist'&&examWorkflowEarly==='design-readonly-v1'&&input.designPurpose==='create';
   try{
    if(input.designPurpose&&!(personal&&readonlyDesignExam(examWorkflowEarly,input.role)))throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE');
-   if(askedModel&&(!designCreate||input.model!=='claude-opus-5-5'||input.effort!=='high'))throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE');
+   // The effort is checked against the reserved profile below: high by default, medium when the exam team set it.
+   if(askedModel&&(!designCreate||input.model!=='claude-opus-5-5'||(input.effort!=='high'&&input.effort!=='medium')))throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE');
    checkAbort();
    await admitNativeResources({docker:this.docker,ledger:this.ledger,principal,authority,intentId:input.intentId,grantId:input.grantId,jobId:input.jobId,names:['ac-native-tools-'+input.jobId,'ac-native-worker-'+input.jobId]});
    // Commit the uncertainty before files, Docker networks or processes exist.
@@ -193,7 +197,7 @@ export class NativeExecutionSupervisor extends NativeExecutionTerminalWork{
      if(!purpose||current.selection?.designPurpose!==purpose)throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE');
      const profile=await requiredDesignProfile(c,authority.contextId,purpose,designGrantProjectAccounts(current.selection),designGrantEffort(current.selection));
      if(this.config.provider!=='claude'||current.profile_id!==profile.id||current.account_id!==profile.account||
-        current.model!==profile.model||current.effort!==profile.effort)throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE');
+        current.model!==profile.model||current.effort!==profile.effort||(purpose==='create'&&input.effort!==profile.effort))throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE');
     }
     if(!synthetic&&!await c.query("SELECT 1 FROM ac_installation_activation WHERE id=1 AND mode='personal'").then(r=>Boolean(r.rowCount)))await pinNativeProtocolForNewAttempt(c,{kind:'execution',jobId:input.jobId,executorDigest:this.executorDigest,model:current.model,effort:current.effort});
     if(input.role==='programmer')await requireProjectEnvironmentLaunch(c,{intentId:input.intentId,base:input.base});

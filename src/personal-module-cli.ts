@@ -32,6 +32,7 @@ import {
   type ModuleCollectorOutput,
   type VerificationModuleRunResult,
 } from './verification-modules.ts';
+import {loadExamTeam} from './exam-team.ts';
 import {composePersonalModuleExamRuntime, createPersonalModuleExam, createPersonalModuleRecheck, type ModuleExamClock, type ModuleExamRuntime} from './module-exam-native.ts';
 import {DEFAULT_MODULE_EXAM_BATCH, type ModuleExamBatch} from './module-exam.ts';
 import {assertPersonalActivation} from './verify-intent.ts';
@@ -342,11 +343,14 @@ export async function runPersonalModuleCli(
     }
 
     const runOptions = examRunOptions(project.economy);
+    // Who examines and confirms this module (installation.json examTeam, or the built-in team when the roles are mapped).
+    const team = await loadExamTeam(ledger.pool, project.owner, module, config);
     if (parsed.kind === 'recheck') {
       const {results, publication} = await recheckModuleFindings(ledger, project.owner, authority, {
         module, runId: parsed.runId, achadoIds: parsed.achadoIds, dataDirectory: config.dataDirectory, projectId: project.id,
         signal: recheckAbort?.signal,
-        review: createPersonalModuleRecheck({ledger, principal: project.owner, authority,
+        ...(team ? {sameProviderConfirmer: true} : {}),
+        review: createPersonalModuleRecheck({ledger, principal: project.owner, authority, team,
           pollBackoff: runOptions.pollBackoff,
           ...(deps?.clock ? {clock: deps.clock} : {}),
           ...(project.allowedAccountIds ? {allowedAccountIds: project.allowedAccountIds} : {}),
@@ -430,8 +434,11 @@ export async function runPersonalModuleCli(
         onProgress: ({phase, judged, total, modelCalls, lastFailureCode, failureStreak}) => {
           void tracked.update({phase, judged, total, modelCalls, failureStreak, ...(lastFailureCode ? {lastFailureCode} : {})});
         },
+        team,
+        onSeatSkip: seats => { void tracked.update({skippedSeats: [...seats]}); },
       });
       return runVerificationModule({
+        ...(team ? {sameProviderConfirmer: true} : {}),
         ...(preflight && runExam ? {preflight} : {}),
         isolation:config.isolation??'simple',
         module,

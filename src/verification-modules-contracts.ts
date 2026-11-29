@@ -134,6 +134,8 @@ export type CollectorRunnerSpec = {
 };
 
 export type VerificationModuleRunInput = {
+  /** Exam team (src/exam-team.ts): a confirmer of the examiner's provider counts when it ran on another account and profile. */
+  sameProviderConfirmer?: boolean;
   /** Exam dependencies (egress proxy, database, pinned image) checked before the run; refuses with EXAM_DEPENDENCY_DOWN. */
   preflight?: () => Promise<void>;
   isolation?: 'simple'|'strict';

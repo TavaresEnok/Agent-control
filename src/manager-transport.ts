@@ -33,7 +33,7 @@ async function startLocalManagerTransport(config:Installation,ledger:Ledger,runt
  const pushDirectory=personal?.transportOnly===false?personal.dataDirectory:undefined;
  const personalPush=pushDirectory?(notice:PersonalPushNotice)=>deliverPersonalPush(pushDirectory,notice):undefined;
  const registry=new ManagerRegistry(ledger,runtime.projectId,localEndpointFactory(ledger,runtime,{
-  transportOnly:personal?.transportOnly!==false,semanticPlanning:personal?.semanticPlanning,personalConversation:personal?.transportOnly===false,teamFeedRoot:personal?.transportOnly===false?join(config.dataDirectory,'native','execution-host'):undefined,dataDirectory:personal?.transportOnly===false?config.dataDirectory:undefined,accountSettings:{accountRoles:config.accountRoles,accountCaps:config.accountCaps},managerChat:personal?.managerChat,managerEconomy:personal?.managerEconomy,deliverPersonalPush:personalPush}));
+  transportOnly:personal?.transportOnly!==false,semanticPlanning:personal?.semanticPlanning,personalConversation:personal?.transportOnly===false,teamFeedRoot:personal?.transportOnly===false?join(config.dataDirectory,'native','execution-host'):undefined,dataDirectory:personal?.transportOnly===false?config.dataDirectory:undefined,accountSettings:{accountRoles:config.accountRoles,accountCaps:config.accountCaps,examTeam:config.examTeam},managerChat:personal?.managerChat,managerEconomy:personal?.managerEconomy,deliverPersonalPush:personalPush}));
  try{
   for(const item of contexts){
    const {projectId,...request}=item;

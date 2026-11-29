@@ -202,6 +202,30 @@ Ao aplicar o combo, um titular cuja conta não existe, está desativada, é de o
 
 O `list` e a resposta de `apply` mostram, em cada vaga, a conta (com o label mapeado ao lado do apelido) e a cadeia inteira de reservas, separada por `→`. A tela Equipe do painel ainda não mostra contas nem Gemini: ela lista os combos sem as entradas Gemini, com a primeira reserva de cada vaga; um combo com gerente, revisor ou QA Gemini (ou só programadores Gemini) fica fora da lista e aparece em `unsupported`. Salvar pelo editor do painel grava o combo sem `account`, sem a cadeia e sem o nível delicado, por isso o painel recusa (`COMBO_PANEL_EDIT_UNSUPPORTED`) salvar por cima de um combo de mesmo nome que use contas, cadeia de reservas, vaga opcional, Gemini ou nível delicado (os quatro prontos têm nível delicado: salve com outro nome); edite o `combos.json` para esses campos. A resposta de aplicar pelo painel traz `skippedSlots`, `skippedReserves` e `message` (o resumo em português); numa recusa, traz `error`, a conta (`account`, `detail`) e `message`.
 
+#### Equipe de exame (`examTeam`)
+
+Quem examina e quem confirma cada módulo vem de `examTeam` no `installation.json` (`src/exam-team.ts`). Sem a chave, vale a equipe embutida sempre que `accountRoles` mapeia `claude`, `codex` e `reserva`: Sonnet 5.5 `high` no ajust examina o módulo 1, Sonnet 5.5 `medium` no ajust examina os módulos 5 e 9, o Codex `gpt-6.2-sol` `medium` examina os módulos 2, 3, 4, 6, 7 e 8, a confirmação é da outra conta e o design é Opus 5.5 `medium` na Max. A tabela completa está em [MODULOS-DE-VERIFICACAO.md](MODULOS-DE-VERIFICACAO.md#quem-examina-e-quem-confirma). Sem esses três papéis, os exames ficam como antes.
+
+Uma entrada por módulo (`seguranca`, `qa`, `arquitetura`, `dependencias`, `banco`, `prontidao`, `desempenho`, `documentacao`, `conformidade`, `design`) troca só aquele módulo:
+
+```json
+"examTeam": {
+  "banco": {
+    "examiner": {"provider": "claude", "model": "claude-sonnet-5-5", "effort": "medium", "account": "@claude"},
+    "reserves": [{"provider": "claude", "model": "claude-sonnet-5-5", "effort": "medium", "account": "@reserva"}],
+    "confirmer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium", "account": "@codex"},
+    "confirmerReserves": [{"provider": "claude", "model": "claude-opus-5-5", "effort": "medium", "account": "@reserva"}],
+    "concurrency": 1
+  }
+}
+```
+
+- `account` é o id, o label ou um apelido de `accountRoles`. Cada vaga respeita `accountCaps`: acima do teto ela é pulada e relatada, nunca roda.
+- O confirmador titular precisa ser de outra conta e de outro provedor que o examinador (`EXAM_TEAM_CONFIRMER_NOT_DISTINCT`). O módulo 1 aceita só Claude como examinador (`EXAM_TEAM_PROVIDER_UNSUPPORTED`) e o design só Opus 5.5 (`EXAM_TEAM_DESIGN_MODEL_UNSUPPORTED`).
+- `concurrency` (1 a 4) é o único jeito de rodar mais de uma chamada do módulo ao mesmo tempo. Sem ele, um trabalhador por módulo.
+- Vagas do Gemini ficam inertes até o provedor existir. As vagas puladas saem em `skippedSeats` no andamento (`personal:status`) e nas notas do relatório.
+- Os perfis `specialist` da equipe nascem ao aplicar o combo (`personal:combo … apply`). Política nova com equipe começa com 1 avaliador por contexto; `personal:combo … avaliadores N` muda.
+
 #### Nível delicado
 
 O gerente marca cada tarefa do plano com `level`: `basic` (documentação, texto, configuração simples, poucas linhas), `standard` (o resto) ou `delicate` (tarefa difícil ou delicada, como segurança, banco, migração, concorrência e arquitetura, e todo front-end). Uma tarefa `delicate` reserva os programadores `delicate` do combo; num combo sem esse nível, uma tarefa delicada que não é de front-end usa os padrão. Front-end é uma pasta `web/` ou `templates/` (sem diferenciar maiúsculas) ou arquivos `.tsx`, `.jsx`, `.vue`, `.svelte`, `.astro`, `.css`, `.scss`, `.sass`, `.less`, `.styl`, `.html`, `.mdx`, `.hbs`, `.ejs`, `.pug`, `.erb`, `.jinja`, `.j2`, `.blade.php` e `.svg`. A política de qualidade do projeto pode declarar `frontEndRoots` e `backendRoots` (pastas do repositório): uma pasta de backend nunca é front-end (por exemplo `internal/web` em Go ou `templates/` de e-mail; uma pasta larga como `src` desliga a regra para os `.tsx` dentro dela), uma pasta de front-end sempre é, e a regra genérica de `web/` e `templates/` só vale quando o projeto não declarou nenhuma das duas. Sem declaração, arquivos em `tests/`, `test/`, `__tests__/`, `fixtures/` e `docs/` não são front-end, mesmo `.html`, `.svg` ou `.mdx`.

@@ -2,6 +2,8 @@ import {z} from 'zod';
 import {Refusal} from './contracts.ts';
 import type {Effort} from './effort.ts';
 
+/** Model id of the Gemini entries until the package that adds the provider confirms it. */
+export const GEMINI_MODEL='gemini-neon';
 /** Names a combo slot may use as `@<name>`. Each installation maps them to one of its own accounts. */
 export const ACCOUNT_ROLE_NAMES=['reserva','claude','codex','gemini'] as const;
 export type AccountRoleName=typeof ACCOUNT_ROLE_NAMES[number];
@@ -21,8 +23,8 @@ export type AccountCap=z.infer<typeof AccountCap>;
 /** installation.json `accountCaps`, keyed by account id, label or `@<role>`. */
 export const AccountCaps=z.record(AccountRef,AccountCap).refine(caps=>Object.keys(caps).length<=16,'ACCOUNT_CAPS_TOO_MANY');
 export type AccountCaps=z.infer<typeof AccountCaps>;
-/** The two installation settings that combos read. Both optional. */
-export type AccountSettings={accountRoles?:AccountRoles;accountCaps?:AccountCaps};
+/** The installation settings that combos and exam teams read. All optional. */
+export type AccountSettings={accountRoles?:AccountRoles;accountCaps?:AccountCaps;examTeam?:import('./exam-team.ts').ExamTeam};
 
 const EFFORT_RANK:Record<Effort,number>={low:0,medium:1,high:2,xhigh:3,max:4};
 

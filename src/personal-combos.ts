@@ -6,12 +6,12 @@ import {Capacity,CapacityPolicy,type Role} from './capacity.ts';
 import {Id,Refusal} from './contracts.ts';
 import {Effort} from './effort.ts';
 import type {Ledger} from './ledger.ts';
-import {AccountRef,accountCapAllows,ComboAccountRefusal,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
+import {examTeamSeats} from './exam-team.ts';
+import {AccountRef,accountCapAllows,ComboAccountRefusal,GEMINI_MODEL,resolveAccountAlias,type AccountRoles,type AccountSettings} from './account-roles.ts';
 
 /** 'gemini' is accepted so combos can name it. There is no Gemini account or runner yet, so every Gemini entry is "account missing". */
 const Provider=z.enum(['claude','grok','codex','gemini']);
-/** Model id of the Gemini entries until the package that adds the provider confirms it. */
-export const GEMINI_MODEL='gemini-neon';
+export {GEMINI_MODEL} from './account-roles.ts';
 const ComboReserve=z.object({provider:Provider,model:z.string().min(1).max(100),effort:Effort,account:AccountRef.optional()}).strict();
 export type ComboReserve=z.infer<typeof ComboReserve>;
 /** Files written before the reserve chain name one `reserve`; it becomes the only entry of `reserves`. */
@@ -503,6 +503,26 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   };
   if(qa.length)roles.qa={regular:qa,emergency:qaReserve};
   if(prev?.roles.specialist)roles.specialist=prev.roles.specialist;
+  // Exam team (src/exam-team.ts): each examiner, confirmer and reserve needs its specialist profile in the chain. A missing one is
+  // added at the end of the emergency list, so the order the design preparation keeps in `regular` stays as it was.
+  const teamAccounts=(await c.query(`SELECT a.id::text AS id,a.label,a.provider,a.enabled FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
+   WHERE x.project_id=$1 AND a.owner_id=$2 ORDER BY a.id`,[projectId,owner])).rows.map(row=>({id:String(row.id),label:String(row.label),provider:String(row.provider),enabled:row.enabled===true}));
+  const teamSeats=examTeamSeats(settings,teamAccounts);
+  if(teamSeats.length){
+   const specialist={regular:[...(roles.specialist?.regular??[])],emergency:[...(roles.specialist?.emergency??[])]};
+   const inChain=new Set([...specialist.regular,...specialist.emergency]);
+   const chainRows=(await c.query('SELECT id::text AS id,account_id::text AS account_id,model,effort FROM ac_profiles WHERE id=ANY($1::uuid[]) AND role=$2',[[...inChain],'specialist'])).rows;
+   for(const item of teamSeats){
+    if(chainRows.some(row=>String(row.account_id)===item.accountId&&String(row.model)===item.model&&String(row.effort)===item.effort))continue;
+    const known=await c.query('SELECT 1 FROM ac_model_catalog WHERE provider=$1 AND model=$2',[item.provider,item.model]);
+    if(!known.rowCount)await capacity.registerModel(owner,{provider:item.provider,model:item.model,efforts:['low','medium','high'],roles:[...catalogRoles],source:'personal://account-add'});
+    const [id]=await take('specialist',item.accountId,item,1);
+    // A policy without a specialist chain starts one: Capacity needs at least one regular profile.
+    (specialist.regular.length?specialist.emergency:specialist.regular).push(id!);
+    chainRows.push({id,account_id:item.accountId,model:item.model,effort:item.effort});
+   }
+   if(specialist.regular.length)roles.specialist=specialist;
+  }
   if(prev?.roles.judge)roles.judge=prev.roles.judge;
   const programmerTiers:NonNullable<CapacityPolicy['programmerTiers']>={standard:standard.regular,basic:basic.regular};
   if(standard.emergency.length)programmerTiers.standardReserve=standard.emergency;
@@ -511,7 +531,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   if(delicate.emergency.length)programmerTiers.delicateReserve=delicate.emergency;
   if(lastResort.length)programmerTiers.lastResort=lastResort;
   const policy=CapacityPolicy.parse({
-   schemaVersion:1,maxProgrammersPerContext:programmerCount,maxEvaluatorsPerContext:prev?.maxEvaluatorsPerContext??2,roles,
+   schemaVersion:1,maxProgrammersPerContext:programmerCount,maxEvaluatorsPerContext:prev?.maxEvaluatorsPerContext??(teamSeats.length?1:2),roles,
    combo:combo.name,programmerTiers,qaModel:Boolean(combo.roles.qa),
   });
   const revision=await capacity.publish(owner,projectId,expected,policy);

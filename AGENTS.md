@@ -7,10 +7,12 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 - **Gerente:** uma sessão só. Escreve as ordens, distribui o trabalho e junta os ramos num worktree de integração (`git worktree add` + `git worktree lock`), nunca no checkout vivo. Roda a suíte completa (`node scripts/test-ci.mjs`) e as provas Docker localmente, promove para a instalação viva e mantém o progresso do projeto. Não cria outros gerentes.
 - **Trabalhadores:** escrevem código, cada um no seu worktree, com itens que não tocam os mesmos arquivos. Por padrão, um trabalhador por vez, com esforço `medium`. Mais trabalhadores ou esforço `high` só a pedido do titular.
 - **Revisor:** só leitura, em sessão nova, qualquer provedor. Recebe a ordem e o diff, nunca a conclusão do autor, e roda só os testes do diff. No máximo 2 rodadas de revisão por item. Depois disso, o gerente julga e registra o que sobrar como ressalva.
-- **Examinador dos módulos:** sempre pelo caminho do produto (`personal:verify`, `personal:design`).
-  - Esforço `high` nos módulos 1 (segurança), 5 (banco) e 9 (LGPD e licenças); `medium` nos demais.
-  - Achado alto ganha segunda opinião do Opus 5.5 `medium`, em outra sessão.
-  - Design (módulo 10): Opus 5.5, com `economy.designEffort` por projeto (padrão `high`). O modo `criar` usa `high`.
+- **Examinador dos módulos:** sempre pelo caminho do produto (`personal:verify`, `personal:design`), com a equipe de `examTeam` (`src/exam-team.ts`).
+  - Módulo 1 (segurança): Sonnet 5.5 `high` no ajust (`@claude`). Módulos 5 (banco) e 9 (LGPD e licenças): Sonnet 5.5 `medium` no ajust.
+  - Módulos 2, 3, 4, 6, 7 e 8: Codex Sol 6.2 (`gpt-6.2-sol`) `medium`.
+  - Confirmação pela outra conta, em sessão nova: Codex onde o ajust examina, Sonnet 5.5 `high` no ajust onde o Codex examina. Achado alto ainda ganha a segunda opinião do Opus 5.5 `medium`, em outra sessão.
+  - Design (módulo 10): Opus 5.5 `medium` na Max (`@reserva`), para criar, examinar e revisar.
+  - Um trabalhador por módulo. Reserva na ordem: a própria conta, depois o Gemini, depois a Max (sempre a última).
 
 ## Modelos
 

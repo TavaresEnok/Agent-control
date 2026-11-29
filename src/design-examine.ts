@@ -45,6 +45,8 @@ export type DesignSeat = {
   profileId: string;
   grantId: string;
   grantRole?: 'specialist' | 'reviewer';
+  /** Effort of the reserved profile (exam team: create may run at medium). */
+  effort?: 'medium' | 'high';
 };
 
 /** One PNG the examiner and the reviewer both open. The path is on disk for the call. */

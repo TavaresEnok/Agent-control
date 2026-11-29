@@ -15,6 +15,28 @@ Nenhum conjunto de ferramentas garante que um sistema não tem falha nem erro. O
 
 Isso reduz muito o risco. Não o zera. Produção real continua exigindo a revisão externa de `docs/REVISAO-SEGURANCA-EXTERNA.md`.
 
+## Quem examina e quem confirma
+
+A equipe de exame fica em `examTeam` no `installation.json` (`src/exam-team.ts`). Sem a chave, vale a equipe embutida abaixo, desde que `accountRoles` mapeie `@claude` (ajust), `@codex` e `@reserva` (Max). Sem esses três papéis, cada módulo segue os examinadores Claude fixos de antes.
+
+| Módulo | Examinador | Reservas do examinador | Confirmador (segunda opinião) | Reservas do confirmador |
+|---|---|---|---|---|
+| 1 segurança | Sonnet 5.5 `high` no ajust | Gemini, Sonnet 5.5 `medium` na Max | Codex `gpt-6.2-sol` `medium` | Gemini, Opus 5.5 `medium` na Max |
+| 5 banco, 9 LGPD e licenças | Sonnet 5.5 `medium` no ajust | Gemini, Sonnet 5.5 `medium` na Max | Codex `gpt-6.2-sol` `medium` | Gemini, Opus 5.5 `medium` na Max |
+| 2, 3, 4, 6, 7, 8 | Codex `gpt-6.2-sol` `medium` | Gemini, Sonnet 5.5 `medium` na Max | Sonnet 5.5 `high` no ajust | Gemini, Opus 5.5 `medium` na Max |
+| 10 design | Opus 5.5 `medium` na Max (cria, examina e faz a crítica visual) | nenhuma | Opus 5.5 `medium` na Max | nenhuma |
+
+Regras:
+
+- O confirmador titular é de outra conta e de outra família de modelo. Uma reserva pode ser da mesma família (o Opus da Max confirma o Sonnet do ajust), sempre noutra conta e sempre em sessão nova: sem sessão, transcrição ou memória compartilhada.
+- Um trabalhador por módulo: exame e confirmação de um módulo rodam um de cada vez. Só `concurrency` explícito na entrada do módulo muda isso.
+- As reservas andam na ordem quando a conta titular esgotou a cota, está sem perfil, sem runtime ou com login vencido ou recusado. A vaga ocupada espera na fila, como antes. Cada vaga pulada aparece em `skippedSeats` no andamento do exame e nas notas do relatório.
+- O Gemini ainda não roda: suas vagas ficam inertes, puladas e relatadas.
+- O achado alto do examinador continua com a segunda opinião extra do Opus 5.5 `medium`, em sessão própria comprovada pelo diário; com equipe, ele roda na vaga Opus da equipe (a Max), não na primeira conta Claude da política.
+- O Codex examina e confirma pelo caminho passivo dos módulos: o pedido inteiro vai na chamada, sem ferramentas, sem checkout, sem configuração do projeto nem do usuário, com saída de rede só para o provedor e `store: false`. O `auth.json` entra montado só leitura, nunca copiado nem renovado. Um token que não dura o exame falha antes da chamada com `EXAM_LOGIN_STALE`, e a reserva seguinte assume. A resposta passa pelo mesmo leitor estrito do Claude.
+- O módulo 1 só aceita Claude como examinador, porque o examinador lê o artefato com ferramentas de leitura. O design só aceita Opus 5.5.
+- Aplicar o combo (`personal:combo … apply`) cria os perfis `specialist` que faltam para a equipe, no fim da cadeia de emergência.
+
 ## Como todo módulo funciona
 
 O esqueleto é o mesmo em todos os módulos. Ele é construído uma vez, junto com o módulo 1, e os outros módulos reaproveitam esse esqueleto com ferramentas e listas de verificação próprias.
@@ -239,7 +261,7 @@ A homologação deve conferir o reconhecedor de CPF com dados artificiais e vali
 
 ### 10. Design e experiência de uso
 
-O examinador, as duas sessões da crítica visual e o modo `criar` usam Claude Opus 5.5 com esforço `high`. A confirmação de um achado alto usa Opus 5.5 com esforço `medium` em outra sessão, inclusive quando existe uma medida de ferramenta.
+Sem equipe de exame, o examinador, as duas sessões da crítica visual e o modo `criar` usam Claude Opus 5.5 com esforço `high`. Com a equipe (veja "Quem examina e quem confirma"), todos usam Opus 5.5 `medium` na Max. A confirmação de um achado alto usa Opus 5.5 com esforço `medium` em outra sessão, inclusive quando existe uma medida de ferramenta.
 
 Na instalação do titular, a conta prioritária é Enok Max. Para conferir a cadeia antes de publicá-la, rode `npm run personal:design -- preparar <instalação.json> <projeto> --conta-prioritaria <UUID-da-conta-Max>`. A prévia identifica conta, modelo e esforço. A opção `--aplicar` publica a revisão da política. O supervisor confere o perfil e a finalidade da reserva antes de abrir a sessão.
 

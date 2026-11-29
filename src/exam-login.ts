@@ -69,6 +69,28 @@ export function grokAccessExpiresAt(raw: unknown): number | null {
   return earliest;
 }
 
+/** `exp` of a Codex access token (a JWT), in ms. Not a JWT or no numeric `exp` means unknown (null): the call then decides.
+ * The token is only decoded, never verified or sent anywhere. */
+export function codexAccessExpiresAt(token: unknown): number | null {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const exp = (JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {exp?: unknown})?.exp;
+    return typeof exp === 'number' && Number.isFinite(exp) && exp > 0 ? exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when a Codex exam login cannot last the exam: its token expires within `examMaxMs + 10 min`. The login is mounted
+ * read-only and never refreshed by an exam (a refresh inside a copy rotated the refresh token and killed a login once),
+ * so a stale one fails with EXAM_LOGIN_STALE before the call and the next reserve takes over. Unknown expiry is not stale. */
+export function codexExamLoginStale(accessToken: string, now: number, examMaxMs = DEFAULT_EXAM_MAX_MS): boolean {
+  const expiresAt = codexAccessExpiresAt(accessToken);
+  return expiresAt !== null && examLoginNeedsRefresh(expiresAt, now, examMaxMs);
+}
+
 /** True when the access token is missing, unreadable, or expires within `examMaxMs + 10 min`. */
 export function examLoginNeedsRefresh(expiresAt: number | null, now: number, examMaxMs = DEFAULT_EXAM_MAX_MS): boolean {
   if (expiresAt === null || !Number.isFinite(expiresAt)) return true;

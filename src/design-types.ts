@@ -120,7 +120,8 @@ export const DesignWorkerCall = z.object({
   designPurpose: DesignPurpose.optional(),
   /** Só o modo criar. O exame de leitura não preenche. */
   forcedModel: z.literal('claude-opus-5-5').optional(),
-  forcedEffort: z.literal('high').optional(),
+  /** Alto por padrão; médio quando a equipe de exame (examTeam) põe a criação em médio. A reserva confere com o perfil. */
+  forcedEffort: z.enum(['medium', 'high']).optional(),
 }).strict();
 export type DesignWorkerCall = z.infer<typeof DesignWorkerCall>;
 

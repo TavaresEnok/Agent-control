@@ -56,7 +56,7 @@ export function buildDesignExamRequest(input: {
   artifactId: string;
   designPurpose?: DesignPurpose;
   forcedModel?: 'claude-opus-5-5';
-  forcedEffort?: 'high';
+  forcedEffort?: 'medium' | 'high';
 }) {
   return NativeExecutionRequest.parse({
     jobId: input.jobId,

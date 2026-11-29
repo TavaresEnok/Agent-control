@@ -1,3 +1,4 @@
+import {loadExamTeam} from './exam-team.ts';
 import {installationVolumes} from './personal-disk.ts';
 import {execFile} from 'node:child_process';
 import {constants} from 'node:fs';
@@ -475,8 +476,18 @@ export async function resolvePersonalDesign(
     const capacityWait: ExamCapacityWaitOptions | undefined = parsed.waitCapacity === true
       ? {enabled: true, pollBackoff: project.economy?.managerDiscipline !== false, deadlineAt: Date.now() + DEFAULT_EXAM_CAPACITY_WAIT_DEADLINE_MS, signal: waitAbort.signal}
       : undefined;
+    // Exam team (src/exam-team.ts): design is created and examined on the team's examiner seat and reviewed on its confirmer
+    // seat (by default Opus 5.5 medium on the Max, the owner's choice), instead of the first Claude account of the policy.
+    const team = await loadExamTeam(ledger.pool, principal, 'design', config);
     const reserve = (role: 'specialist' | 'reviewer', _avoidProvider?: string, options?: DesignReserveOptions): Promise<DesignSeat> => {
       const purpose = options?.purpose ?? (role === 'reviewer' ? 'reviewer' : 'examiner');
+      if (team) {
+        const item = (purpose === 'reviewer' ? team.confirmer : team.examiner)[0];
+        if (!item) return Promise.reject(new Refusal(purpose === 'reviewer' ? 'DESIGN_REVIEWER_UNAVAILABLE' : 'DESIGN_CREATE_MODEL_UNAVAILABLE', 409));
+        if (allowedAccountIds && !allowedAccountIds.includes(item.accountId)) return Promise.reject(new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409));
+        const effort = item.effort === 'medium' ? 'medium' : 'high';
+        return reserveDesignModel(ledger, capacity, principal, authority!, intentId!, purpose, [item.accountId], capacityWait, effort, effort);
+      }
       return reserveDesignModel(ledger, capacity, principal, authority!, intentId!, purpose, allowedAccountIds, capacityWait, project.economy?.designEffort);
     };
     return {

@@ -1,3 +1,5 @@
+import {loadExamTeam, type ResolvedExamTeam} from './exam-team.ts';
+import {composePersonalModuleExamRuntime, createPassiveExamWorkerFactory} from './module-exam-native.ts';
 import {containFailure} from './failure-log.ts';
 import {findHostCollector,hostCollectorArgs} from './simple-host-tools.ts';
 import {simpleIsolation} from './installation.ts';
@@ -111,6 +113,10 @@ export type PersonalVerificationInput = {
   networkRunner?: NetworkRunner;
   /** Completed examiner jobs of earlier runs at this commit (the static exam only). Their judgments enter the journal. */
   importExamJobs?: () => Promise<readonly ImportedExamJob[]>;
+  /** Module 1 exam team (src/exam-team.ts), static exam only. */
+  examTeam?: ResolvedExamTeam | null;
+  /** Passive module-exam worker for a confirmer that is not Claude. */
+  passiveWorkerFor?: (intentId: string) => VerifyWorker;
 };
 
 /**
@@ -218,6 +224,8 @@ type ReadyVerification = {
   allowedAccountIds?: readonly string[];
   timeLimitMs: number;
   staticPolicy?: StaticCliPolicyGrant;
+  examTeam?: ResolvedExamTeam | null;
+  passiveWorkerFor?: (intentId: string) => VerifyWorker;
 };
 
 type ProgressState = {
@@ -238,6 +246,8 @@ type ProgressState = {
   argv?: string[];
   lastFailureCode?: string;
   failureStreak?: number;
+  /** Exam team seats passed over (Gemini not supported yet, exhausted account, stale login, missing profile). */
+  skippedSeats?: string[];
 };
 export type ExamProgressState = ProgressState;
 
@@ -292,6 +302,8 @@ function requireReady(input: PersonalVerificationInput): ReadyVerification {
     accountRoot: typeof input.accountRoot === 'string' && input.accountRoot.length > 0 ? input.accountRoot : undefined,
     ...(input.allowedAccountIds !== undefined ? {allowedAccountIds: [...input.allowedAccountIds]} : {}),
     timeLimitMs: chosenTimeLimit(input.timeLimitMs),
+    ...(input.examTeam ? {examTeam: input.examTeam} : {}),
+    ...(input.passiveWorkerFor ? {passiveWorkerFor: input.passiveWorkerFor} : {}),
     staticPolicy: input.url === undefined
       ? heldStaticCliPolicy({worker: input.worker, projectId: input.projectId, commit: input.commit, authority: input.authority}) ?? undefined
       : undefined,
@@ -367,6 +379,7 @@ function renderProgress(state: ProgressState): string {
   }
   if (state.pending !== undefined) body.pending = state.pending;
   if (state.module !== undefined) body.module = state.module;
+  if (state.skippedSeats?.length) body.skippedSeats = state.skippedSeats.slice(0, 40);
   if (state.pid !== undefined) body.pid = state.pid;
   if (state.argv !== undefined) body.argv = state.argv;
   if (state.lastFailureCode !== undefined) body.lastFailureCode = state.lastFailureCode;
@@ -749,6 +762,14 @@ async function runJob(input: {
         ...(ready.wait ? {wait: ready.wait} : {}),
         notes: (() => { const notes = [state.note, input.shared?suppressionNote(input.shared.suppressed):takeSuppressionNote(snapshot)].filter((note): note is string => Boolean(note)); return notes.length ? notes : undefined; })(),
       };
+      if (ready.staticPolicy && ready.examTeam) {
+        verification.examTeam = ready.examTeam;
+        if (ready.passiveWorkerFor) verification.passiveWorkerFor = ready.passiveWorkerFor;
+        verification.onSeatSkip = seats => {
+          state.skippedSeats = [...seats];
+          progressWrites = progressWrites.then(() => writePrivateFile(progressPath, renderProgress(state))).catch(() => undefined /* progress is informational */);
+        };
+      }
       if (ready.modelCallBudget !== undefined) verification.modelCallBudget = ready.modelCallBudget;
       if (ready.accountRoot) verification.accountRoot = ready.accountRoot;
       if (ready.allowedAccountIds !== undefined) verification.allowedAccountIds = ready.allowedAccountIds;
@@ -1094,7 +1115,13 @@ export async function resolvePersonalVerification(
     if (parsed.url === undefined) {
       issueStaticCliPolicy({nativeWorker: worker, projectId: project.id, contextId: exam.contextId, commit});
     }
+    // Who examines and confirms module 1 (installation.json examTeam, or the built-in team when the roles are mapped).
+    const examTeam = parsed.url === undefined ? await loadExamTeam(ledger.pool, principal, 'seguranca', config) : null;
     const boot = config.nativeBootstrap;
+    const passiveWorkerFor = examTeam && boot?.state === 'active' && examTeam.confirmer.some(item => item.provider !== 'claude')
+      ? createPassiveExamWorkerFactory({ledger, principal, authority, commit,
+        loadRuntime: () => composePersonalModuleExamRuntime(config, ledger, project.allowedAccountIds)}) as (intentId: string) => VerifyWorker
+      : undefined;
     const importExamJobs = parsed.url === undefined && boot?.state === 'active'
       ? async () => securityExamJobsFromStore({
         pool: ledger.pool,
@@ -1133,6 +1160,8 @@ export async function resolvePersonalVerification(
         // The host collector of the simple mode is not a Docker image: only the pinned image is checked.
         preflight: installationExamPreflight(config, ledger, simple ? [] : [image], deps?.docker),
         ...(importExamJobs ? {importExamJobs} : {}),
+        ...(examTeam ? {examTeam} : {}),
+        ...(passiveWorkerFor ? {passiveWorkerFor} : {}),
       },
       close: async () => {
         await ledger.releaseLease(authority!).catch(() => undefined /* an unreleased lease expires by itself */);

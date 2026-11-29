@@ -207,6 +207,8 @@ export async function recheckModuleFindings(
     projectId: string;
     review: ModuleRecheckReview;
     signal?: AbortSignal;
+    /** Exam team: a reviewer of the examiner's provider counts on another account and profile. */
+    sameProviderConfirmer?: boolean;
   },
 ): Promise<ModuleRecheckOutcome> {
   const {signal} = input;
@@ -525,7 +527,8 @@ export async function recheckModuleFindings(
               || (examiner && reviewed.reviewer.profileId === examiner.profileId)) {
               throw new Refusal('MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE');
             }
-          } else if (examiner && (reviewed.reviewer.provider === examiner.provider || reviewed.reviewer.profileId === examiner.profileId
+          } else if (examiner && ((reviewed.reviewer.provider === examiner.provider && input.sameProviderConfirmer !== true)
+            || reviewed.reviewer.profileId === examiner.profileId
             || reviewed.reviewer.accountId === examiner.accountId)) {
             throw new Refusal('MODULE_EXAM_PROVIDER_NOT_DISTINCT');
           }

@@ -37,8 +37,9 @@ export async function requiredDesignProfile(
     throw new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409);
   }
   const model = 'claude-opus-5-5';
-  // O revisor é sempre médio; a criação é sempre alta; exame e crítica visual seguem o projeto (padrão alto).
-  const effort = purpose === 'reviewer' ? 'medium' : purpose === 'create' ? 'high' : examEffort ?? 'high';
+  // O revisor é sempre médio. A criação é alta, salvo quando a reserva gravou outro esforço (equipe de exame, examTeam).
+  // Exame e crítica visual seguem o projeto (padrão alto).
+  const effort = purpose === 'reviewer' ? 'medium' : examEffort ?? 'high';
   const profiles = await db.query<{id: string; account: string; model: string; effort: string; enabled: boolean; regular: boolean}>(`
     SELECT p.id, p.account_id AS account, p.model, p.effort, p.enabled AND EXISTS (
       SELECT 1 FROM ac_model_catalog m WHERE m.provider = 'claude' AND m.model = p.model
@@ -77,8 +78,10 @@ export async function reserveDesignModel(
   allowedAccountIds?: readonly string[],
   capacityWait?: ExamCapacityWaitOptions,
   examEffort?: DesignEffort,
+  /** Exam team: the effort of the creator (absent: high), recorded in the grant for the launch check. */
+  createEffort?: DesignEffort,
 ): Promise<DesignSeat> {
-  const effort = purpose === 'reviewer' || purpose === 'create' ? undefined : examEffort;
+  const effort = purpose === 'reviewer' ? undefined : purpose === 'create' ? createEffort : examEffort;
   const profile = await requiredDesignProfile(ledger.pool, authority.contextId, purpose, allowedAccountIds, effort);
   // Sem capacityWait, uma vaga ocupada recusa na hora, como antes. Com ele, a reserva
   // espera na fila com o mesmo attemptId e pausa crescente, até o prazo da rodada.
@@ -103,5 +106,5 @@ export async function reserveDesignModel(
     throw new Refusal('DESIGN_CREATE_MODEL_UNAVAILABLE', 409);
   }
   return {provider: seat.provider, model: seat.model, accountId: profile.account, profileId: profile.id,
-    grantId: seat.grant.id, grantRole: 'specialist'};
+    grantId: seat.grant.id, grantRole: 'specialist', ...(profile.effort === 'medium' || profile.effort === 'high' ? {effort: profile.effort} : {})};
 }

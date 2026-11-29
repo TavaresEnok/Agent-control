@@ -1,0 +1,359 @@
+// The host disk is not what this file proves: a fixed reading keeps a server disk near 95% from refusing these flows.
+import {useFixedDisk} from './fixtures/fixed-disk.ts';
+useFixedDisk();
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {createPublicKey, generateKeyPairSync, randomUUID, sign, verify} from 'node:crypto';
+import {chmod, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
+import {Capacity, CapacityPolicy} from '../src/capacity.ts';
+import {canonical} from '../src/contracts.ts';
+import {Ledger} from '../src/ledger.ts';
+import {beginPersonalVerification, resolvePersonalVerification as resolveVerification} from '../src/verify-command.ts';
+import {isolatedDatabase} from './fixtures/isolated-database.ts';
+
+// The fixtures pin a made-up image ID: the exam's dependency check gets a Docker that has it, instead of the host's.
+const fixtureDocker = async () => '';
+const resolvePersonalVerification: typeof resolveVerification = (argv, deps) => resolveVerification(argv, {docker: fixtureDocker, ...deps});
+
+const exec = promisify(execFile);
+const databaseUrl = process.env.AC_TEST_DATABASE_URL;
+const roles = ['manager', 'programmer', 'reviewer', 'qa', 'specialist', 'judge'] as const;
+
+type LaunchRecord = {
+  phase: 'map' | 'exam' | 'confirm';
+  task: string;
+  grantId: string;
+  sessionId: string;
+  accountId: string;
+  profileId: string;
+  model: string;
+  effort: string;
+  role: string;
+};
+
+async function initRepo(root: string): Promise<string> {
+  const repo = join(root, 'repo');
+  await mkdir(join(repo, 'src'), {recursive: true});
+  await writeFile(join(repo, 'src', 'app.ts'), "export function route() { return '/admin'; }\n");
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'verify',
+    GIT_AUTHOR_EMAIL: 'verify@example.com',
+    GIT_COMMITTER_NAME: 'verify',
+    GIT_COMMITTER_EMAIL: 'verify@example.com',
+  };
+  await exec('git', ['init'], {cwd: repo, env});
+  await exec('git', ['add', '.'], {cwd: repo, env});
+  await exec('git', ['-c', 'user.email=verify@example.com', '-c', 'user.name=verify', 'commit', '-m', 'init'], {cwd: repo, env});
+  return repo;
+}
+
+async function setupEnvironment(label: string, settings: Record<string, unknown> = {}) {
+  assert.ok(databaseUrl);
+  const database = await isolatedDatabase(databaseUrl, label);
+  const db = new Ledger(database.url);
+  const root = await mkdtemp(join(tmpdir(), `ac-${label}-`));
+  const dataDirectory = join(root, 'data');
+  const databasesDirectory = join(dataDirectory, 'verify-db', '20261120-000000');
+  await mkdir(databasesDirectory, {recursive: true, mode: 0o700});
+    // A published stamp has its manifest; the exam confirms it after claiming the stamp.
+    await writeFile(join(databasesDirectory, 'manifest.json'), '{}\n');
+  await writeFile(join(dataDirectory, 'verify-image.json'), JSON.stringify({image: `sha256:${'ab'.repeat(32)}`}), {mode: 0o600});
+  await writeFile(
+    join(dataDirectory, 'verify-db', 'current.json'),
+    JSON.stringify({directory: databasesDirectory, fetchedAt: new Date().toISOString(), manifestSha256: 'c'.repeat(64)}),
+    {mode: 0o600},
+  );
+  await db.migrate();
+  const principal = `${label}-owner`;
+  const projectId = randomUUID();
+  const capacity = new Capacity(db);
+  await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)', [projectId, `Project ${label}`]);
+  await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')", [projectId, principal]);
+  await db.pool.query('INSERT INTO ac_control_admins VALUES($1)', [principal]);
+  await db.pool.query("UPDATE ac_installation_activation SET mode='personal' WHERE id=1");
+  await capacity.configure(principal, {programmingLimit: 6, evaluationLimit: 6});
+  const repo = await initRepo(root);
+  const commit = (await exec('git', ['rev-parse', 'HEAD'], {cwd: repo})).stdout.trim();
+  const installationPath = join(root, 'installation.json');
+  await writeFile(
+    installationPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      mode: 'administration-only',
+      activation: 'personal', isolation:'strict',
+      databaseUrl: database.url,
+      dataDirectory,
+      project: {id: projectId, label: `Project ${label}`, repo, owner: principal},
+      http: {listen: '127.0.0.1', port: 18425, publicOrigin: 'http://127.0.0.1:18425'},
+      ...settings,
+    }),
+    {mode: 0o600},
+  );
+  await chmod(installationPath, 0o600);
+  return {
+    db,
+    capacity,
+    principal,
+    projectId,
+    repo,
+    commit,
+    dataDirectory,
+    databasesDirectory,
+    installationPath,
+    async close() {
+      await db.close();
+      await database.close();
+      await rm(root, {recursive: true, force: true});
+    },
+  };
+}
+
+type FixtureRequest = {jobId: string; intentId: string; grantId: string; sessionId: string};
+
+const RECEIPT_DOMAIN = 'agent-control:native-execution-receipt:v1\n';
+const executorKeys = generateKeyPairSync('ed25519');
+const executorPublicKey = createPublicKey(executorKeys.privateKey);
+const strangerKeys = generateKeyPairSync('ed25519');
+
+const signReceiptPayload = (payload: unknown, key = executorKeys.privateKey) =>
+  sign(null, Buffer.from(RECEIPT_DOMAIN + canonical(payload)), key).toString('hex');
+
+/** Same contract as NativeExecutionSupervisor.receiptSignedByThisExecutor, over the fixture key. */
+function fixtureVouches(receipt: unknown): boolean {
+  const saved = receipt as {payload?: unknown; signature?: unknown} | undefined;
+  return Boolean(saved?.payload)
+    && typeof saved?.signature === 'string'
+    && /^[a-f0-9]{128}$/.test(saved.signature)
+    && verify(null, Buffer.from(RECEIPT_DOMAIN + canonical(saved.payload)), executorPublicKey, Buffer.from(saved.signature, 'hex'));
+}
+
+/** Terminal receipt in the shape the signed native execution contract emits for a started, successful job. */
+async function terminalReceipt(db: Ledger, authority: unknown, request: FixtureRequest, over: Record<string, unknown> = {}) {
+  const row = (await db.pool.query<{account_id: string; profile_id: string}>(
+    'SELECT account_id::text AS account_id, profile_id::text AS profile_id FROM ac_capacity_grants WHERE id=$1',
+    [request.grantId],
+  )).rows[0]!;
+  const payload = {
+      schemaVersion: 1,
+      accountId: row.account_id,
+      profileId: row.profile_id,
+      jobId: request.jobId,
+      intentId: request.intentId,
+      contextId: (authority as {contextId: string}).contextId,
+      grantId: request.grantId,
+      sessionId: request.sessionId,
+      exitCode: 0,
+      workerExitCode: 0,
+      ...over,
+  };
+  return {payload, signature: signReceiptPayload(payload)};
+}
+
+function createRecordingSupervisor(
+  db: Ledger,
+  accountIds: readonly string[],
+  findings: Array<{title: string; severity: 'alta' | 'media' | 'baixa' | 'informativa'}>,
+) {
+  const jobs = new Map<string, {task: string; grantId: string; sessionId: string}>();
+  const launches: LaunchRecord[] = [];
+  const supervisor = {
+    active: true,
+    receiptSignedByThisExecutor: fixtureVouches,
+    supportsAccount(accountId: string) {
+      return accountIds.includes(accountId);
+    },
+    async start(_principal: string, _authority: unknown, request: {jobId: string; grantId: string; sessionId: string; task: string}) {
+      jobs.set(request.jobId, {task: request.task, grantId: request.grantId, sessionId: request.sessionId});
+      const row = (await db.pool.query<{account_id: string; profile_id: string; model: string; effort: string; role: string}>(
+        `SELECT g.account_id::text AS account_id, g.profile_id::text AS profile_id, p.model, p.effort, g.role
+         FROM ac_capacity_grants g JOIN ac_profiles p ON p.id=g.profile_id
+         WHERE g.id=$1`,
+        [request.grantId],
+      )).rows[0]!;
+      const phase: LaunchRecord['phase'] = request.task.startsWith('Pedido de mapa.')
+        ? 'map'
+        : request.task.startsWith('Pedido de confirmação.')
+          ? 'confirm'
+          : 'exam';
+      launches.push({
+        phase,
+        task: request.task,
+        grantId: request.grantId,
+        sessionId: request.sessionId,
+        accountId: row.account_id,
+        profileId: row.profile_id,
+        model: row.model,
+        effort: row.effort,
+        role: row.role,
+      });
+      return {state: 'running'};
+    },
+    async reconcile(_principal: string, authority: unknown, request: FixtureRequest) {
+      const job = jobs.get(request.jobId);
+      const task = job?.task ?? '';
+      const receipt = await terminalReceipt(db, authority, request);
+      if (task.startsWith('Pedido de mapa.')) {
+        return {state: 'completed', receipt, output: JSON.stringify({kind: 'mapa', routes: [{method: 'GET', path: '/admin', file: 'src/app.ts', line: 1}], surfaces: ['http']})};
+      }
+      if (task.startsWith('Pedido de confirmação.')) {
+        return {
+          state: 'completed',
+          receipt,
+          output: JSON.stringify({kind: 'confirmacao', status: 'confirmado', reason: 'Confirmado.', proof: 'src/app.ts'}),
+        };
+      }
+      const items = (task.match(/^Itens: (.*)$/m)?.[1] ?? '').split(',').map(item => item.trim()).filter(Boolean);
+      return {
+        state: 'completed',
+        receipt,
+        output: JSON.stringify({
+          kind: 'exame',
+          filesRead: ['src/app.ts'],
+          checklist: items.length ? items : ['ASVS-5-V1'],
+          findings: findings.map(item => ({
+            title: item.title,
+            severity: item.severity,
+            file: 'src/app.ts',
+            line: 1,
+            scenario: `Cenário ${item.title}`,
+            suggestion: 'Corrigir.',
+            cwe: 'CWE-862',
+            reference: 'ASVS-5.0-V4',
+            snippet: "return '/admin'",
+          })),
+        }),
+      };
+    },
+    async retireTerminal() {
+      return {state: 'removed'};
+    },
+  };
+  return {supervisor, launches};
+}
+
+
+test('módulo 1 com a equipe embutida: Sonnet high no ajust examina, Codex sem runtime é pulado e relatado, a Max confirma; o que não está na equipe nunca roda', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const env = await setupEnvironment('examteam1', {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
+  try {
+    for (const [provider, model] of [['claude', 'claude-sonnet-5-5'], ['claude', 'claude-opus-5-5'], ['codex', 'gpt-6.2-sol']] as const) {
+      await env.capacity.registerModel(env.principal, {provider, model, efforts: ['medium', 'high'], roles: [...roles], source: 'synthetic://examteam1'});
+    }
+    const ajust = randomUUID(), max = randomUUID(), codex = randomUUID();
+    for (const [id, provider, label] of [[ajust, 'claude', 'ajust'], [max, 'claude', 'max'], [codex, 'codex', 'chatgpt']] as const) {
+      await env.capacity.addAccount(env.principal, env.projectId, {
+        id, provider, label, resourceIdentity: `${provider}:${id}`, mode: 'synthetic',
+        eligibility: 'documented_supported', eligibilitySource: 'synthetic://examteam1', maxConcurrent: 4,
+      });
+      await env.capacity.observeQuota(env.principal, id, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+    }
+    const profile = async (accountId: string, model: string, effort: 'medium' | 'high') => {
+      const id = randomUUID();
+      await env.capacity.addProfile(env.principal, env.projectId, {id, accountId, model, effort, role: 'specialist'});
+      return id;
+    };
+    // Perfis fora da equipe vêm primeiro na cadeia: nunca são escolhidos.
+    const pOpusHighMax = await profile(max, 'claude-opus-5-5', 'high');
+    const pSonnetHighMax = await profile(max, 'claude-sonnet-5-5', 'high');
+    const pSonnetHighAjust = await profile(ajust, 'claude-sonnet-5-5', 'high');
+    const pSonnetMedMax = await profile(max, 'claude-sonnet-5-5', 'medium');
+    const pOpusMedMax = await profile(max, 'claude-opus-5-5', 'medium');
+    const pSol = await profile(codex, 'gpt-6.2-sol', 'medium');
+    const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+      schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
+      roles: {specialist: {regular: [pOpusHighMax, pSonnetHighMax, pSonnetHighAjust, pSonnetMedMax], emergency: [pOpusMedMax, pSol]}},
+    }));
+    const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+    await env.capacity.assignPolicy(env.principal, mainContext, rev);
+    const {supervisor, launches} = createRecordingSupervisor(env.db, [ajust, max], [
+      {title: 'Achado critico do examinador', severity: 'alta'},
+      {title: 'Achado medio do examinador', severity: 'media'},
+    ]);
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+      composeRuntime: async () => ({executions: [supervisor]}) as never,
+    });
+    try {
+      assert.equal(resolved.input.examTeam?.module, 'seguranca');
+      // Sem nativeBootstrap ativo não há trabalhador passivo: o Codex fica sem runtime e é pulado.
+      assert.equal(resolved.input.passiveWorkerFor, undefined);
+      let pending = Promise.resolve();
+      const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
+      await pending;
+      const map = launches.find(l => l.phase === 'map'), exam = launches.find(l => l.phase === 'exam');
+      const high = launches.find(l => l.phase === 'confirm' && l.task.includes('Achado critico do examinador'));
+      const medium = launches.find(l => l.phase === 'confirm' && l.task.includes('Achado medio do examinador'));
+      assert.ok(map && exam && high && medium);
+      for (const launch of [map, exam]) assert.deepEqual([launch.accountId, launch.profileId, launch.effort], [ajust, pSonnetHighAjust, 'high']);
+      // Confirmação pela reserva da equipe, em outra conta e sessão nova.
+      assert.deepEqual([medium.accountId, medium.profileId], [max, pOpusMedMax]);
+      // Achado alto: Opus 5.5 medium na vaga Opus da equipe, sessão distinta do examinador.
+      assert.deepEqual([high.accountId, high.profileId, high.effort], [max, pOpusMedMax, 'medium']);
+      assert.notEqual(high.sessionId, exam.sessionId);
+      assert.ok(launches.every(l => !([pOpusHighMax, pSonnetHighMax, pSonnetMedMax] as string[]).includes(l.profileId)), 'perfil fora da equipe rodou');
+      const stored = (await env.db.pool.query<{payload: {title: string; verifier: {model: string}}}>(
+        'SELECT payload FROM ac_verify_findings WHERE run_id=$1', [begun.id])).rows;
+      assert.deepEqual(stored.map(row => row.payload.verifier?.model).sort(), ['claude-opus-5-5', 'claude-opus-5-5']);
+      const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
+      assert.ok(progress.skippedSeats.some((seat: string) => seat.startsWith('gemini') && seat.endsWith('EXAM_TEAM_GEMINI_UNSUPPORTED')));
+      assert.ok(progress.skippedSeats.includes('codex gpt-6.2-sol em chatgpt: EXAM_TEAM_RUNTIME_UNAVAILABLE'));
+      const grants = (await env.db.pool.query<{state: string}>('SELECT state FROM ac_capacity_grants WHERE context_id=$1', [resolved.input.authority!.contextId])).rows;
+      assert.ok(grants.every(row => row.state === 'released'));
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+});
+
+test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da Max, e a Max não confirma o próprio exame', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const env = await setupEnvironment('examteam2', {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
+  try {
+    for (const model of ['claude-sonnet-5-5', 'claude-opus-5-5']) {
+      await env.capacity.registerModel(env.principal, {provider: 'claude', model, efforts: ['medium', 'high'], roles: [...roles], source: 'synthetic://examteam2'});
+    }
+    const ajust = randomUUID(), max = randomUUID();
+    for (const [id, label] of [[ajust, 'ajust'], [max, 'max']] as const) {
+      await env.capacity.addAccount(env.principal, env.projectId, {
+        id, provider: 'claude', label, resourceIdentity: `claude:${id}`, mode: 'synthetic',
+        eligibility: 'documented_supported', eligibilitySource: 'synthetic://examteam2', maxConcurrent: 4,
+      });
+    }
+    await env.capacity.observeQuota(env.principal, ajust, {status: 'exhausted', source: 'fixture', ttlSeconds: 3600});
+    await env.capacity.observeQuota(env.principal, max, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+    const ids = {sonnetHighAjust: randomUUID(), sonnetMedMax: randomUUID(), opusMedMax: randomUUID()};
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetHighAjust, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetMedMax, accountId: max, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.opusMedMax, accountId: max, model: 'claude-opus-5-5', effort: 'medium', role: 'specialist'});
+    const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+      schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
+      roles: {specialist: {regular: [ids.sonnetHighAjust, ids.sonnetMedMax], emergency: [ids.opusMedMax]}},
+    }));
+    const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+    await env.capacity.assignPolicy(env.principal, mainContext, rev);
+    const {supervisor, launches} = createRecordingSupervisor(env.db, [ajust, max], [{title: 'Achado medio', severity: 'media'}]);
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+      composeRuntime: async () => ({executions: [supervisor]}) as never,
+    });
+    try {
+      let pending = Promise.resolve();
+      const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
+      await pending.catch(() => undefined /* the outcome is read from the launches and the progress file */);
+      const exam = launches.find(l => l.phase === 'exam');
+      assert.deepEqual([exam?.accountId, exam?.profileId], [max, ids.sonnetMedMax]);
+      // O confirmador que sobra (Opus na Max) é da conta do examinador: nunca roda.
+      assert.equal(launches.filter(l => l.phase === 'confirm').length, 0);
+      const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
+      assert.ok(progress.skippedSeats.includes('claude claude-sonnet-5-5 em ajust: PROVIDER_USAGE_LIMIT'));
+      assert.ok(progress.skippedSeats.includes('claude claude-opus-5-5 em max: EXAM_TEAM_SAME_ACCOUNT'));
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+});

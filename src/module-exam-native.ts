@@ -37,6 +37,7 @@ import {NativeExecutionRequest, NativeExecutionSupervisor} from './native-execut
 import {renewPersonalQuota} from './personal-runtime.ts';
 import type {ModuleRecheckReview, VerificationModuleRunInput} from './verification-modules.ts';
 import {containFailure} from './failure-log.ts';
+import {examSeatKey, reserveExamTeamSeat, skippedSeatText, type ResolvedExamSeat, type ResolvedExamTeam} from './exam-team.ts';
 
 /** Uses the dedicated exam context and Capacity's project, profile and quota policy.
  * A reviewer is never silently downgraded to the examiner's provider. */
@@ -46,6 +47,10 @@ type ReservationInput = {
   supportedSeats: ReadonlyMap<ModuleExamProvider, ReadonlySet<string>>;
   allowedAccountIds?: readonly string[];
   capacityWait?: ExamCapacityWaitOptions;
+  /** The installation's exam team for this module (src/exam-team.ts). Absent keeps the fixed Claude examiner. */
+  team?: ResolvedExamTeam | null;
+  /** Hears every team seat passed over, once per seat and reason. */
+  onSeatSkip?: (text: string) => void;
 };
 
 export type ModuleExamClock = {
@@ -71,9 +76,24 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
     target?: ModuleExamReviewTarget,
   ) => Promise<ModuleExamSeat>;
   lastAttemptProvider: () => string | undefined;
+  /** Team mode: takes the examiner seat out of this exam. True when another examiner seat of the chain is left to try. */
+  examinerFallback?: (seat: ModuleExamSeat, code: string) => boolean;
+  /** Team mode: the examiner seats taken out come back, after a quota wait. */
+  resetExaminerSkips?: () => void;
 } {
   const capacity = new Capacity(input.ledger);
   let lastProvider: string | undefined;
+  const team = input.team ?? null;
+  const reported = new Set<string>();
+  const onSkip = (item: ResolvedExamSeat, reason: string) => {
+    const text = skippedSeatText({provider: item.provider, model: item.model, account: item.label, reason});
+    if (reported.has(text)) return;
+    reported.add(text);
+    input.onSeatSkip?.(text);
+  };
+  const examinerSkips = new Set<string>();
+  const supported = (provider: string, accountId: string) =>
+    Boolean(input.supportedSeats.get(provider as ModuleExamProvider)?.has(accountId));
   const allowedSet = input.allowedAccountIds ? new Set(input.allowedAccountIds) : undefined;
   const intersectAccounts = (accounts: ReadonlySet<string> | undefined): Set<string> => {
     if (!accounts) return new Set();
@@ -99,6 +119,12 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
       }
       const accounts = intersectAccounts(runtimeAccounts);
       if (!accounts.size) throw new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409);
+      // Team mode: the high-finding second opinion stays Opus 5.5 medium in its own session, on the team's Opus seat
+      // (the Max by default) instead of the first Claude account of the policy.
+      const teamOpus = team ? new Set(team.confirmer.filter(item => item.provider === 'claude' && item.model === 'claude-opus-5-5'
+        && item.effort === 'medium' && accounts.has(item.accountId)).map(item => item.accountId)) : null;
+      if (teamOpus && !teamOpus.size) throw new Refusal('MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE');
+      if (teamOpus) for (const id of [...accounts]) if (!teamOpus.has(id)) accounts.delete(id);
       const seat = await reserveSpecialistExamSeat({
         capacity,
         ledger: input.ledger,
@@ -112,7 +138,7 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
         ...(avoid?.profileId ? {avoidProfileId: avoid.profileId} : {}),
         requiredModel: 'claude-opus-5-5',
         requiredEffort: 'medium',
-        firstAccountOnly: true,
+        ...(teamOpus ? {} : {firstAccountOnly: true}),
         allowSameAccount: true,
         preferEmergencyFirst: true,
         unavailableCode: 'MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE',
@@ -125,6 +151,29 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
         throw new Refusal('MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE');
       }
       return seat;
+    }
+    if (team) {
+      lastProvider = team.confirmer[0]?.provider;
+      // The exam's own exclusions: a provider-wide skip takes out every seat of that provider, an account skip that account.
+      const skipped = (item: ResolvedExamSeat) => Boolean(target?.skip?.some(entry => entry.provider === item.provider
+        && (!entry.accountId || entry.accountId === item.accountId)));
+      try {
+        const seat = await reserveExamTeamSeat({
+          capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId: input.intentId,
+          chain: team.confirmer, supported, skip: skipped,
+          ...(input.allowedAccountIds ? {allowedAccountIds: input.allowedAccountIds} : {}),
+          // A fresh session on another account: never the examiner's account nor its profile.
+          ...(avoid?.accountId ? {avoidAccountIds: [avoid.accountId]} : {}),
+          ...(avoid?.profileId ? {avoidProfileIds: [avoid.profileId]} : {}),
+          ...(input.capacityWait ? {capacityWait: input.capacityWait} : {}),
+          unavailableCode: 'MODULE_EXAM_REVIEWER_UNAVAILABLE', releaseGrant: releaseNotStarted, onSkip,
+        });
+        lastProvider = seat.provider;
+        return {provider: seat.provider, model: seat.model, accountId: seat.accountId, profileId: seat.profileId, grantId: seat.grantId};
+      } catch (error) {
+        if (error instanceof Refusal && error.code === 'EXAM_TEAM_SEATS_SKIPPED') throw new Refusal('MODULE_EXAM_REVIEWER_SEATS_SKIPPED');
+        throw error;
+      }
     }
     let hadRuntimeProvider = false;
     let hadAllowedIntersection = false;
@@ -189,9 +238,15 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
     }
     throw new Refusal('MODULE_EXAM_REVIEWER_UNAVAILABLE');
   };
+  const examinerFallback = team ? (seat: ModuleExamSeat, code: string) => {
+    const item = team.examiner.find(entry => entry.accountId === seat.accountId && entry.model === seat.model);
+    if (item) { examinerSkips.add(examSeatKey(item)); onSkip(item, code); }
+    return team.examiner.some(entry => !examinerSkips.has(examSeatKey(entry)));
+  } : undefined;
   return {
     release,
     reserveReviewer,
+    ...(examinerFallback ? {examinerFallback, resetExaminerSkips: () => examinerSkips.clear()} : {}),
     lastAttemptProvider: () => lastProvider,
     async reserve(purpose, avoid, target) {
       if (purpose === 'reviewer') {
@@ -199,6 +254,18 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
         return reserveReviewer(avoid, target);
       }
       if (!input.module) throw new Refusal('MODULE_EXAM_EXAMINER_UNAVAILABLE');
+      if (team) {
+        lastProvider = team.examiner[0]?.provider;
+        const seat = await reserveExamTeamSeat({
+          capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId: input.intentId,
+          chain: team.examiner, supported, skip: item => examinerSkips.has(examSeatKey(item)),
+          ...(input.allowedAccountIds ? {allowedAccountIds: input.allowedAccountIds} : {}),
+          ...(input.capacityWait ? {capacityWait: input.capacityWait} : {}),
+          unavailableCode: 'MODULE_EXAM_EXAMINER_UNAVAILABLE', releaseGrant: releaseNotStarted, onSkip,
+        });
+        lastProvider = seat.provider;
+        return {provider: seat.provider, model: seat.model, accountId: seat.accountId, profileId: seat.profileId, grantId: seat.grantId};
+      }
       lastProvider = 'claude';
       const runtimeAccounts = input.supportedSeats.get('claude');
       if (!runtimeAccounts?.size) {
@@ -240,6 +307,8 @@ export function createPersonalModuleRecheck(input: Pick<WorkerInput, 'ledger' | 
   pollBackoff?: boolean;
   clock?: ModuleExamClock;
   capacityWaitDeadlineMs?: number;
+  /** The module's exam team: the recheck reviewer walks its confirmer chain. */
+  team?: ResolvedExamTeam | null;
 }): ModuleRecheckReview {
   let runtimePromise: Promise<ModuleExamRuntime> | undefined;
   let blocked: string | undefined;
@@ -256,7 +325,7 @@ export function createPersonalModuleRecheck(input: Pick<WorkerInput, 'ledger' | 
       });
       signal?.throwIfAborted();
       if (!runtime) return {reason: 'MODULE_EXAM_RUNTIME_UNAVAILABLE'};
-      const reservations = createModuleExamReservations({...input, intentId,
+      const reservations = createModuleExamReservations({...input, intentId, team: input.team ?? null,
         supportedSeats: new Map(runtime.map(seat => [seat.provider, seat.accountIds])),
         ...(input.allowedAccountIds ? {allowedAccountIds: input.allowedAccountIds} : {}),
         capacityWait: {
@@ -456,6 +525,25 @@ function createModuleExamNativeWorker(input: WorkerInput): ModuleExamWorker {
   };
 }
 
+/**
+ * A worker for one intent that runs a call the way a module exam does: the request alone in the module-exam container,
+ * no tools, no checkout, egress to the provider only, the login mounted read-only. Module 1 uses it for a Codex confirmer.
+ */
+export function createPassiveExamWorkerFactory(input: Pick<WorkerInput, 'ledger' | 'principal' | 'authority' | 'commit'> & {
+  loadRuntime: () => Promise<ModuleExamRuntime>; signal?: AbortSignal;
+}): (intentId: string) => {run(call: {provider: string; accountId: string; profileId: string; model: string; grantId: string;
+  intentId: string; task: string; role: 'specialist' | 'reviewer'}): Promise<string>} {
+  let runtime: Promise<ModuleExamRuntime> | undefined;
+  return intentId => ({
+    async run(call) {
+      runtime ??= input.loadRuntime();
+      const worker = createModuleExamNativeWorker({...input, intentId, runtime: await runtime});
+      return worker.run({role: 'specialist', provider: call.provider, accountId: call.accountId, profileId: call.profileId,
+        model: call.model, grantId: call.grantId, intentId: call.intentId, task: call.task, writePaths: []});
+    },
+  });
+}
+
 export type ModuleExamCallback = (request: Parameters<NonNullable<VerificationModuleRunInput['examinar']>>[0]
   & {collector?: ModuleExamCollectorContext}) => Promise<ModuleExamResult>;
 
@@ -586,6 +674,10 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
   maxModelCalls?: number;
   preflight?: () => Promise<void>;
   onProgress?: ModuleExamInput['onProgress'];
+  /** The module's exam team (src/exam-team.ts). Absent keeps the fixed Claude examiner and the policy's evaluator slots. */
+  team?: ResolvedExamTeam | null;
+  /** Every team seat passed over so far, for the progress file. */
+  onSeatSkip?: (seats: readonly string[]) => void;
 }): ModuleExamCallback {
   return async ({intentId, snapshot, module, findings, collector, signal}): Promise<ModuleExamResult> => {
     const clock = input.clock ?? defaultExamClock;
@@ -598,12 +690,25 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
       return examineFunctionalModule({intentId, module, map, findings, signal, unavailable: 'MODULE_EXAM_RUNTIME_UNAVAILABLE'});
     }
     const allowedSet = input.allowedAccountIds ? new Set(input.allowedAccountIds) : undefined;
-    if (allowedSet) {
+    const team = input.team ?? null;
+    const seatSkips: string[] = team ? team.skipped.map(item => skippedSeatText(item)) : [];
+    if (seatSkips.length) input.onSeatSkip?.([...seatSkips]);
+    if (team) {
+      // The examiner is the first seat of the team's chain that has a runtime (and that the project allows).
+      const hasRuntime = (item: ResolvedExamSeat) => runtime.some(seat => seat.provider === item.provider && seat.accountIds.has(item.accountId));
+      if (allowedSet && !team.examiner.some(item => allowedSet.has(item.accountId) && hasRuntime(item))) {
+        throw new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409);
+      }
+      if (!team.examiner.some(hasRuntime)) {
+        return examineFunctionalModule({intentId, module, map, findings, signal, unavailable: 'MODULE_EXAM_EXAMINER_UNAVAILABLE',
+          ...(runtime.length === 0 && input.toolsOnly ? {toolsOnly: true} : {}), seatSkips: () => seatSkips});
+      }
+    } else if (allowedSet) {
       const claudeSeat = runtime.find(seat => seat.provider === 'claude');
       const allowedClaudeCount = claudeSeat ? [...claudeSeat.accountIds].filter(id => allowedSet.has(id)).length : 0;
       if (allowedClaudeCount === 0) throw new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409);
     }
-    if (!runtime.some(seat => seat.provider === 'claude')) {
+    if (!team && !runtime.some(seat => seat.provider === 'claude')) {
       return examineFunctionalModule({intentId, module, map, findings, signal, unavailable: 'MODULE_EXAM_EXAMINER_UNAVAILABLE',
         ...(runtime.length === 0 && input.toolsOnly ? {toolsOnly: true} : {})});
     }
@@ -616,6 +721,8 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
       intentId,
       module,
       supportedSeats,
+      team,
+      onSeatSkip: text => { seatSkips.push(text); input.onSeatSkip?.([...seatSkips]); },
       ...(input.allowedAccountIds ? {allowedAccountIds: input.allowedAccountIds} : {}),
       capacityWait: {
         enabled: true,
@@ -644,8 +751,10 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
             targetAccountId = plan.primaryClaudeAccountId;
           }
           if (!targetAccountId || !claudeAccounts.has(targetAccountId)) return false;
+          const teamSeat = team && purpose === 'examiner'
+            ? team.examiner.find(item => item.provider === 'claude' && item.accountId === targetAccountId) : undefined;
           const targetModel = purpose === 'examiner'
-            ? moduleExaminerRequirement(module).model
+            ? teamSeat?.model ?? moduleExaminerRequirement(module).model
             : 'claude-opus-5-5';
           input.onQuotaWait?.({purpose, file, delayMs: CLAUDE_QUOTA_RETRY_INTERVAL_MS});
           try {
@@ -664,7 +773,11 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
       return await examineFunctionalModule({intentId, module, map, findings, commit: input.commit, signal, mapEnabled: input.mapEnabled,
         ...(input.batch === false ? {} : {batch: input.batch ?? DEFAULT_MODULE_EXAM_BATCH}),
         ...(input.scope === false ? {scope: false} : {}),
-        concurrency: await moduleExamSlots(input.ledger, input.authority.contextId),
+        // One worker per module with a team (the owner's rule); its explicit concurrency is the only override.
+        concurrency: team ? team.concurrency : await moduleExamSlots(input.ledger, input.authority.contextId),
+        ...(team ? {sameProviderConfirmer: true, seatSkips: () => seatSkips} : {}),
+        ...(reservations.examinerFallback ? {examinerFallback: reservations.examinerFallback} : {}),
+        ...(reservations.resetExaminerSkips ? {resetExaminerSkips: reservations.resetExaminerSkips} : {}),
         ...(input.maxModelCalls !== undefined ? {maxModelCalls: input.maxModelCalls} : {}),
         ...(input.preflight ? {preflight: input.preflight} : {}),
         ...(input.onProgress ? {onProgress: input.onProgress} : {}),

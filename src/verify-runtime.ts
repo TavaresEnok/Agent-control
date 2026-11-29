@@ -7,6 +7,7 @@ import {Capacity} from './capacity.ts';
 import {Refusal, type Authority} from './contracts.ts';
 import {finishExamIntent, finishExamIntentTx} from './exam-intent.ts';
 import {clearExamContextCapacityWaits, DEFAULT_EXAM_CAPACITY_WAIT_DEADLINE_MS, reserveSpecialistExamSeat, type SpecialistExamSeat} from './exam-provider.ts';
+import {EXAM_SEAT_WIDE_FAILURES, examSeatKey, reserveExamTeamSeat, skippedSeatText, type ResolvedExamTeam} from './exam-team.ts';
 import {Ledger, type Intent} from './ledger.ts';
 import {readMountedCredentialSecrets} from './native-worker-security.ts';
 import {loadSecurityChecklist} from './verify-checklist.ts';
@@ -94,6 +95,13 @@ export type SecurityVerificationInput = {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Optional abort signal to interrupt capacity queue waiting. */
   signal?: AbortSignal;
+  /** Module 1 exam team (src/exam-team.ts), used with the static CLI policy only. The examiner walks its Claude chain and the
+   * confirmer its own chain on another account; the high-finding reviewer stays Opus 5.5 medium on the team's Opus seat. */
+  examTeam?: ResolvedExamTeam | null;
+  /** Passive worker for a confirmer that is not Claude (Codex): the request alone, no tools, the module-exam isolation. */
+  passiveWorkerFor?: (intentId: string) => VerifyWorker;
+  /** Team seats passed over, for the progress file. */
+  onSeatSkip?: (seats: readonly string[]) => void;
 };
 
 type StaticCliPolicy = {
@@ -619,6 +627,7 @@ async function examine(
     achados.push(confirmedAchado(finding, plan.outcome.confirm, plan.outcome.verifier, achados.length));
   }
   if (reusedConfirms) notes.push(`${reusedConfirms} confirmações reaproveitadas do diário.`);
+  for (const note of examTeamSkipNotes(input)) if (!notes.includes(note)) notes.push(note);
 
   const rows = orderedCoverage(files, coverage);
   const strip = takeExamStripNote(intent.id);
@@ -769,6 +778,25 @@ async function reserveAndRun(
     ?? (nativePoll ? (ms: number) => Promise.resolve(nativePoll.wait(ms)) : undefined);
   const startedMs = input.startedMs ?? Date.now();
   const timeLimitMs = input.timeLimitMs ?? DEFAULT_EXAM_CAPACITY_WAIT_DEADLINE_MS;
+  const capacityWait = {
+    enabled: true,
+    pollBackoff,
+    deadlineAt: startedMs + timeLimitMs,
+    ...(sleep ? {sleep} : {}),
+    ...(signal ? {signal} : {}),
+  };
+  const team = staticPolicy ? input.examTeam ?? null : null;
+  const teamChain = team && purpose === 'examiner' ? team.examiner
+    : team && purpose === 'reviewer' && !staticHighReviewer && !chosenReviewer ? team.confirmer : null;
+  if (team && teamChain) {
+    return runTeamSeat(input, capacity, intentId, purpose, task, processId, trackedCalls, team, teamChain, capacityWait,
+      releaseGrant, staticPolicy!, avoidAccounts, avoidProfiles, lane);
+  }
+  // Team mode: the high-finding reviewer is the team's Opus 5.5 medium seat (the Max by default), not the policy's first account.
+  const teamOpus = team && staticHighReviewer ? team.confirmer.filter(item => item.provider === 'claude'
+    && item.model === 'claude-opus-5-5' && item.effort === 'medium').map(item => item.accountId) : null;
+  const opusAccounts = teamOpus ? (input.allowedAccountIds ? teamOpus.filter(id => input.allowedAccountIds!.includes(id)) : teamOpus) : null;
+  if (opusAccounts && !opusAccounts.length) throw new Refusal('MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE', 409);
   const seat = await reserveSpecialistExamSeat({
     capacity,
     ledger: input.ledger,
@@ -776,7 +804,7 @@ async function reserveAndRun(
     authority: input.authority,
     intentId,
     purpose,
-    ...(input.allowedAccountIds !== undefined ? {allowedAccounts: input.allowedAccountIds} : {}),
+    ...(opusAccounts ? {allowedAccounts: opusAccounts} : input.allowedAccountIds !== undefined ? {allowedAccounts: input.allowedAccountIds} : {}),
     avoidProfileId: avoidProfiles?.[0],
     ...(staticExaminer
       ? {
@@ -789,7 +817,7 @@ async function reserveAndRun(
         ? {
             requiredModel: 'claude-opus-5-5',
             requiredEffort: 'medium',
-            firstAccountOnly: true,
+            ...(opusAccounts ? {} : {firstAccountOnly: true}),
             allowSameAccount: true,
             preferEmergencyFirst: true,
             unavailableCode: 'MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE',
@@ -806,13 +834,7 @@ async function reserveAndRun(
               avoidAccountId: avoidAccounts?.[0],
             }),
     ...(lane ? {lane} : {}),
-    capacityWait: {
-      enabled: true,
-      pollBackoff,
-      deadlineAt: startedMs + timeLimitMs,
-      ...(sleep ? {sleep} : {}),
-      ...(signal ? {signal} : {}),
-    },
+    capacityWait,
     releaseGrant,
   });
   let thrown: unknown;
@@ -873,6 +895,96 @@ async function reserveAndRun(
       await capacity.transition(input.principal, seat.grantId, input.authority, 'released', {processId, state: 'not_started'});
     } catch (error) {
       if (!thrown) throw error;
+    }
+  }
+}
+
+/** Team seats this run took out (quota, stale or refused login), by run input, and the seats passed over for the report. */
+const teamSkips = new WeakMap<SecurityVerificationInput, {skips: Set<string>; texts: string[]; lastCode?: string}>();
+function teamState(input: SecurityVerificationInput) {
+  let state = teamSkips.get(input);
+  if (!state) {
+    state = {skips: new Set<string>(), texts: (input.examTeam?.skipped ?? []).map(item => skippedSeatText(item))};
+    teamSkips.set(input, state);
+    if (state.texts.length) input.onSeatSkip?.([...state.texts]);
+  }
+  return state;
+}
+/** The team seats passed over in this run, for the report notes. */
+export function examTeamSkipNotes(input: SecurityVerificationInput): string[] {
+  return input.examTeam ? teamState(input).texts.map(text => `Vaga da equipe de exame passada: ${text}.`) : [];
+}
+
+/**
+ * Module 1 with an exam team: the first seat of `chain` that Capacity funds runs the call in a fresh session. A seat whose
+ * account is out of quota or whose login is stale or refused leaves this run and the next one takes the same call. The examiner
+ * chain is Claude only (validated by ExamTeam); a confirmer that is not Claude runs on the passive module-exam worker.
+ */
+async function runTeamSeat(
+  input: SecurityVerificationInput, capacity: Capacity, intentId: string, purpose: 'examiner' | 'reviewer', task: string,
+  processId: string, trackedCalls: {count: number}, team: ResolvedExamTeam, chain: ResolvedExamTeam['examiner'],
+  capacityWait: NonNullable<Parameters<typeof reserveExamTeamSeat>[0]['capacityWait']>, releaseGrant: (grantId: string) => Promise<void>,
+  staticPolicy: StaticCliPolicy, avoidAccounts?: readonly string[], avoidProfiles?: readonly string[], lane?: string,
+): Promise<{seat: Seat; output: string; sessionId: string | null}> {
+  const state = teamState(input);
+  const onSkip = (item: ResolvedExamTeam['examiner'][number], reason: string) => {
+    const text = skippedSeatText({provider: item.provider, model: item.model, account: item.label, reason});
+    if (state.texts.includes(text)) return;
+    state.texts.push(text);
+    input.onSeatSkip?.([...state.texts]);
+  };
+  for (;;) {
+    const reserved = await reserveExamTeamSeat({
+      capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId, chain,
+      supported: provider => provider === 'claude' || (provider === 'codex' && purpose === 'reviewer' && Boolean(input.passiveWorkerFor)),
+      skip: item => state.skips.has(examSeatKey(item)),
+      ...(input.allowedAccountIds !== undefined ? {allowedAccountIds: input.allowedAccountIds} : {}),
+      // The second opinion is a fresh session on another account than the examiner's.
+      ...(purpose === 'reviewer' && avoidAccounts?.length ? {avoidAccountIds: avoidAccounts} : {}),
+      ...(avoidProfiles?.length ? {avoidProfileIds: avoidProfiles} : {}),
+      capacityWait, ...(lane ? {lane} : {}),
+      unavailableCode: purpose === 'examiner' ? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : 'VERIFY_REVIEWER_UNAVAILABLE',
+      releaseGrant, onSkip,
+    }).catch(error => {
+      // Every seat of the chain was taken out by this run: the failure that took out the last one stands.
+      if (error instanceof Refusal && error.code === 'EXAM_TEAM_SEATS_SKIPPED') throw new Refusal(state.lastCode ?? 'MODULE_EXAM_EXAMINER_UNAVAILABLE', 409);
+      throw error;
+    });
+    const seat: Seat = {provider: reserved.provider, model: reserved.model, accountId: reserved.accountId, profileId: reserved.profileId, grantId: reserved.grantId};
+    let thrown: unknown;
+    try {
+      const secrets = await reservedAccountSecrets(input.accountRoot, seat.accountId, input.accountSecrets);
+      const call = VerifyWorkerCall.parse({
+        role: 'specialist', provider: seat.provider, accountId: seat.accountId, profileId: seat.profileId, model: seat.model,
+        grantId: seat.grantId, intentId, task: redactText(task, secrets).slice(0, 100_000), repo: input.examRoot ?? input.repoPath,
+        writePaths: [] as const,
+      });
+      const worker = seat.provider === 'claude' ? input.worker : input.passiveWorkerFor!(intentId);
+      trackedCalls.count += 1;
+      const output = redactText(await worker.run(call), secrets);
+      // The Claude native worker records the session it ran, bound to this grant: the high-finding review needs it.
+      const completed = seat.provider === 'claude' ? readNativeExamSession(staticPolicy.nativeWorker, call) : null;
+      const sessionId = completed && completed.grantId === seat.grantId && completed.accountId === seat.accountId
+        && completed.profileId === seat.profileId && completed.intentId === intentId && completed.contextId === staticPolicy.contextId
+        ? nonEmptySessionId(completed.sessionId) : null;
+      return {seat, output, sessionId};
+    } catch (error) {
+      thrown = error;
+      const code = error instanceof Refusal ? error.code : '';
+      const item = chain.find(entry => entry.accountId === seat.accountId && entry.model === seat.model);
+      if (item && EXAM_SEAT_WIDE_FAILURES.has(code)) {
+        state.skips.add(examSeatKey(item));
+        state.lastCode = code;
+        onSkip(item, code);
+        if (chain.some(entry => !state.skips.has(examSeatKey(entry)))) { thrown = undefined; continue; }
+      }
+      throw error;
+    } finally {
+      try {
+        await capacity.transition(input.principal, seat.grantId, input.authority, 'released', {processId, state: 'not_started'});
+      } catch (error) {
+        if (!thrown) throw error;
+      }
     }
   }
 }

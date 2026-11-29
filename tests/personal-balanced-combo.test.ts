@@ -176,6 +176,10 @@ test('equilibrado with two Claude accounts on @claude and @reserva creates each 
   assert.deepEqual(await all(snapshot.roles.qa!.regular),['Claude claude-sonnet-5-5 high']);
   assert.deepEqual(await all(snapshot.roles.qa!.emergency),['Max claude-sonnet-5-5 medium']);
   assert.equal(snapshot.maxProgrammersPerContext,4);
+  // The built-in exam team (src/exam-team.ts) gets its specialist profiles, one worker per module by default.
+  assert.deepEqual((await all([...snapshot.roles.specialist!.regular,...snapshot.roles.specialist!.emergency])).sort(),[
+   'Claude claude-sonnet-5-5 high','Claude claude-sonnet-5-5 medium','Codex gpt-6.2-sol medium','Max claude-opus-5-5 medium','Max claude-sonnet-5-5 medium']);
+  assert.equal(snapshot.maxEvaluatorsPerContext,1);
   assert.equal((await f.db.pool.query("SELECT count(*)::int n FROM ac_model_catalog WHERE provider='gemini'")).rows[0].n,0);
   assert.deepEqual(applied.skippedSlots,[{role:'programmer',provider:'gemini',account:'@gemini',reason:'unmapped'}]);
   assert.deepEqual(applied.skippedReserves.map(item=>item.role).sort(),['programmer','qa','reviewer']);

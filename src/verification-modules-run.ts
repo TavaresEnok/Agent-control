@@ -35,7 +35,8 @@ type HighSessionAttestation = (examiner: ExamExecutionIdentity, verifier: ExamEx
   subject: {file: string; line: number; finding: string}) => Promise<boolean>;
 
 async function independentVerifier(exam: ModuleExamResult, id: string, finding: ModuleExamResult['findings'][number],
-  collectorReview: ModuleExamCollectorReview, raw?: ModuleRawFinding, attestHigh?: HighSessionAttestation): Promise<Achado['verifier']> {
+  collectorReview: ModuleExamCollectorReview, raw?: ModuleRawFinding, attestHigh?: HighSessionAttestation,
+  sameProviderConfirmer = false): Promise<Achado['verifier']> {
   const {snapshot, collector} = collectorReview;
   const {module, commit} = collector;
   if (exam.mode !== 'exame' || finding.reviewCommit !== commit || finding.status === 'provavel'
@@ -57,7 +58,8 @@ async function independentVerifier(exam: ModuleExamResult, id: string, finding: 
           severity: finding.severity, evidence: finding.evidence, hypothesis: finding.hypothesis})})) {
       return null;
     }
-  } else if (examiner.provider === verifier.provider || examiner.accountId === verifier.accountId || examiner.profileId === verifier.profileId) {
+  } else if ((examiner.provider === verifier.provider && !sameProviderConfirmer)
+    || examiner.accountId === verifier.accountId || examiner.profileId === verifier.profileId) {
     return null;
   }
   if (finding.examiner && (finding.examiner.profileId !== examiner.profileId || finding.examiner.accountId !== examiner.accountId ||
@@ -450,7 +452,7 @@ export async function runVerificationModule(input: VerificationModuleRunInput): 
           audited.evidence !== origin.evidence || audited.title !== origin.title || audited.severity !== origin.severity) {
           throw new Refusal('MODULE_EXAM_FINDINGS_INVALID', 400);
         }
-        verifier = await independentVerifier(exam!, achadoId, audited, collectorReview, finding, attestHigh);
+        verifier = await independentVerifier(exam!, achadoId, audited, collectorReview, finding, attestHigh, input.sameProviderConfirmer === true);
         status = verifier ? audited.status : 'provavel';
         if (verifier) {
           proof = localizedProof(audited.proof, audited.reason);
@@ -489,7 +491,7 @@ export async function runVerificationModule(input: VerificationModuleRunInput): 
       }
       await resolveInsideRepo(snapshot, judged.file);
       const judgedId = `ACH-${String(achados.length + 1).padStart(3, '0')}`;
-      const verifier = await independentVerifier(exam!, judgedId, judged, collectorReview, undefined, attestHigh);
+      const verifier = await independentVerifier(exam!, judgedId, judged, collectorReview, undefined, attestHigh, input.sameProviderConfirmer === true);
       achados.push(Achado.parse({
         id: judgedId, title: sanitizeText(judged.title), severity: judged.severity,
         status: verifier ? judged.status : 'provavel', verifier,

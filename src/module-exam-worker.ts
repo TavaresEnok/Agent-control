@@ -9,7 +9,7 @@ import type {UsageWindowsObservation} from '../upstream/cezar/packages/contract/
 import {redactSecrets} from '../upstream/cezar/packages/cezar/dist/core/secret-redaction.js';
 import {Refusal} from './contracts.ts';
 import {runnerEffort, type Effort} from './effort.ts';
-import {examLoginNeedsRefresh, providerFailureCode} from './exam-login.ts';
+import {codexExamLoginStale, examLoginNeedsRefresh, providerFailureCode} from './exam-login.ts';
 import {requestModuleExamCodex} from './module-exam-codex.ts';
 import {moduleExamSocket, monitorModuleExamEgress, startModuleExamLoopback, type ModuleExamProvider} from './module-exam-egress.ts';
 import {assertCodexSubscriptionIdentity, readGrokLogin} from './native-worker-security.ts';
@@ -365,6 +365,8 @@ export async function runModuleExamWorker(input: Input) {
     if (abort.signal.aborted) throw new Refusal('MODULE_EXAM_INTERRUPTED');
     if (input.provider === 'codex') {
       const account = await assertCodexSubscriptionIdentity(input.providerSubjectDigest);
+      // The login is the read-only mount, used in memory only: never copied, never renewed here.
+      if (codexExamLoginStale(account.accessToken, Date.now(), input.timeoutMs)) throw new Refusal('EXAM_LOGIN_STALE');
       const response = await requestModuleExamCodex({...input, accountId: account.accountId,
         accessToken: account.accessToken, signal: abort.signal, onUsage: counters => { usageCounters = counters; }});
       if (Buffer.byteLength(response) > maxOutput) throw new Refusal('MODULE_EXAM_RESPONSE_INVALID');

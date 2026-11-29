@@ -796,7 +796,7 @@ export async function runDesignCreate(input: {
   rounds: number;
   referenceNote: string;
   worker: DesignWorker;
-  reserve: () => Promise<{provider: string; accountId: string; profileId: string; model: string; grantId: string}>;
+  reserve: () => Promise<{provider: string; accountId: string; profileId: string; model: string; grantId: string; effort?: 'medium' | 'high'}>;
   release: (seat: {provider: string; accountId: string; profileId: string; model: string; grantId: string}) => Promise<void>;
   intentId: string;
   /** `tokens` é o tokens.json desta rodada, para o exame comparar as telas com os tokens gerados. */
@@ -832,7 +832,7 @@ export async function runDesignCreate(input: {
         repo: input.repository,
         writePaths: [],
         forcedModel: 'claude-opus-5-5',
-        forcedEffort: 'high',
+        forcedEffort: seat.effort === 'medium' ? 'medium' : 'high',
       });
       try {
         output = await input.worker.run(call);

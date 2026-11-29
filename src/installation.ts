@@ -1,6 +1,7 @@
 import {EgressConfig} from './personal-egress.ts';
 import {StorageConfig} from './storage-config.ts';
 import {AccountCaps,AccountRoles} from './account-roles.ts';
+import {ExamTeam} from './exam-team.ts';
 import {constants} from 'node:fs';
 import {open,mkdir,realpath,stat} from 'node:fs/promises';
 import {isAbsolute,join,resolve,sep} from 'node:path';
@@ -62,6 +63,8 @@ export const InstallationObject=z.object({schemaVersion:z.literal(1),mode:z.lite
  egress:EgressConfig.optional(),
  /** Accounts behind the combo aliases @reserva, @claude, @codex and @gemini, and per-account model caps (src/account-roles.ts). */
  accountRoles:AccountRoles.optional(),accountCaps:AccountCaps.optional(),
+ /** Examiner, confirmer and reserves per verification module (src/exam-team.ts). Absent uses the built-in team when accountRoles maps @claude, @codex and @reserva. */
+ examTeam:ExamTeam.optional(),
  dataDirectory:absolute,project:projectDefinition,projects:z.array(projectDefinition).max(99).default([]),
  publishedOrigins:z.array(httpsOrigin()).max(32).optional(),
  contextVault:z.object({directory:absolute,masterFile:absolute}).strict().optional(),
