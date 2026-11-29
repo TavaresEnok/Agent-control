@@ -614,7 +614,7 @@ export class VerificationRoundDriver {
     const runId = outcome.runId ?? (recheck ? String(step.detail.sourceRunId) : null);
     let findings: FindingCounts | undefined;
     if ((outcome.kind === 'done' || outcome.kind === 'partial') && outcome.runId && !recheck) {
-      findings = await this.deps.findingCounts(round, step.module, outcome.runId).catch(() => undefined);
+      findings = await this.deps.findingCounts(round, step.module, outcome.runId).catch(() => undefined /* sem contagem o resumo só omite os números; o resultado do exame já está gravado */);
     }
     const notices: {localId: string; text: string}[] = [];
     const account = step.seatAccount ?? titularAccount(step.module, this.deps.settings);
@@ -775,7 +775,7 @@ export class VerificationRoundDriver {
       await tx(this.deps.pool, async c => insertSteps(c, round.id, 'correcoes', 'correcao', plan.map(item => ({module: item.step.module,
         detail: {sourceRunId: item.step.runId, probableBudget: item.probableBudget, probableHeld: item.probableHeld},
         ...(sendable.includes(item) ? {} : {status: 'done' as const, outcome: 'PROVAVEIS_RETIDOS'})}))));
-      await this.setPhase(round, 'correcoes', {correction_base_commit: await this.deps.head(round).catch(() => null)});
+      await this.setPhase(round, 'correcoes', {correction_base_commit: await this.deps.head(round).catch(() => null /* sem o commit base a reverificação trata os arquivos como desconhecidos e reexamina a segurança */)});
       return;
     }
     if (phase === 'correcoes') {
@@ -793,7 +793,7 @@ export class VerificationRoundDriver {
         await this.deps.pool.query(`UPDATE ac_verification_rounds SET summary=summary || '{"probableAsk":false,"probableHeld":0}'::jsonb WHERE id=$1`, [round.id]);
         return;
       }
-      const changed = round.correctionBaseCommit ? await this.deps.changedFiles(round, round.correctionBaseCommit).catch(() => null) : null;
+      const changed = round.correctionBaseCommit ? await this.deps.changedFiles(round, round.correctionBaseCommit).catch(() => null /* lista nula = desconhecida: affectedModules reexamina QA e segurança, o lado seguro */) : null;
       const corrected = steps.filter(step => concluded(step) > 0);
       const modules = corrected.length ? affectedModules({corrected: corrected.map(step => step.module), changedFiles: changed}) : [];
       if (!modules.length) { await this.enterDesign(round); return; }
@@ -816,13 +816,13 @@ export class VerificationRoundDriver {
       const design = steps.find(step => step.module === 'design');
       if (!design || design.status !== 'done' || !design.runId || open(design) === 0) { await this.finish(round); return; }
       await tx(this.deps.pool, async c => insertSteps(c, round.id, 'correcoes-design', 'correcao', [{module: 'design', detail: {sourceRunId: design.runId}}]));
-      await this.setPhase(round, 'correcoes-design', {design_base_commit: await this.deps.head(round).catch(() => null)});
+      await this.setPhase(round, 'correcoes-design', {design_base_commit: await this.deps.head(round).catch(() => null /* sem o commit base a reverificação final trata os arquivos como desconhecidos e reexamina a segurança */)});
       return;
     }
     if (phase === 'correcoes-design') {
       const correction = steps.find(step => step.module === 'design');
       if (!correction || concluded(correction) === 0) { await this.finish(round); return; }
-      const changed = round.designBaseCommit ? await this.deps.changedFiles(round, round.designBaseCommit).catch(() => null) : null;
+      const changed = round.designBaseCommit ? await this.deps.changedFiles(round, round.designBaseCommit).catch(() => null /* lista nula = desconhecida: finalModules reexamina QA e segurança, o lado seguro */) : null;
       await tx(this.deps.pool, async c => insertSteps(c, round.id, 'reverificacao-final', 'reverificacao',
         finalModules(changed).map(module => ({module, detail: {mode: 'exam', changedFiles: (changed ?? []).slice(0, 200)}}))));
       await this.setPhase(round, 'reverificacao-final');
@@ -902,7 +902,7 @@ export async function roundConversationReply(pool: pg.Pool, input: {projectId: s
   try {
     if (command.action === 'iniciar') {
       const round = await startRound(pool, {projectId: input.projectId, principal: input.principal,
-        baseCommit: await input.head?.().catch(() => null) ?? null});
+        baseCommit: await input.head?.().catch(() => null /* sem o commit base a rodada começa igual; só a reverificação fica mais ampla */) ?? null});
       return `Rodada de verificação ${round.id.slice(0, 8)} iniciada. Eu examino os módulos 1 a 9, no máximo dois por vez e cada um numa conta diferente, `
         + 'mando as correções como pedidos normais (com plano e aprovação), reverifico só o que elas tocaram e deixo o design por último. '
         + 'Para o design, informe a URL de homologação com "retomar rodada com design em <url>" quando eu pedir. Digite "status da rodada" para acompanhar.';
