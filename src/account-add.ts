@@ -341,5 +341,5 @@ export async function repinGeminiAccount(config:Installation,ledger:Ledger,ref:s
  await new AccountHomes(ledger,root,[config.project.repo,...config.projects.map(project=>project.repo)]).inspect(config.project.owner,config.project.id,accountId);
  const pin=await pinGeminiAccount(config.dataDirectory,accountId,resolve(root,accountId));
  await new Capacity(ledger).observeQuota(config.project.owner,accountId,{status:'available',source:'personal://gemini-repin',ttlSeconds:3600});
- return {accountId,binary:pin.binary.path,pinnedAt:pin.pinnedAt};
+ return {accountId,binary:pin.binary.copy,sha256:pin.binary.sha256,pinnedAt:pin.pinnedAt};
 }

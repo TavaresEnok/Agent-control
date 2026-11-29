@@ -11,11 +11,11 @@ import {assertNoNativeTaskSecrets} from './native-execution-redaction.ts';
 import {Refusal} from './contracts.ts';
 import {GitArtifacts} from './git.ts';
 import {pinRetainedArtifact} from './native-work-retention.ts';
-import {addSimpleWorktree,removeSimpleWorktree,sharedSimpleWorktree,worktreeGit} from './simple-worktree.ts';
+import {addSimpleWorktree,removeSimpleWorktree,sharedSimpleWorktree,trustedWorktreeGit,type TrustedWorktree} from './simple-worktree.ts';
 import {claudeLimitFromText} from './quota-exhaustion.ts';
 import {providerFailureCode} from './exam-login.ts';
 import {CLAUDE_NO_AUTO_MEMORY_ENV} from './claude-hardening.ts';
-import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs,readGeminiOutput} from './gemini-cli.ts';
+import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs,geminiLandlockOptions,readGeminiOutput} from './gemini-cli.ts';
 import {basename} from 'node:path';
 
 export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok'|'gemini';model:string;effort:string};
@@ -65,15 +65,17 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  const env=simpleCliEnv(home,scratch,provider);
  const args=simpleCliArgs(job,cwd,task);
  let geminiReply:{out:string;err:string;code:number}|undefined;
- // Gemini runs only the agy binary and on the account configuration the owner pinned, checked again after the run.
- const geminiBin=provider==='gemini'?await assertGeminiPinned(job.dataDirectory,basename(home),home,env.PATH):undefined;
+ // Gemini runs only the pinned copy of agy, on the account configuration the owner pinned, checked again after the run.
+ const geminiBin=provider==='gemini'?await assertGeminiPinned(job.dataDirectory,basename(home),home):undefined;
+ // Gemini roles: writes to HOME, TMPDIR and (programmer) the worktree; reads to those, the working folder and the system files;
+ // execution to the pinned copy and the loader. Other providers' readers: writes to HOME and TMPDIR only.
+ const landlock=geminiBin?await geminiLandlockOptions(geminiBin,writer?[cwd]:[]):[];
+ if(geminiBin&&!writer)landlock.splice(landlock.length-1,0,'--read',cwd);
  const stdout=await new Promise<string>((done,fail)=>{
   const wrapper=fileURLToPath(new URL('../scripts/personal-readonly-cli.py',import.meta.url));
-  // Every role but a Claude, Codex or Grok programmer runs under Landlock: writes only to HOME and TMPDIR, and the Gemini
-  // programmer also to its own worktree.
   const confined=!writer||provider==='gemini';
   const command=geminiBin??provider;
-  const child=execFile(confined?'/usr/bin/python3':command,confined?['-I','-S',wrapper,...(writer?['--write',cwd]:[]),command,...args]:args,{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
+  const child=execFile(confined?'/usr/bin/python3':command,confined?['-I','-S',wrapper,...landlock,command,...args]:args,{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
    // agy reports its own failures in the JSON reply on stdout; it is read below.
    if(provider==='gemini'){geminiReply={out,err,code:error?(typeof error.code==='number'?error.code:1):0};done(out);return;}
    if(error){const limit=claudeLimitFromText([err,out]);fail(new Refusal(limit?.failureCode??providerFailureCode(err)??'EXECUTION_NATIVE_FAILED'));}
@@ -85,7 +87,7 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  let usageCounters=null;
  if(provider==='gemini'){
   const reply=geminiReply!;
-  await assertGeminiPinned(job.dataDirectory,basename(home),home,env.PATH);
+  await assertGeminiPinned(job.dataDirectory,basename(home),home);
   const read=readGeminiOutput(reply.out,reply.err,reply.code,Boolean(input.outputSchema)&&!writer);
   output=read.output;tokens=read.tokensUsed;usageCounters=read.counters;
  }else if(provider==='claude'){
@@ -113,15 +115,16 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  return {output,normalizedTokensUsed:tokens,usageCounters};
 }
 
-export async function finalizeSimpleWork(repo:string,cwd:string,input:Input,secrets:string[]){
- await worktreeGit(cwd,['add','-A','--','.']);
- const tree=(await worktreeGit(cwd,['write-tree'])).trim();
- const changed=(await worktreeGit(cwd,['diff','--name-only','--no-renames','-z',input.base,tree])).split('\0').filter(Boolean);
+export async function finalizeSimpleWork(repo:string,worktree:TrustedWorktree,input:Input,secrets:string[]){
+ const git=(args:string[])=>trustedWorktreeGit(worktree,args);
+ await git(['add','-A','--','.']);
+ const tree=(await git(['write-tree'])).trim();
+ const changed=(await git(['diff','--no-ext-diff','--no-textconv','--name-only','--no-renames','-z',input.base,tree])).split('\0').filter(Boolean);
  if(!changed.length||changed.some(name=>!input.writePaths.some(path=>name===path||name.startsWith(path+'/'))))throw new Refusal('NATIVE_FINALIZER_SCOPE_MISMATCH');
- const commit=(await worktreeGit(cwd,['commit-tree',tree,'-p',input.base,'-m','Agent Control '+input.jobId])).trim();
- const git=new GitArtifacts(repo);
- await git.assertNoNewArtifactSecrets(commit,input.base,secrets);
- const artifact=await git.identity(commit,input.base);
+ const commit=(await git(['commit-tree',tree,'-p',input.base,'-m','Agent Control '+input.jobId])).trim();
+ const artifacts=new GitArtifacts(repo);
+ await artifacts.assertNoNewArtifactSecrets(commit,input.base,secrets);
+ const artifact=await artifacts.identity(commit,input.base);
  if(!['kept','created'].includes(await pinRetainedArtifact(repo,input.jobId,commit,tree)))throw new Refusal('NATIVE_ARTIFACT_IDENTITY_MISMATCH');
  return artifact;
 }
@@ -129,7 +132,7 @@ export async function finalizeSimpleWork(repo:string,cwd:string,input:Input,secr
 export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
  const input=NativeExecutionRequest.parse(job.input);
  const dir=join(root,'output'),work=join(root,'work'),scratch=join(root,'cli-tmp');
- let release:(()=>Promise<unknown>)|undefined;
+ let release:(()=>Promise<unknown>)|undefined,worktree:TrustedWorktree|undefined;
  let result:ReturnType<typeof Result.parse>={schemaVersion:1,jobId:input.jobId,output:'',exitCode:1,failureCode:'EXECUTION_NATIVE_FAILED',nativeSessionId:null,normalizedTokensUsed:null,usageWindows:null};
  try{
   await mkdir(scratch,{mode:0o700});
@@ -137,7 +140,7 @@ export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
   assertNoNativeTaskSecrets(input.task,secrets);
   let cwd=work;
   if(input.role==='programmer'){
-   await addSimpleWorktree(job.repo,input.base,work);
+   worktree=await addSimpleWorktree(job.repo,input.base,work);
    release=()=>removeSimpleWorktree(job.repo,work);
   }else{
    const shared=await sharedSimpleWorktree(job.dataDirectory,job.repo,input.base);
@@ -150,7 +153,7 @@ export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
   assertNoNativeTaskSecrets(task,secrets);
   const response=await invoke(job,cwd,task,scratch);
   if(input.role==='programmer'){
-   const artifact=await finalizeSimpleWork(job.repo,cwd,input,secrets);
+   const artifact=await finalizeSimpleWork(job.repo,worktree!,input,secrets);
    await writeFile(join(dir,'artifact.json'),JSON.stringify(artifact),{flag:'wx',mode:0o600});
   }
   result=Result.parse({...result,...response,output:redactSecrets(response.output,secrets),exitCode:0,failureCode:null});

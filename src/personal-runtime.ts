@@ -1,4 +1,5 @@
 import {PersonalExecutionSupervisor,hostLaunchDigests} from './personal-execution-supervisor.ts';
+import {verifyGeminiPinnedCopy} from './gemini-cli.ts';
 import {refreshPersonalTemplates} from './personal-policies.ts';
 import {personalEgressEnabled} from './personal-egress.ts';
 import {nativePlanningExecutorDigest} from './native-planning-contract.ts';
@@ -143,6 +144,9 @@ export async function composePersonalExecutionSupervisors(
  for(const provider of ['codex','claude','grok','gemini'] as const){
   const accountSubjects=subjects(provider);
   if(!accountSubjects.length)continue;
+  // The pinned agy copy is hashed once here, not on every run; a copy that changed is removed and its account refuses to run.
+  if(provider==='gemini')for(const account of accountSubjects)
+   await verifyGeminiPinnedCopy(config.dataDirectory,account.accountId).catch(()=>{console.error('GEMINI_CLI_CHANGED '+account.accountId+': rode npm run gateway -- gemini-repin <instalação> '+account.accountId);});
   executions.push(new PersonalExecutionSupervisor(ledger,{id:boot.execution.id+'-'+provider,workerImage:boot.execution.workerImage,toolsImage:boot.execution.toolsImage,
    hostRoot:boot.execution.hostRoot,accountRoot:boot.execution.accountRoot,protectedRepositories,signingKeyPem:executionPem,dataDirectory:config.dataDirectory,simple:simpleIsolation(config),
    providerNetworkId:boot.execution.providerNetworkId,provider,workerEnv:boot.execution.workerEnv,toolsEnv:boot.execution.toolsEnv,accountSubjects,disabledMeasurementProjects,personalEgress}));

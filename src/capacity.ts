@@ -393,10 +393,14 @@ export class Capacity {
       // Reviewer and judge may share the writer's provider and account: independence is a fresh session (assertFreshReviewLaunch).
       const teamOnly = new Set(policy.teamOnlyProfiles ?? []);
       // agy keeps conversations and user configuration in the account home, which its programmer can write: an evaluator never
-      // runs on a Gemini account that held a Gemini programmer grant in this context (a hard filter, not a preference).
+      // runs on a Gemini account that held a Gemini programmer grant in the same intent tree (the request's intent, its parent
+      // and the parent's other children). A hard filter, not a preference.
       const geminiWriters = ['reviewer','qa','judge'].includes(request.role) ? new Set((await c.query<{account_id:string}>(
-        `SELECT DISTINCT g.account_id FROM ac_capacity_grants g JOIN ac_accounts a ON a.id=g.account_id
-         WHERE g.context_id=$1 AND g.role='programmer' AND a.provider='gemini'`,[request.contextId])).rows.map(row=>String(row.account_id))) : new Set<string>();
+        `WITH r AS (SELECT coalesce(parent_intent_id,id) root FROM ac_intents WHERE id=$1 AND context_id=$2),
+          tree AS (SELECT i.id FROM ac_intents i,r WHERE i.context_id=$2 AND (i.id=r.root OR i.parent_intent_id=r.root))
+         SELECT DISTINCT g.account_id FROM ac_capacity_grants g JOIN ac_accounts a ON a.id=g.account_id
+         WHERE g.context_id=$2 AND g.intent_id IN (SELECT id FROM tree) AND g.role='programmer' AND a.provider='gemini'`,
+        [request.intentId,request.contextId])).rows.map(row=>String(row.account_id))) : new Set<string>();
       const matchesRequest = (row: LoadedProfile) => !(request.provider&&row.provider!==request.provider)
         && !(row.provider==='gemini' && row.accountId!==null && geminiWriters.has(row.accountId))
         && (!teamOnly.has(row.profileId) || request.requiredProfileId === row.profileId)

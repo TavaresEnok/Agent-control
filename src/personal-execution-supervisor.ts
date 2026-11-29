@@ -57,7 +57,7 @@ async function directWorkerPid(root:string){
 export const GEMINI_ACCOUNT_BLOCKING=new Set(['PROVIDER_AUTH_FAILED','GEMINI_ACCOUNT_CONFIG_PRESENT','GEMINI_CLI_CHANGED','GEMINI_CLI_MISSING']);
 /** A Gemini host job that hit its limit marks the account exhausted until the reset; one refused for its login, binary or
  * configuration marks it `auth_required` for a day (the quota renewal leaves that alone), so the reserve chain moves on until
- * the owner logs in again or runs gemini-repin. */
+ * the owner runs gemini-repin (or the mark expires). */
 export async function noteGeminiHostFailure(c:{query:(sql:string,values:unknown[])=>Promise<unknown>},accountId:string,failureCode:string|null){
  if(failureCode==='PROVIDER_USAGE_LIMIT')await c.query("UPDATE ac_accounts SET exhausted_until=clock_timestamp()+interval '1 hour' WHERE id=$1 AND (exhausted_until IS NULL OR exhausted_until<clock_timestamp()+interval '1 hour')",[accountId]);
  else if(failureCode&&GEMINI_ACCOUNT_BLOCKING.has(failureCode))await c.query(`INSERT INTO ac_quota_observations(account_id,status,source,observed_at,expires_at)

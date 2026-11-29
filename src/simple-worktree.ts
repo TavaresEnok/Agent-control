@@ -1,24 +1,45 @@
 import {execFile,spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
-import {chmod,copyFile,link,lstat,mkdir,open,readdir,readlink,realpath,rmdir,symlink} from 'node:fs/promises';
-import {basename,join} from 'node:path';
+import {chmod,copyFile,link,lstat,mkdir,open,readdir,readFile,readlink,realpath,rmdir,symlink} from 'node:fs/promises';
+import {basename,dirname,join,resolve} from 'node:path';
+import {Refusal} from './contracts.ts';
 import {promisify} from 'node:util';
 import {isScannerSuppressionName,stripScannerSuppressions} from './git-archive-snapshot.ts';
 import {withInstallationImageLock} from './personal-image-lock.ts';
 
 const exec=promisify(execFile);
+const GIT_ENV={PATH:'/usr/bin:/bin',LC_ALL:'C',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',
+ GIT_AUTHOR_NAME:'Agent Control',GIT_AUTHOR_EMAIL:'agent-control@localhost',GIT_COMMITTER_NAME:'Agent Control',GIT_COMMITTER_EMAIL:'agent-control@localhost'};
 export async function worktreeGit(repository:string,args:string[]){
- const {stdout}=await exec('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',repository,...args],{
-  env:{PATH:'/usr/bin:/bin',LC_ALL:'C',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0',
-   GIT_AUTHOR_NAME:'Agent Control',GIT_AUTHOR_EMAIL:'agent-control@localhost',GIT_COMMITTER_NAME:'Agent Control',GIT_COMMITTER_EMAIL:'agent-control@localhost'},
-  timeout:600000,maxBuffer:16*1024*1024});
+ const {stdout}=await exec('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',repository,...args],{env:GIT_ENV,timeout:600000,maxBuffer:16*1024*1024});
  return stdout;
 }
 
-export async function addSimpleWorktree(repo:string,commit:string,path:string){
+/** A programmer worktree as `git worktree add` made it, before any agent ran: its `.git` file and the administrative folder that
+ * file names, under the main repository's `.git/worktrees/`. */
+export type TrustedWorktree={path:string;gitFile:string;gitDir:string};
+
+export async function addSimpleWorktree(repo:string,commit:string,path:string):Promise<TrustedWorktree>{
  if(!/^[a-f0-9]{40}$/.test(commit))throw Error('VERIFY_COMMIT_INVALID');
  await worktreeGit(repo,['worktree','add','--quiet','--detach','--',path,commit]);
+ const gitFile=await readFile(join(path,'.git'),'utf8');
+ const named=/^gitdir: (\/[^\n]+)\n?$/.exec(gitFile)?.[1];
+ const common=await realpath(resolve(repo,(await worktreeGit(repo,['rev-parse','--git-common-dir'])).trim()));
+ const gitDir=named?await realpath(named):'';
+ if(!gitDir||dirname(gitDir)!==join(common,'worktrees'))throw new Refusal('SIMPLE_WORKTREE_GIT_TAMPERED');
+ return {path,gitFile,gitDir};
+}
+
+/** Git on a worktree an agent could write: the administrative folder comes from the record made at creation, never from the
+ * worktree's `.git`, which must still be the same regular file (else SIMPLE_WORKTREE_GIT_TAMPERED). No global or system config,
+ * hooks or fsmonitor; a filter or diff driver named by the worktree's `.gitattributes` runs only if the trusted config defines it. */
+export async function trustedWorktreeGit(worktree:TrustedWorktree,args:string[]){
+ const info=await lstat(join(worktree.path,'.git')).catch(()=>undefined);
+ if(!info?.isFile()||info.nlink!==1||await readFile(join(worktree.path,'.git'),'utf8')!==worktree.gitFile)throw new Refusal('SIMPLE_WORKTREE_GIT_TAMPERED');
+ const {stdout}=await exec('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.bare=false',
+  '--git-dir',worktree.gitDir,'--work-tree',worktree.path,...args],{cwd:worktree.path,env:{...GIT_ENV,GIT_ATTR_NOSYSTEM:'1'},timeout:600000,maxBuffer:16*1024*1024});
+ return stdout;
 }
 
 export const removeSimpleWorktree=(repo:string,path:string)=>worktreeGit(repo,['worktree','remove','--force','--',path]);

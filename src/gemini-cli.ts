@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
-import {createReadStream} from 'node:fs';
-import {lstat,mkdir,readdir,readFile,realpath,rename,stat,writeFile} from 'node:fs/promises';
+import {constants,createReadStream} from 'node:fs';
+import {chmod,copyFile,lstat,mkdir,readdir,readFile,readlink,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {z} from 'zod';
 import {Refusal} from './contracts.ts';
@@ -116,28 +116,58 @@ export function geminiAccessExpiresAt(raw:unknown):number|null{
 }
 
 /** User-level agy configuration that would steer every later run of the account: rules files, hooks, MCP servers, plugins,
- * skills, extensions, custom agents and memory. Paths are relative to the account home. Present means a non-empty file (an MCP
- * file only when it names a server) or a non-empty folder; any symlink on these paths is present too. */
+ * skills, extensions and custom agents. Paths are relative to the account home. Present means a non-empty file (an MCP file only
+ * when it names a server) or a non-empty folder. */
 export const GEMINI_CONFIG_FILES=['.gemini/GEMINI.md','.gemini/AGENTS.md','.gemini/config/GEMINI.md','.gemini/config/AGENTS.md',
  '.gemini/hooks.json','.gemini/config/hooks.json','.gemini/antigravity-cli/hooks.json','.gemini/mcp_config.json','.gemini/config/mcp_config.json',
  '.gemini/config/skills.json','.gemini/config/rules.json','.gemini/config/plugins.json','.gemini/config/agents.json'] as const;
 export const GEMINI_CONFIG_DIRS=['.agents','.gemini/skills','.gemini/plugins','.gemini/extensions','.gemini/agents','.gemini/rules',
  '.gemini/config/skills','.gemini/config/plugins','.gemini/config/rules','.gemini/config/agents','.gemini/config/extensions',
  '.gemini/antigravity-cli/plugins','.gemini/antigravity-cli/skills'] as const;
-/** Also fingerprinted (not refused when present): the CLI's own settings files and its bundled skills and plugins. */
-const GEMINI_FINGERPRINTED=['.gemini/antigravity-cli/settings.json','.gemini/settings.json','.gemini/config/config.json','.gemini/antigravity-cli/builtin'] as const;
+/** The trees the fingerprint covers, whole. */
+export const GEMINI_FINGERPRINT_ROOTS=['.gemini','.config/antigravity','.agents'] as const;
+/** What agy itself rewrites or adds while it runs, left out of the fingerprint: the login and its scope, conversation state,
+ * caches, logs, the updater, per-workspace project records and crash reports. Names checked against the owner's adopted login
+ * folder (file names only). `settings.json` is left out of the hash but read for its security keys (geminiSettingsRisks). */
+export const GEMINI_VOLATILE=['.gemini/antigravity-cli/antigravity-oauth-token','.gemini/antigravity-cli/jetski_state.pbtxt',
+ '.gemini/antigravity-cli/settings.json','.gemini/antigravity-cli/installation_id','.gemini/antigravity-cli/last_check.timestamp',
+ '.gemini/antigravity-cli/conversation_summaries.db','.gemini/antigravity-cli/implicit/','.gemini/antigravity-cli/cache/',
+ '.gemini/antigravity-cli/updater/','.gemini/antigravity-cli/log/','.gemini/antigravity-cli/conversations/','.gemini/antigravity-cli/brain/',
+ '.gemini/antigravity-cli/crashes/','.gemini/config/projects/','.config/antigravity/credential-user-scope'] as const;
+/** agy's own pointer to its current log, the only link allowed in the trees. */
+const GEMINI_LOG_LINK='.gemini/antigravity-cli/cli.log';
+const volatile=(relative:string)=>GEMINI_VOLATILE.some(entry=>entry.endsWith('/')?relative===entry.slice(0,-1)||relative.startsWith(entry):relative===entry);
 
-async function treeEntries(root:string,relative:string,out:string[],depth=0):Promise<boolean>{
- const path=join(root,relative);
- const info=await lstat(path).catch(()=>undefined);
- if(!info)return false;
- if(info.isSymbolicLink()){out.push(relative+'\0link');return true;}
- if(info.isFile()){out.push(relative+'\0file\0'+createHash('sha256').update(await readFile(path)).digest('hex'));return info.size>0;}
- if(!info.isDirectory()||depth>8){out.push(relative+'\0other');return true;}
+/** Keys of agy's saved settings that would loosen a run: allow rules, trusted folders, access outside the workspace, the terminal
+ * sandbox off, MCP servers, hooks, plugins, a status line command, custom model endpoints. Unreadable JSON is a risk too. */
+export function geminiSettingsRisks(text:string):string[]{
+ if(!text.trim())return [];
+ let value:Record<string,unknown>;
+ try{value=JSON.parse(text) as Record<string,unknown>;if(!value||typeof value!=='object'||Array.isArray(value))return ['settings.json'];}catch{return ['settings.json'];}
+ const nonEmpty=(item:unknown)=>Array.isArray(item)?item.length>0:Boolean(item)&&typeof item==='object'?Object.keys(item as object).length>0:item!==undefined&&item!==null&&item!=='';
+ const risks:string[]=[];
+ const permissions=value.permissions as Record<string,unknown>|undefined;
+ if(permissions&&typeof permissions==='object'&&nonEmpty(permissions.allow))risks.push('permissions.allow');
+ if(nonEmpty(value.trustedWorkspaces))risks.push('trustedWorkspaces');
+ if(value.allowNonWorkspaceAccess===true)risks.push('allowNonWorkspaceAccess');
+ if(value.enableTerminalSandbox===false)risks.push('enableTerminalSandbox');
+ for(const key of ['mcpServers','hooks','enabledPlugins','statusLine','customModels','customModelsConfig'])if(nonEmpty(value[key]))risks.push(key);
+ return risks;
+}
+
+async function walk(home:string,relative:string,out:string[],links:string[],depth=0){
+ if(volatile(relative))return;
+ const path=join(home,relative),info=await lstat(path).catch(()=>undefined);
+ if(!info)return;
+ if(info.isSymbolicLink()){
+  if(relative===GEMINI_LOG_LINK&&/^log\/[A-Za-z0-9._-]+$/.test(await readlink(path)))return;
+  links.push(relative);out.push(relative+'\0link');return;
+ }
+ if(info.isFile()){out.push(relative+'\0file\0'+(info.mode&0o777).toString(8)+'\0'+createHash('sha256').update(await readFile(path)).digest('hex'));return;}
+ if(!info.isDirectory()||depth>12){links.push(relative);out.push(relative+'\0other');return;}
  const names=(await readdir(path)).sort();
- out.push(relative+'\0dir\0'+names.length);
- for(const name of names)await treeEntries(root,join(relative,name),out,depth+1);
- return names.length>0;
+ out.push(relative+'\0dir');
+ for(const name of names)await walk(home,join(relative,name),out,links,depth+1);
 }
 function mcpNamesServer(text:string){
  if(!text.trim())return false;
@@ -148,73 +178,121 @@ function mcpNamesServer(text:string){
   return !(value&&typeof value==='object'&&Object.keys(value).every(key=>key==='mcpServers')&&empty);
  }catch{return true;}
 }
-/** What the account home holds of user-level agy configuration: the paths that are present (see GEMINI_CONFIG_FILES) and one
- * digest over every watched path, so a run can refuse a home that changed since the owner pinned it. Contents are hashed, never
- * returned. */
+/** What the account home holds of agy configuration: the paths that are present (known config names, any link other than
+ * agy's log pointer, risky saved settings) and one digest over the whole `.gemini/`, `.config/antigravity/` and `.agents/` trees
+ * minus GEMINI_VOLATILE, so any new or changed file there is a change. Every folder on the way is lstat'ed. Contents are hashed,
+ * never returned. */
 export async function geminiConfigState(home:string):Promise<{present:string[];digest:string}>{
- const entries:string[]=[],present:string[]=[];
+ const entries:string[]=[],links:string[]=[],present:string[]=[];
+ for(const root of GEMINI_FINGERPRINT_ROOTS){
+  // A link or a file standing in for a folder on the way to a root is itself a change.
+  const parts=root.split('/');
+  let ok=true;
+  for(let index=1;index<parts.length;index++){
+   const step=await lstat(join(home,...parts.slice(0,index))).catch(()=>undefined);
+   if(step&&(!step.isDirectory()||step.isSymbolicLink())){links.push(parts.slice(0,index).join('/'));ok=false;break;}
+  }
+  if(ok)await walk(home,root,entries,links);
+ }
  for(const relative of GEMINI_CONFIG_FILES){
-  const before=entries.length;
-  if(!await treeEntries(home,relative,entries))continue;
-  const kind=entries[before]!.split('\0')[1];
-  if(kind!=='file'||!relative.endsWith('mcp_config.json')||mcpNamesServer(await readFile(join(home,relative),'utf8')))present.push(relative);
+  const info=await lstat(join(home,relative)).catch(()=>undefined);
+  if(!info||(info.isFile()&&!info.size))continue;
+  if(!info.isFile()||!relative.endsWith('mcp_config.json')||mcpNamesServer(await readFile(join(home,relative),'utf8')))present.push(relative);
  }
  for(const relative of GEMINI_CONFIG_DIRS){
-  const before=entries.length;
-  if(await treeEntries(home,relative,entries)||entries.slice(before).some(entry=>entry.endsWith('\0link')))present.push(relative);
+  const info=await lstat(join(home,relative)).catch(()=>undefined);
+  if(info&&(!info.isDirectory()||(await readdir(join(home,relative))).length))present.push(relative);
  }
- for(const relative of GEMINI_FINGERPRINTED){
-  const before=entries.length;
-  await treeEntries(home,relative,entries);
-  if(entries.slice(before).some(entry=>entry.endsWith('\0link')||entry.endsWith('\0other')))present.push(relative);
+ for(const relative of ['.gemini/antigravity-cli/settings.json','.gemini/settings.json']){
+  const info=await lstat(join(home,relative)).catch(()=>undefined);
+  if(!info)continue;
+  if(!info.isFile()){present.push(relative);continue;}
+  present.push(...geminiSettingsRisks(await readFile(join(home,relative),'utf8')).map(key=>relative+':'+key));
  }
- return {present,digest:createHash('sha256').update(entries.join('\n')).digest('hex')};
+ present.push(...links.filter(link=>!present.includes(link)));
+ return {present:[...new Set(present)],digest:createHash('sha256').update(entries.join('\n')).digest('hex')};
 }
 
-/** The `agy` the product runs: the first executable on PATH, resolved to its real file, and the sha256 of that file. */
-export async function geminiBinaryDigest(path=process.env.PATH??''){
+/** The first executable `agy` on PATH, resolved to its real file. */
+export async function geminiSourceBinary(path=process.env.PATH??''){
  for(const dir of path.split(':').filter(item=>item.startsWith('/'))){
   const candidate=join(dir,GEMINI_BIN);
   const info=await stat(candidate).catch(()=>undefined);
-  if(!info?.isFile()||!(info.mode&0o111))continue;
-  const real=await realpath(candidate);
-  const hash=createHash('sha256');
-  for await(const chunk of createReadStream(real))hash.update(chunk as Buffer);
-  return {path:real,sha256:hash.digest('hex')};
+  if(info?.isFile()&&info.mode&0o111)return realpath(candidate);
  }
  throw new Refusal('GEMINI_CLI_MISSING');
 }
+async function sha256File(path:string){
+ const hash=createHash('sha256');
+ for await(const chunk of createReadStream(path))hash.update(chunk as Buffer);
+ return hash.digest('hex');
+}
 
-/** What the owner accepted for one Gemini account: the agy binary and the account's configuration fingerprint. Kept outside the
- * account home (`<dataDirectory>/gemini-pins/<account>.json`, 0600), where no agy run can write. */
-const Pin=z.object({schemaVersion:z.literal(1),accountId:z.uuid(),binary:z.object({path:z.string().min(1),sha256:z.string().regex(/^[a-f0-9]{64}$/)}).strict(),
- configDigest:z.string().regex(/^[a-f0-9]{64}$/),pinnedAt:z.string()}).strict();
+/** What the owner accepted for one Gemini account: a private copy of the agy binary (`<dataDirectory>/gemini-bin/<sha256>`,
+ * folder 0700, file 0500, the one that runs, so a later self-update of the owner's agy changes nothing) and the account's
+ * configuration fingerprint. Both live outside the account home, where no agy run can write. */
+const Pin=z.object({schemaVersion:z.literal(2),accountId:z.uuid(),binary:z.object({source:z.string().min(1),copy:z.string().min(1),
+ sha256:z.string().regex(/^[a-f0-9]{64}$/),size:z.number().int().positive()}).strict(),configDigest:z.string().regex(/^[a-f0-9]{64}$/),pinnedAt:z.string()}).strict();
 export type GeminiPin=z.infer<typeof Pin>;
 export const geminiPinPath=(dataDirectory:string,accountId:string)=>join(dataDirectory,'gemini-pins',z.uuid().parse(accountId)+'.json');
+const readPin=async(dataDirectory:string,accountId:string)=>{
+ try{const pin=Pin.parse(JSON.parse(await readFile(geminiPinPath(dataDirectory,accountId),'utf8')));if(pin.accountId===accountId)return pin;}catch{/* below */}
+ throw new Refusal('GEMINI_CLI_CHANGED');
+};
 
-/** Records the pin once the login is in the account home. Refuses a home that already holds user-level configuration. */
+/** Records the pin once the login is in the account home: copies the agy found on PATH and fingerprints the configuration.
+ * Refuses a home that already holds user-level configuration. `gemini-repin` calls it again (a new copy when agy changed). */
 export async function pinGeminiAccount(dataDirectory:string,accountId:string,home:string,path=process.env.PATH){
  const config=await geminiConfigState(home);
  if(config.present.length)throw new Refusal('GEMINI_ACCOUNT_CONFIG_PRESENT');
- const binary=await geminiBinaryDigest(path);
- const pin:GeminiPin={schemaVersion:1,accountId,binary,configDigest:config.digest,pinnedAt:new Date().toISOString()};
+ const source=await geminiSourceBinary(path);
+ const binDir=join(dataDirectory,'gemini-bin');
+ await mkdir(binDir,{recursive:true,mode:0o700});await chmod(binDir,0o700);
+ const pending=join(binDir,'.copy-'+process.pid+'-'+Date.now());
+ await copyFile(source,pending,constants.COPYFILE_EXCL);
+ let sha256:string;
+ try{sha256=await sha256File(pending);await chmod(pending,0o500);}catch(error){await rm(pending,{force:true});throw error;}
+ const copy=join(binDir,sha256);
+ if(await lstat(copy).then(info=>info.isFile()&&(info.mode&0o777)===0o500,()=>false)&&await sha256File(copy)===sha256)await rm(pending,{force:true});
+ else{await rm(copy,{force:true});await rename(pending,copy);}
+ const size=(await stat(copy)).size;
+ const pin:GeminiPin={schemaVersion:2,accountId,binary:{source,copy,sha256,size},configDigest:config.digest,pinnedAt:new Date().toISOString()};
  await mkdir(join(dataDirectory,'gemini-pins'),{recursive:true,mode:0o700});
- const file=geminiPinPath(dataDirectory,accountId),pending=file+'.pending';
- await writeFile(pending,JSON.stringify(pin),{mode:0o600});
- await rename(pending,file);
+ const file=geminiPinPath(dataDirectory,accountId),pinPending=file+'.pending';
+ await writeFile(pinPending,JSON.stringify(pin),{mode:0o600});
+ await rename(pinPending,file);
  return pin;
 }
 
-/** Before and after every run: the same agy binary and the same account configuration the owner pinned, and no user-level
- * configuration. GEMINI_CLI_CHANGED for another binary (an update) or no pin, GEMINI_ACCOUNT_CONFIG_PRESENT otherwise.
- * Returns the binary's real path, which is what runs. */
-export async function assertGeminiPinned(dataDirectory:string,accountId:string,home:string,path=process.env.PATH){
- let pin:GeminiPin;
- try{pin=Pin.parse(JSON.parse(await readFile(geminiPinPath(dataDirectory,accountId),'utf8')));}catch{throw new Refusal('GEMINI_CLI_CHANGED');}
- if(pin.accountId!==accountId)throw new Refusal('GEMINI_CLI_CHANGED');
- const binary=await geminiBinaryDigest(path);
- if(binary.path!==pin.binary.path||binary.sha256!==pin.binary.sha256)throw new Refusal('GEMINI_CLI_CHANGED');
+/** At supervisor start: the pinned copy still hashes to its name. A copy that does not is removed, so every run of the account
+ * refuses with GEMINI_CLI_CHANGED until gemini-repin. */
+export async function verifyGeminiPinnedCopy(dataDirectory:string,accountId:string){
+ const pin=await readPin(dataDirectory,accountId);
+ if(await sha256File(pin.binary.copy).catch(()=>'')!==pin.binary.sha256){await rm(pin.binary.copy,{force:true});throw new Refusal('GEMINI_CLI_CHANGED');}
+ return pin.binary.copy;
+}
+
+/** Before and after every run: the pinned copy is in place (private regular file, its size; its hash is checked at pin time and at
+ * supervisor start) and the account configuration matches the fingerprint with nothing present. Returns the copy, which is what
+ * runs. GEMINI_CLI_CHANGED for a missing pin or copy, GEMINI_ACCOUNT_CONFIG_PRESENT otherwise. */
+export async function assertGeminiPinned(dataDirectory:string,accountId:string,home:string){
+ const pin=await readPin(dataDirectory,accountId);
+ const info=await lstat(pin.binary.copy).catch(()=>undefined);
+ if(!info?.isFile()||info.nlink!==1||(info.mode&0o777)!==0o500||info.uid!==process.geteuid?.()||info.size!==pin.binary.size||
+  pin.binary.copy!==join(dataDirectory,'gemini-bin',pin.binary.sha256))throw new Refusal('GEMINI_CLI_CHANGED');
  const config=await geminiConfigState(home);
  if(config.present.length||config.digest!==pin.configDigest)throw new Refusal('GEMINI_ACCOUNT_CONFIG_PRESENT');
- return binary.path;
+ return pin.binary.copy;
+}
+
+/** What a Gemini run may read besides its HOME, TMPDIR and working folder: the system files a dynamically linked Go program needs
+ * to start, resolve names and check TLS. No other account home, no installation data, no user files. */
+export const GEMINI_READ_PATHS=['/usr','/lib','/lib64','/etc/ssl','/etc/ca-certificates','/etc/pki','/etc/resolv.conf','/etc/hosts',
+ '/etc/nsswitch.conf','/etc/host.conf','/etc/gai.conf','/etc/passwd','/etc/group','/etc/ld.so.cache','/etc/localtime',
+ '/dev/null','/dev/urandom','/dev/random'] as const;
+/** Wrapper options for a Gemini run: reads limited to GEMINI_READ_PATHS and the job's folders, execution to the pinned copy and the
+ * ELF loader. agy then cannot start a shell, git, rg or any other program. */
+export async function geminiLandlockOptions(copy:string,writable:readonly string[]){
+ const loader=await realpath('/lib64/ld-linux-x86-64.so.2').catch(()=>realpath('/lib/ld-linux-aarch64.so.1'));
+ return [...writable.flatMap(dir=>['--write',dir]),...GEMINI_READ_PATHS.flatMap(path=>['--read',path]),'--exec',copy,'--exec',loader,'--proc-self','--'];
 }

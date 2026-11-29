@@ -32,16 +32,17 @@ async function assertNoLinks(base:string,relative:string,depth=0):Promise<void>{
  if(depth>12)throw new Refusal('ACCOUNT_ADOPT_SOURCE_UNSAFE');
  for(const name of await readdir(path))await assertNoLinks(base,join(relative,name),depth+1);
 }
-/** True when a live process has `path` (or anything under it) as its cwd, root or an open file, or as its HOME. */
+/** True when a live process has `path` (or anything under it) as its cwd, root, executable or an open file, or as its HOME. */
 export async function folderInUse(path:string){
  const under=(target:string)=>target===path||target.startsWith(path+sep);
  for(const pid of await readdir('/proc').catch(()=>[] as string[])){
   if(!/^[1-9][0-9]*$/.test(pid)||Number(pid)===process.pid)continue;
   try{
-   const targets=await Promise.all(['cwd','root'].map(link=>readlink(join('/proc',pid,link)).catch(()=>'')));
+   const targets=await Promise.all(['cwd','root','exe'].map(link=>readlink(join('/proc',pid,link)).catch(()=>'')));
    for(const fd of await readdir(join('/proc',pid,'fd')).catch(()=>[] as string[]))targets.push(await readlink(join('/proc',pid,'fd',fd)).catch(()=>''));
    const home=(await readFile(join('/proc',pid,'environ'),'utf8').catch(()=>'')).split('\0').find(item=>item.startsWith('HOME='))?.slice(5);
-   if(targets.some(under)||(home&&under(resolve(home))))return true;
+   const realHome=home?await realpath(resolve(home)).catch(()=>resolve(home)):undefined;
+   if(targets.some(under)||(home&&(under(resolve(home))||under(realHome!))))return true;
   }catch{/* the process ended */}
  }
  return false;
