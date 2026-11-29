@@ -45,6 +45,9 @@ export const CapacityPolicy = z.object({ schemaVersion: z.literal(1),
   }).strict().optional(),
   /** True only when the combo named a model QA profile. Absent means script QA only. */
   qaModel: z.boolean().optional(),
+  /** Specialist profiles added only for the exam team (src/exam-team.ts): funded only when a request names them in
+   * requiredProfileId, so paths without a team (personal:verify --url, the generic chain) never pick them. */
+  teamOnlyProfiles: z.array(Id).max(20).optional(),
 }).strict().superRefine((p, ctx) => {
   for (const [role, chain] of Object.entries(p.roles)) if (chain) {
     const ids = [...chain.regular,...chain.emergency];
@@ -388,7 +391,9 @@ export class Capacity {
       // Inside the transaction that holds the global capacity row: never the bounded re-measure (the launchers run it outside).
       if(personal)await assertDiskSpaceForLaunch(this.ledger.launchVolumes??['/'],undefined,launchDataDirectory(this.ledger),{remeasure:false});
       // Reviewer and judge may share the writer's provider and account: independence is a fresh session (assertFreshReviewLaunch).
+      const teamOnly = new Set(policy.teamOnlyProfiles ?? []);
       const matchesRequest = (row: LoadedProfile) => !(request.provider&&row.provider!==request.provider)
+        && (!teamOnly.has(row.profileId) || request.requiredProfileId === row.profileId)
         && (!request.requiredProfileId || request.requiredProfileId === row.profileId)
         && !request.avoidProfiles?.includes(row.profileId)
         && (!request.allowedAccounts || (row.accountId !== null && request.allowedAccounts.includes(row.accountId)));

@@ -508,6 +508,8 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   const teamAccounts=(await c.query(`SELECT a.id::text AS id,a.label,a.provider,a.enabled FROM ac_accounts a JOIN ac_account_access x ON x.account_id=a.id
    WHERE x.project_id=$1 AND a.owner_id=$2 ORDER BY a.id`,[projectId,owner])).rows.map(row=>({id:String(row.id),label:String(row.label),provider:String(row.provider),enabled:row.enabled===true}));
   const teamSeats=examTeamSeats(settings,teamAccounts);
+  // Profiles added only for the team stay team-only (CapacityPolicy.teamOnlyProfiles): the generic specialist paths never pick them.
+  const teamOnly=new Set((prev?.teamOnlyProfiles??[]).filter(id=>[...(roles.specialist?.regular??[]),...(roles.specialist?.emergency??[])].includes(id)));
   if(teamSeats.length){
    const specialist={regular:[...(roles.specialist?.regular??[])],emergency:[...(roles.specialist?.emergency??[])]};
    const inChain=new Set([...specialist.regular,...specialist.emergency]);
@@ -519,6 +521,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
     const [id]=await take('specialist',item.accountId,item,1);
     // A policy without a specialist chain starts one: Capacity needs at least one regular profile.
     (specialist.regular.length?specialist.emergency:specialist.regular).push(id!);
+    teamOnly.add(id!);
     chainRows.push({id,account_id:item.accountId,model:item.model,effort:item.effort});
    }
    if(specialist.regular.length)roles.specialist=specialist;
@@ -532,7 +535,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   if(lastResort.length)programmerTiers.lastResort=lastResort;
   const policy=CapacityPolicy.parse({
    schemaVersion:1,maxProgrammersPerContext:programmerCount,maxEvaluatorsPerContext:prev?.maxEvaluatorsPerContext??(teamSeats.length?1:2),roles,
-   combo:combo.name,programmerTiers,qaModel:Boolean(combo.roles.qa),
+   combo:combo.name,programmerTiers,qaModel:Boolean(combo.roles.qa),...(teamOnly.size?{teamOnlyProfiles:[...teamOnly]}:{}),
   });
   const revision=await capacity.publish(owner,projectId,expected,policy);
   const contexts=(await c.query('SELECT id FROM ac_contexts WHERE project_id=$1 AND NOT archived ORDER BY id',[projectId])).rows;

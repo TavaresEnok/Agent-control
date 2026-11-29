@@ -3,7 +3,9 @@ import {stat} from 'node:fs/promises';
 import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {Refusal} from './contracts.ts';
+import pg from 'pg';
 import {loadInstallation} from './installation.ts';
+import {codexExamTokenNotices, personalAccountRoot} from './personal-health.ts';
 import {pollSchedule} from './manager-discipline.ts';
 import {readVerificationProgress, type VerificationProgress} from './verify-command.ts';
 import {processAlive} from './verify-modules-status.ts';
@@ -122,7 +124,19 @@ export type StatusDeps = {
   /** Start time of a live PID, to tell the exam's process from another one that took its PID. */
   startedAt?: (pid: number) => number | null;
   load?: (path: string) => Promise<{dataDirectory: string; projects: Project[]}>;
+  /** Login warnings shown with the exams (a Codex access token expiring within 24 h). */
+  warnings?: (path: string, now: Date) => Promise<string[]>;
 };
+
+/** Codex logins the exams cannot use for long: the token is read for its `exp` claim only. */
+async function loginWarnings(path: string, now: Date): Promise<string[]> {
+  const config = await loadInstallation(resolve(path));
+  const pool = new pg.Pool({connectionString: config.databaseUrl, max: 1, connectionTimeoutMillis: 5000});
+  try {
+    const rows = (await pool.query("SELECT id::text AS id, provider FROM ac_accounts WHERE enabled AND provider='codex' AND mode='subscription_cli'")).rows as {id: string; provider: string}[];
+    return (await codexExamTokenNotices(personalAccountRoot(config), rows, now, resolve(path))).map(notice => `Aviso: ${notice.text}`);
+  } finally { await pool.end(); }
+}
 
 async function loadProjects(path: string): Promise<{dataDirectory: string; projects: Project[]}> {
   const config = await loadInstallation(resolve(path));
@@ -183,13 +197,16 @@ export async function runPersonalStatus(argv: readonly string[], deps: StatusDep
   const startOf = deps.startedAt ?? processStartedAt;
   const sleep = deps.sleep ?? (ms => new Promise<void>(done => setTimeout(done, ms)));
   const {dataDirectory, projects} = await (deps.load ?? loadProjects)(args.installationPath);
+  let warnings: string[] = [];
+  try { warnings = await (deps.warnings ?? loginWarnings)(args.installationPath, new Date(now())); }
+  catch { warnings = []; /* the warning is a convenience: an unreachable database never hides the exams */ }
   const toRow: Row = (project, row, updatedAt) => examStatusRow(project, row, now(), alive, startOf, updatedAt);
   const runTarget = Boolean(args.target && UUID.test(args.target) && !projects.some(item => item.id === args.target));
   if (!args.wait) {
     const rows = await collect(dataDirectory, projects, args.target, toRow);
     if (runTarget && rows.length === 0) throw new Refusal('NOT_FOUND', 404);
-    const lines = rows.length ? rows.map(formatStatusRow) : ['Nenhum exame em andamento.'];
-    return {code: 0, rows, lines, ...(args.json ? {json: JSON.stringify({code: 0, exames: rows})} : {})};
+    const lines = [...(rows.length ? rows.map(formatStatusRow) : ['Nenhum exame em andamento.']), ...warnings];
+    return {code: 0, rows, lines, ...(args.json ? {json: JSON.stringify({code: 0, exames: rows, ...(warnings.length ? {avisos: warnings} : {})})} : {})};
   }
   const schedule = pollSchedule({backoff: true, baseMs: WAIT_BASE_MS, maxMs: WAIT_MAX_MS, deadlineMs: args.untilMinutes * 60_000});
   const deadline = now() + args.untilMinutes * 60_000;
@@ -224,7 +241,8 @@ export async function runPersonalStatus(argv: readonly string[], deps: StatusDep
   const lines = watched.length ? watched.map(formatStatusRow) : [`Nenhum exame apareceu para esperar em ${appearMinutes} min.`
     + (args.untilMinutes > appearMinutes ? ' Ele pode ainda estar começando ou ter sido recusado: confira a saída do comando que o lançou.' : '')];
   if (code === 3 && watched.length) lines.push(`Tempo de espera esgotado (${args.untilMinutes} min); o exame segue rodando.`);
-  return {code, rows: watched, lines, ...(args.json ? {json: JSON.stringify({code, exames: watched})} : {})};
+  lines.push(...warnings);
+  return {code, rows: watched, lines, ...(args.json ? {json: JSON.stringify({code, exames: watched, ...(warnings.length ? {avisos: warnings} : {})})} : {})};
 }
 
 async function main(): Promise<void> {

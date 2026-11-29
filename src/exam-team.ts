@@ -39,9 +39,18 @@ export const ExamTeam = z.object(Object.fromEntries(EXAM_TEAM_MODULES.map(name =
     const entry = team[name];
     if (!entry) continue;
     const examiners = [entry.examiner, ...entry.reserves];
-    // Module 1 examiner reads the artifact with read-only tools: only the isolated Claude exam does that.
+    const confirmers = [...(entry.confirmer ? [entry.confirmer] : []), ...entry.confirmerReserves];
+    // Module 1 examiner reads the artifact with read-only tools: only the isolated Claude exam does that, with Sonnet 5.5,
+    // at high on the ajust account (@claude).
     if (name === 'seguranca' && examiners.some(seat => seat.provider === 'codex')) {
       ctx.addIssue({code: 'custom', path: [name, 'examiner'], message: 'EXAM_TEAM_PROVIDER_UNSUPPORTED'});
+    } else if (name === 'seguranca' && examiners.some(seat => seat.provider === 'claude'
+      && (seat.model !== 'claude-sonnet-5-5' || (seat.account === '@claude' && seat.effort !== 'high')))) {
+      ctx.addIssue({code: 'custom', path: [name, 'examiner'], message: 'EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED'});
+    }
+    // Security, database and compliance never run below medium, examiner or confirmer.
+    if ((name === 'seguranca' || name === 'banco' || name === 'conformidade') && [...examiners, ...confirmers].some(seat => seat.effort === 'low')) {
+      ctx.addIssue({code: 'custom', path: [name], message: 'EXAM_TEAM_EFFORT_TOO_LOW'});
     }
     // Design creates, critiques and reviews with Claude Opus only (src/design-model-reservation.ts).
     if (name === 'design' && [...examiners, ...(entry.confirmer ? [entry.confirmer] : []), ...entry.confirmerReserves]
@@ -51,10 +60,16 @@ export const ExamTeam = z.object(Object.fromEntries(EXAM_TEAM_MODULES.map(name =
     if (name === 'design' && entry.concurrency !== undefined) {
       ctx.addIssue({code: 'custom', path: [name, 'concurrency'], message: 'EXAM_TEAM_DESIGN_CONCURRENCY_UNSUPPORTED'});
     }
-    // The second opinion comes from another account and another model family.
-    if (name !== 'design' && entry.confirmer
-      && (entry.confirmer.account === entry.examiner.account || family(entry.confirmer) === family(entry.examiner))) {
+    // The second opinion comes from another account and another model family. Without `confirmer`, the first reserve is the
+    // primary one. A later reserve may share the examiner's account: it is skipped at runtime when that account examined.
+    const primary = confirmers[0];
+    if (name !== 'design' && primary
+      && (primary.account === entry.examiner.account || family(primary) === family(entry.examiner))) {
       ctx.addIssue({code: 'custom', path: [name, 'confirmer'], message: 'EXAM_TEAM_CONFIRMER_NOT_DISTINCT'});
+    }
+    // A confirmer reserve that is the examiner itself (same account and model) is never a second opinion.
+    if (name !== 'design' && entry.confirmerReserves.some(seat => seat.account === entry.examiner.account && seat.model === entry.examiner.model)) {
+      ctx.addIssue({code: 'custom', path: [name, 'confirmerReserves'], message: 'EXAM_TEAM_CONFIRMER_NOT_DISTINCT'});
     }
   }
 });
@@ -145,6 +160,19 @@ export function resolveExamTeam(module: ExamTeamModule, settings: ExamTeamSettin
   if (!entry) return null;
   const examiner = resolveExamChain([entry.examiner, ...entry.reserves], settings, accounts);
   const confirmer = resolveExamChain([...(entry.confirmer ? [entry.confirmer] : []), ...entry.confirmerReserves], settings, accounts);
+  if (module !== 'design') {
+    // The aliases may name the same account: the comparison is on the resolved accounts. The primary confirmer on the
+    // primary examiner's account, or a confirmer reserve that is the examiner itself, refuses the team.
+    const [primaryExaminer] = resolveExamChain([entry.examiner], settings, accounts).seats;
+    const primaryConfirmerEntry = entry.confirmer ?? entry.confirmerReserves[0];
+    const [primaryConfirmer] = primaryConfirmerEntry ? resolveExamChain([primaryConfirmerEntry], settings, accounts).seats : [];
+    if (primaryExaminer && primaryConfirmer && primaryExaminer.accountId === primaryConfirmer.accountId) {
+      throw new Refusal('EXAM_TEAM_CONFIRMER_NOT_DISTINCT', 409);
+    }
+    if (primaryExaminer && confirmer.seats.some(item => item.accountId === primaryExaminer.accountId && item.model === primaryExaminer.model)) {
+      throw new Refusal('EXAM_TEAM_CONFIRMER_NOT_DISTINCT', 409);
+    }
+  }
   return {module, examiner: examiner.seats, confirmer: confirmer.seats, skipped: [...examiner.skipped, ...confirmer.skipped],
     concurrency: examTeamConcurrency(entry)};
 }
@@ -168,7 +196,13 @@ export async function loadExamTeam(db: Queryable, owner: string, module: ExamTea
 export function examTeamSeats(settings: ExamTeamSettings | undefined, accounts: readonly ExamTeamAccount[]): ResolvedExamSeat[] {
   const out: ResolvedExamSeat[] = [];
   for (const module of EXAM_TEAM_MODULES) {
-    const team = resolveExamTeam(module, settings, accounts);
+    let team: ResolvedExamTeam | null;
+    try { team = resolveExamTeam(module, settings, accounts); }
+    catch (error) {
+      // A module whose team refuses gets no profiles; its exam refuses with the same code when it runs.
+      if (error instanceof Refusal && error.code === 'EXAM_TEAM_CONFIRMER_NOT_DISTINCT') continue;
+      throw error;
+    }
     for (const item of [...(team?.examiner ?? []), ...(team?.confirmer ?? [])]) {
       if (!out.some(seen => seen.accountId === item.accountId && seen.model === item.model && seen.effort === item.effort)) out.push(item);
     }

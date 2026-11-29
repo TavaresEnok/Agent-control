@@ -14,6 +14,7 @@ import {canonical} from '../src/contracts.ts';
 import {Ledger} from '../src/ledger.ts';
 import {beginPersonalVerification, resolvePersonalVerification as resolveVerification} from '../src/verify-command.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
+import {createModuleExamFixture} from './fixtures/module-exam-native.ts';
 
 // The fixtures pin a made-up image ID: the exam's dependency check gets a Docker that has it, instead of the host's.
 const fixtureDocker = async () => '';
@@ -279,7 +280,7 @@ test('módulo 1 com a equipe embutida: Sonnet high no ajust examina, Codex sem r
     try {
       assert.equal(resolved.input.examTeam?.module, 'seguranca');
       // Sem nativeBootstrap ativo não há trabalhador passivo: o Codex fica sem runtime e é pulado.
-      assert.equal(resolved.input.passiveWorkerFor, undefined);
+      assert.equal(resolved.input.passiveWorker, undefined);
       let pending = Promise.resolve();
       const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
       await pending;
@@ -350,6 +351,136 @@ test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da M
       const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
       assert.ok(progress.skippedSeats.includes('claude claude-sonnet-5-5 em ajust: PROVIDER_USAGE_LIMIT'));
       assert.ok(progress.skippedSeats.includes('claude claude-opus-5-5 em max: EXAM_TEAM_SAME_ACCOUNT'));
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+});
+
+/** Module 1 with a Codex confirmer on the real module-exam supervisor (fake Docker): Claude examines on the recording
+ * supervisor, the Codex confirmation runs through createPassiveExamWorkerFactory under the module 1 intent. */
+async function codexConfirmerRun(label: string, codexAnswer: () => {output: string; failureCode: string | null}) {
+  const env = await setupEnvironment(label, {
+    accountRoles: {claude: 'claude', codex: 'codex', reserva: 'max'},
+    examTeam: {seguranca: {
+      examiner: {provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high', account: '@claude'}, reserves: [],
+      confirmer: {provider: 'codex', model: 'codex-module-fixture', effort: 'medium', account: '@codex'},
+      confirmerReserves: [{provider: 'claude', model: 'claude-opus-5-5', effort: 'medium', account: '@reserva'}],
+    }},
+  });
+  const root = await mkdtemp(join(tmpdir(), `ac-${label}-fixture-`));
+  try {
+    await env.db.pool.query('INSERT INTO ac_project_repositories(project_id,repo) VALUES($1,$2)', [env.projectId, env.repo]);
+    const fixture = await createModuleExamFixture({root, repo: env.repo, ledger: env.db, owner: env.principal, project: env.projectId,
+      answer: launch => launch.provider === 'codex' ? codexAnswer() : {failureCode: 'UNEXPECTED_PROVIDER', output: ''}});
+    try {
+      await env.capacity.registerModel(env.principal, {provider: 'claude', model: 'claude-opus-5-5', efforts: ['medium', 'high'], roles: [...roles], source: 'synthetic://' + label});
+      const max = randomUUID();
+      await env.capacity.addAccount(env.principal, env.projectId, {
+        id: max, provider: 'claude', label: 'max', resourceIdentity: `claude:${max}`, mode: 'synthetic',
+        eligibility: 'documented_supported', eligibilitySource: 'synthetic://' + label, maxConcurrent: 4,
+      });
+      await env.capacity.observeQuota(env.principal, max, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+      const opusMax = randomUUID();
+      await env.capacity.addProfile(env.principal, env.projectId, {id: opusMax, accountId: max, model: 'claude-opus-5-5', effort: 'medium', role: 'specialist'});
+      const [, codexProfile] = fixture.profiles;
+      const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+        schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
+        roles: {specialist: {regular: [fixture.highProfile, codexProfile!], emergency: [opusMax]}},
+      }));
+      const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+      await env.capacity.assignPolicy(env.principal, mainContext, rev);
+      const claudeAccount = [...fixture.runtime.find(seat => seat.provider === 'claude')!.accountIds][0]!;
+      const codexRuntime = fixture.runtime.filter(seat => seat.provider === 'codex');
+      const codexAccount = [...codexRuntime[0]!.accountIds][0]!;
+      const {supervisor, launches} = createRecordingSupervisor(env.db, [claudeAccount, max], [{title: 'Achado medio', severity: 'media'}]);
+      const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+        composeRuntime: async () => ({executions: [supervisor]}) as never, moduleExamRuntime: async () => codexRuntime,
+      });
+      try {
+        assert.deepEqual([...await resolved.input.passiveWorker!.accounts()], [codexAccount]);
+        let pending = Promise.resolve();
+        const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
+        await pending;
+        const stored = (await env.db.pool.query<{payload: {verifier: {provider: string; model: string} | null; status: string}}>(
+          'SELECT payload FROM ac_verify_findings WHERE run_id=$1', [begun.id])).rows;
+        const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
+        const grants = (await env.db.pool.query<{state: string; account_id: string}>('SELECT state, account_id::text AS account_id FROM ac_capacity_grants WHERE context_id=$1',
+          [resolved.input.authority!.contextId])).rows;
+        return {stored, progress, grants, launches, codexLaunches: fixture.docker.logs.filter(log => log.provider === 'codex'), claudeAccount, codexAccount, max, opusMax};
+      } finally {
+        await resolved.close();
+      }
+    } finally {
+      await fixture.docker.close();
+    }
+  } finally {
+    await rm(root, {recursive: true, force: true});
+    await env.close();
+  }
+}
+
+test('módulo 1: confirmador Codex pelo trabalhador passivo, com a intenção real do módulo 1, sem ferramentas e sem checkout', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const run = await codexConfirmerRun('examteam3', () => ({failureCode: null,
+    output: JSON.stringify({kind: 'confirmacao', status: 'confirmado', reason: 'Confirmado pelo Codex.', proof: 'src/app.ts'})}));
+  assert.equal(run.codexLaunches.length, 1);
+  const [codex] = run.codexLaunches;
+  assert.equal(codex!.moduleExam, true);
+  assert.deepEqual(codex!.writePaths, []);
+  assert.match(codex!.task, /^Pedido de confirmação\./);
+  assert.equal(run.launches.filter(l => l.phase === 'confirm').length, 0);
+  assert.deepEqual(run.stored.map(row => row.payload.verifier), [{provider: 'codex', model: 'codex-module-fixture'}]);
+  assert.ok(run.grants.every(row => row.state === 'released'));
+});
+
+test('módulo 1: falha do provedor no confirmador Codex passa à reserva seguinte e é relatada, sem derrubar o exame', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const run = await codexConfirmerRun('examteam4', () => ({failureCode: 'MODULE_EXAM_PROVIDER_FAILED', output: ''}));
+  assert.equal(run.codexLaunches.length, 1);
+  const confirm = run.launches.find(l => l.phase === 'confirm');
+  assert.deepEqual([confirm?.accountId, confirm?.profileId], [run.max, run.opusMax]);
+  assert.deepEqual(run.stored.map(row => row.payload.verifier), [{provider: 'claude', model: 'claude-opus-5-5'}]);
+  assert.ok(run.progress.skippedSeats.includes('codex codex-module-fixture em codex: MODULE_EXAM_PROVIDER_FAILED'));
+  assert.ok(run.grants.every(row => row.state === 'released'));
+});
+
+test('módulo 1 com a equipe: o revisor escolhido pelo projeto (economy.securityReviewer) nunca confirma na conta do examinador', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const env = await setupEnvironment('examteam5', {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
+  try {
+    const installation = JSON.parse(await readFile(env.installationPath, 'utf8'));
+    installation.project.economy = {securityReviewer: {model: 'claude-sonnet-5-5', effort: 'medium'}, securityConfirmations: 4};
+    await writeFile(env.installationPath, JSON.stringify(installation), {mode: 0o600});
+    await env.capacity.registerModel(env.principal, {provider: 'claude', model: 'claude-sonnet-5-5', efforts: ['medium', 'high'], roles: [...roles], source: 'synthetic://examteam5'});
+    const ajust = randomUUID(), max = randomUUID();
+    for (const [id, label] of [[ajust, 'ajust'], [max, 'max']] as const) {
+      await env.capacity.addAccount(env.principal, env.projectId, {
+        id, provider: 'claude', label, resourceIdentity: `claude:${id}`, mode: 'synthetic',
+        eligibility: 'documented_supported', eligibilitySource: 'synthetic://examteam5', maxConcurrent: 4,
+      });
+      await env.capacity.observeQuota(env.principal, id, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+    }
+    const ids = {high: randomUUID(), sameAccount: randomUUID(), other: randomUUID()};
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.high, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sameAccount, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.other, accountId: max, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
+    const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+      schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
+      roles: {specialist: {regular: [ids.high, ids.sameAccount, ids.other], emergency: []}},
+    }));
+    const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+    await env.capacity.assignPolicy(env.principal, mainContext, rev);
+    const {supervisor, launches} = createRecordingSupervisor(env.db, [ajust, max], [{title: 'Achado medio', severity: 'media'}]);
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+      composeRuntime: async () => ({executions: [supervisor]}) as never,
+    });
+    try {
+      let pending = Promise.resolve();
+      await beginPersonalVerification({...resolved.input, runTools: async () => {}, observe(job) { pending = job; }});
+      await pending;
+      const confirm = launches.find(l => l.phase === 'confirm');
+      assert.deepEqual([confirm?.accountId, confirm?.profileId], [max, ids.other]);
+      assert.ok(launches.filter(l => l.phase !== 'confirm').every(l => l.accountId === ajust));
     } finally {
       await resolved.close();
     }

@@ -11,7 +11,7 @@ import {fileURLToPath} from 'node:url';
 import {Refusal} from './contracts.ts';
 import {loadInstallation, type Installation} from './installation.ts';
 import {deliverPersonalPush} from './personal-push.ts';
-import {diskNotice,spaceNotice,dueNotices,ERROR_WINDOW_MINUTES,loginNotices,agentConfigNotices,personalAccountRoot,repeatedErrorNotices,type HealthNotice} from './personal-health.ts';
+import {diskNotice,spaceNotice,dueNotices,ERROR_WINDOW_MINUTES,loginNotices,agentConfigNotices,codexExamTokenNotices,personalAccountRoot,repeatedErrorNotices,type HealthNotice} from './personal-health.ts';
 import {containFailure} from './failure-log.ts';
 import {checkPersonalDockerDependencies} from './personal-docker-dependencies.ts';
 import {MIGRATION_EXIT_STATUS,migrationRefusal} from './installation-readiness.ts';
@@ -263,7 +263,8 @@ async function defaultLogins(config:Installation,installationFile:string,now:Dat
  const pool=new pg.Pool({connectionString:config.databaseUrl,max:1,connectionTimeoutMillis:5000});
  try{
   const rows=(await pool.query("SELECT id,provider FROM ac_accounts WHERE enabled AND mode='subscription_cli'")).rows as {id:string;provider:string}[];
-  return [...await loginNotices(accountRoot,rows,now,installationFile),...await staleLoginNotices(accountRoot,rows,now,installationFile),...await agentConfigNotices(accountRoot,rows)];
+  return [...await loginNotices(accountRoot,rows,now,installationFile),...await staleLoginNotices(accountRoot,rows,now,installationFile),
+   ...await codexExamTokenNotices(accountRoot,rows,now,installationFile),...await agentConfigNotices(accountRoot,rows)];
  }finally{await pool.end();}
 }
 

@@ -162,9 +162,9 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
           capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId: input.intentId,
           chain: team.confirmer, supported, skip: skipped,
           ...(input.allowedAccountIds ? {allowedAccountIds: input.allowedAccountIds} : {}),
-          // A fresh session on another account: never the examiner's account nor its profile.
-          ...(avoid?.accountId ? {avoidAccountIds: [avoid.accountId]} : {}),
-          ...(avoid?.profileId ? {avoidProfileIds: [avoid.profileId]} : {}),
+          // A fresh session on another account: never the account nor the profile of any examiner behind these findings.
+          avoidAccountIds: [...new Set([avoid?.accountId, ...(target?.examiners ?? []).map(item => item.accountId)].filter((id): id is string => Boolean(id)))],
+          avoidProfileIds: [...new Set([avoid?.profileId, ...(target?.examiners ?? []).map(item => item.profileId)].filter((id): id is string => Boolean(id)))],
           ...(input.capacityWait ? {capacityWait: input.capacityWait} : {}),
           unavailableCode: 'MODULE_EXAM_REVIEWER_UNAVAILABLE', releaseGrant: releaseNotStarted, onSkip,
         });
@@ -530,18 +530,29 @@ function createModuleExamNativeWorker(input: WorkerInput): ModuleExamWorker {
  * no tools, no checkout, egress to the provider only, the login mounted read-only. Module 1 uses it for a Codex confirmer.
  */
 export function createPassiveExamWorkerFactory(input: Pick<WorkerInput, 'ledger' | 'principal' | 'authority' | 'commit'> & {
-  loadRuntime: () => Promise<ModuleExamRuntime>; signal?: AbortSignal;
-}): (intentId: string) => {run(call: {provider: string; accountId: string; profileId: string; model: string; grantId: string;
-  intentId: string; task: string; role: 'specialist' | 'reviewer'}): Promise<string>} {
+  loadRuntime: () => Promise<ModuleExamRuntime>;
+}): {
+  /** Codex accounts the module-exam runtime really has: nativeBootstrap accounts, enabled, within the project restriction. */
+  accounts(): Promise<ReadonlySet<string>>;
+  /** `signal` is the exam's: aborting it stops the job and closes its egress. */
+  workerFor(intentId: string, signal?: AbortSignal): {run(call: {provider: string; accountId: string; profileId: string; model: string;
+    grantId: string; intentId: string; task: string; role: 'specialist' | 'reviewer'}): Promise<string>};
+} {
   let runtime: Promise<ModuleExamRuntime> | undefined;
-  return intentId => ({
-    async run(call) {
-      runtime ??= input.loadRuntime();
-      const worker = createModuleExamNativeWorker({...input, intentId, runtime: await runtime});
-      return worker.run({role: 'specialist', provider: call.provider, accountId: call.accountId, profileId: call.profileId,
-        model: call.model, grantId: call.grantId, intentId: call.intentId, task: call.task, writePaths: []});
+  const load = () => runtime ??= input.loadRuntime();
+  return {
+    async accounts() {
+      return new Set((await load()).filter(seat => seat.provider === 'codex').flatMap(seat => [...seat.accountIds]));
     },
-  });
+    workerFor: (intentId, signal) => ({
+      async run(call) {
+        if (call.provider !== 'codex') throw new Refusal('MODULE_EXAM_PROVIDER_UNAVAILABLE');
+        const worker = createModuleExamNativeWorker({...input, intentId, runtime: await load(), ...(signal ? {signal} : {})});
+        return worker.run({role: 'specialist', provider: call.provider, accountId: call.accountId, profileId: call.profileId,
+          model: call.model, grantId: call.grantId, intentId: call.intentId, task: call.task, writePaths: []});
+      },
+    }),
+  };
 }
 
 export type ModuleExamCallback = (request: Parameters<NonNullable<VerificationModuleRunInput['examinar']>>[0]
@@ -737,6 +748,8 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
       ? async ({purpose, provider, accountId, file, signal: waitSignal}: Parameters<NonNullable<ModuleExamInput['waitForClaudeQuota']>>[0]) => {
           const activeSignal = waitSignal ?? signal;
           if (activeSignal?.aborted) throw new Refusal('EXAM_INTERRUPTED');
+          // With a team the wait is only for the account the failure named, never a guessed provider or account.
+          if (team && (provider !== 'claude' || !accountId)) return false;
           const effectiveProvider = provider !== 'unknown' ? provider : (reservations.lastAttemptProvider() ?? 'unknown');
           if (effectiveProvider !== 'claude') return false;
           const claudeAccounts = allowedClaudeAccounts;

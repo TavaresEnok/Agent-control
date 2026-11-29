@@ -180,6 +180,8 @@ test('equilibrado with two Claude accounts on @claude and @reserva creates each 
   assert.deepEqual((await all([...snapshot.roles.specialist!.regular,...snapshot.roles.specialist!.emergency])).sort(),[
    'Claude claude-sonnet-5-5 high','Claude claude-sonnet-5-5 medium','Codex gpt-6.2-sol medium','Max claude-opus-5-5 medium','Max claude-sonnet-5-5 medium']);
   assert.equal(snapshot.maxEvaluatorsPerContext,1);
+  // They are team-only: a generic specialist request never gets one, the team's request by profile id does.
+  assert.equal(snapshot.teamOnlyProfiles?.length,5);
   assert.equal((await f.db.pool.query("SELECT count(*)::int n FROM ac_model_catalog WHERE provider='gemini'")).rows[0].n,0);
   assert.deepEqual(applied.skippedSlots,[{role:'programmer',provider:'gemini',account:'@gemini',reason:'unmapped'}]);
   assert.deepEqual(applied.skippedReserves.map(item=>item.role).sort(),['programmer','qa','reviewer']);
@@ -199,6 +201,9 @@ test('equilibrado with two Claude accounts on @claude and @reserva creates each 
   assert.equal(await where(grant.profile_id),'Max claude-opus-5-5 medium');
   const ordinary=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'programmer'},authority);
   assert.equal(await where(ordinary.profile_id),'Claude claude-sonnet-5-5 high');
+  await assert.rejects(f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'specialist'},authority));
+  const team=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'specialist',requiredProfileId:snapshot.teamOnlyProfiles![0]!},authority);
+  assert.equal(team.profile_id,snapshot.teamOnlyProfiles![0]);
   // A disabled account named by a reserve is skipped and reported; a disabled titular account refuses.
   const revision=Number((await f.db.pool.query('SELECT revision FROM ac_accounts WHERE id=$1',[codex])).rows[0].revision);
   await f.capacity.setEnabled(f.principal,f.project,'account',{id:codex,enabled:false,expectedRevision:revision});

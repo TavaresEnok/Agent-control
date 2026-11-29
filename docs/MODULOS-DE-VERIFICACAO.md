@@ -31,11 +31,14 @@ Regras:
 - O confirmador titular é de outra conta e de outra família de modelo. Uma reserva pode ser da mesma família (o Opus da Max confirma o Sonnet do ajust), sempre noutra conta e sempre em sessão nova: sem sessão, transcrição ou memória compartilhada.
 - Um trabalhador por módulo: exame e confirmação de um módulo rodam um de cada vez. Só `concurrency` explícito na entrada do módulo muda isso.
 - As reservas andam na ordem quando a conta titular esgotou a cota, está sem perfil, sem runtime ou com login vencido ou recusado. A vaga ocupada espera na fila, como antes. Cada vaga pulada aparece em `skippedSeats` no andamento do exame e nas notas do relatório.
+- No confirmador, uma falha do provedor, um tempo esgotado ou um Codex sem runtime também tiram a vaga e passam o achado à reserva seguinte. Sem confirmador sobrando, o achado fica `provável`, com o código, e o exame segue.
 - O Gemini ainda não roda: suas vagas ficam inertes, puladas e relatadas.
 - O achado alto do examinador continua com a segunda opinião extra do Opus 5.5 `medium`, em sessão própria comprovada pelo diário; com equipe, ele roda na vaga Opus da equipe (a Max), não na primeira conta Claude da política.
 - O Codex examina e confirma pelo caminho passivo dos módulos: o pedido inteiro vai na chamada, sem ferramentas, sem checkout, sem configuração do projeto nem do usuário, com saída de rede só para o provedor e `store: false`. O `auth.json` entra montado só leitura, nunca copiado nem renovado. Um token que não dura o exame falha antes da chamada com `EXAM_LOGIN_STALE`, e a reserva seguinte assume. A resposta passa pelo mesmo leitor estrito do Claude.
 - O módulo 1 só aceita Claude como examinador, porque o examinador lê o artefato com ferramentas de leitura. O design só aceita Opus 5.5.
-- Aplicar o combo (`personal:combo … apply`) cria os perfis `specialist` que faltam para a equipe, no fim da cadeia de emergência.
+- Aplicar o combo (`personal:combo … apply`) cria os perfis `specialist` que faltam para a equipe, no fim da cadeia de emergência, marcados em `teamOnlyProfiles`: só a equipe os reserva, pelo perfil exato; os caminhos sem equipe (`personal:verify --url`) nunca os escolhem.
+- Com equipe, o revisor escolhido pelo projeto (`economy.securityReviewer`) nunca confirma na conta do examinador, e o módulo 1 confirma com a concorrência da equipe (padrão 1), não com `economy.securityConfirmations`.
+- O `personal:status` e o vigia avisam quando o token de acesso do Codex vence em menos de 24 h (só o campo `exp` é lido): os exames não renovam o login.
 
 ## Como todo módulo funciona
 

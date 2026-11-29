@@ -1,3 +1,4 @@
+import {codexAccessExpiresAt} from './exam-login.ts';
 import {DISK_BLOCK_PERCENT,type SpaceVerdict} from './personal-disk.ts';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -107,6 +108,30 @@ export async function loginNotices(accountsRoot:string,accounts:readonly {id:str
   catch{raw=null;}
   const problem=loginProblem(account.provider,raw,now);
   if(problem)notices.push({key:'login:'+account.id,text:loginNoticeText(account.provider,problem.days,installationFile),repeatMs:dayMs});
+ }
+ return notices;
+}
+
+/** Hours before a Codex access token expires when the owner is told: exams read the login read-only and never renew it. */
+export const CODEX_EXAM_TOKEN_WARNING_HOURS = 24;
+
+/** One notice per enabled Codex account whose access token (only its `exp` claim is read, never logged) expires within 24 h:
+ * an exam would fail with EXAM_LOGIN_STALE and fall to the next reserve. Unreadable files and tokens without `exp` say nothing. */
+export async function codexExamTokenNotices(accountsRoot:string,accounts:readonly {id:string;provider:string}[],now:Date,installationFile='<instalação.json>',
+ read:(path:string)=>Promise<string>=path=>readFile(path,'utf8')):Promise<HealthNotice[]>{
+ const notices:HealthNotice[]=[];
+ for(const account of accounts){
+  if(account.provider!=='codex'||!/^[0-9a-f-]{36}$/.test(account.id))continue;
+  let token:unknown;
+  try{token=(JSON.parse(await read(join(accountsRoot,account.id,'.codex','auth.json'))) as {tokens?:{access_token?:unknown}})?.tokens?.access_token;}
+  catch{continue;/* a missing or unreadable login is already reported by loginNotices */}
+  const expiresAt=codexAccessExpiresAt(token);
+  if(expiresAt===null)continue;
+  const hours=(expiresAt-now.getTime())/3_600_000;
+  if(hours>CODEX_EXAM_TOKEN_WARNING_HOURS)continue;
+  const when=hours<=0?'já venceu':`vence em ${Math.max(1,Math.floor(hours))} h`;
+  notices.push({key:'codex-exam-token:'+account.id,repeatMs:6*3_600_000,
+   text:`O token de acesso do Codex (conta ${account.id.slice(0,8)}) ${when}. Os exames não renovam o login: renove o login do Codex (npm run gateway -- account-add ${installationFile} codex Codex), ou a reserva seguinte examina no lugar dele.`});
  }
  return notices;
 }

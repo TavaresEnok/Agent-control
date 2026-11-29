@@ -70,7 +70,9 @@ export type ModuleExamResult = {mode: 'exame' | 'somente_ferramentas'; coverage:
   unjudgedByFailure?: number};
 export type ModuleExamReviewTarget = {severity: ModuleExamCandidate['severity']; source: string; fromExaminer: boolean;
   /** Standard reviewer seats this exam stopped using (stale login, refused login, repeated failures, exhausted quota). */
-  skip?: readonly {provider: string; accountId?: string}[]};
+  skip?: readonly {provider: string; accountId?: string}[];
+  /** Every examiner behind the findings of this call (a sample has several): the reviewer avoids all their accounts and profiles. */
+  examiners?: readonly {accountId: string; profileId: string}[]};
 /** Consecutive MODULE_EXAM_PROVIDER_FAILED of one reviewer seat before the exam stops using it. */
 export const MODULE_EXAM_SEAT_FAILURE_LIMIT = 3;
 
@@ -381,6 +383,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
     quotaGate ??= input.waitForClaudeQuota!(context).finally(() => { quotaGate = null; });
   const concurrency = input.concurrency ?? 1;
   let lastExaminerSkip: string | null = null;
+  // The seat that code took out: a quota wait is only ever for that provider's account, never a default one.
+  let lastExaminerSeat: {provider: string; accountId: string} | null = null;
   // Reservations go one at a time: concurrent ones of the same intent would share one capacity queue attempt.
   let reserving: Promise<unknown> = Promise.resolve();
   const reserveSeat = (...args: Parameters<NonNullable<ModuleExamInput['reserve']>>) => {
@@ -507,6 +511,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
         let exited = false;
         let waiting = false;
         let fallback = false;
+        let waitSeat: {provider: string; accountId: string} | null = null;
         let sibling: Promise<void> | undefined;
         try {
           breaker.admit();
@@ -535,13 +540,16 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           } else if (seat && (!launched || exited) && EXAM_SEAT_WIDE_FAILURES.has(code) && input.examinerFallback?.(seat, code)) {
             // The account is out of quota or its login is stale or refused: the next reserve examines the same files.
             lastExaminerSkip = code;
+            lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId};
             notes.add(`Examinador ${providerNames[seat.provider] ?? seat.provider} (${seat.model}) fora deste exame: ${code}. A reserva seguinte examina.`);
             fallback = true;
-          } else if (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota && (!seat || seat.provider === 'claude')) {
-            if (seat && input.examinerFallback) lastExaminerSkip = code;
+          } else if (code === 'PROVIDER_USAGE_LIMIT' && input.waitForClaudeQuota
+            && (input.examinerFallback ? (seat ?? lastExaminerSeat)?.provider === 'claude' : (!seat || seat.provider === 'claude'))) {
+            if (seat && input.examinerFallback) { lastExaminerSkip = code; lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId}; }
+            waitSeat = seat ? {provider: seat.provider, accountId: seat.accountId} : input.examinerFallback ? lastExaminerSeat : null;
             waiting = true;
           } else {
-            if (seat && input.examinerFallback && EXAM_SEAT_WIDE_FAILURES.has(code)) lastExaminerSkip = code;
+            if (seat && input.examinerFallback && EXAM_SEAT_WIDE_FAILURES.has(code)) { lastExaminerSkip = code; lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId}; }
             const open = error instanceof ExamStop || breaker.failure(code);
             // A batch that failed as a whole returns the group itself to the caller. An infrastructure failure is not
             // retried: the next calls would hit the same dead dependency.
@@ -561,8 +569,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
         if (waiting) {
           const resumed = await waitQuota({
             purpose: 'examiner',
-            provider: seat?.provider ?? 'claude',
-            accountId: seat?.accountId,
+            provider: waitSeat?.provider ?? (input.examinerFallback ? 'unknown' : 'claude'),
+            accountId: waitSeat?.accountId,
             file: group[0]!.file.file,
             signal: input.signal,
           });
@@ -773,7 +781,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           breaker.admit();
           const worst = members.reduce((top, s) => severityRank[s.finding.severity] < severityRank[top] ? s.finding.severity : top, lead.finding.severity);
           seat = await reserveSeat('reviewer', lead.examiner!, {severity: worst, source: lead.finding.source, fromExaminer: lead.fromExaminer,
-            ...(!high && skippedSeats.length ? {skip: [...skippedSeats]} : {})});
+            ...(!high && skippedSeats.length ? {skip: [...skippedSeats]} : {}),
+            examiners: members.map(s => ({accountId: s.examiner!.accountId, profileId: s.examiner!.profileId}))});
           checkAbort(input.signal);
           breaker.admit();
           const call = prepare(seat);

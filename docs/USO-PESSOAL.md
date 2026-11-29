@@ -224,7 +224,8 @@ Uma entrada por módulo (`seguranca`, `qa`, `arquitetura`, `dependencias`, `banc
 - O confirmador titular precisa ser de outra conta e de outro provedor que o examinador (`EXAM_TEAM_CONFIRMER_NOT_DISTINCT`). O módulo 1 aceita só Claude como examinador (`EXAM_TEAM_PROVIDER_UNSUPPORTED`) e o design só Opus 5.5 (`EXAM_TEAM_DESIGN_MODEL_UNSUPPORTED`).
 - `concurrency` (1 a 4) é o único jeito de rodar mais de uma chamada do módulo ao mesmo tempo. Sem ele, um trabalhador por módulo.
 - Vagas do Gemini ficam inertes até o provedor existir. As vagas puladas saem em `skippedSeats` no andamento (`personal:status`) e nas notas do relatório.
-- Os perfis `specialist` da equipe nascem ao aplicar o combo (`personal:combo … apply`). Política nova com equipe começa com 1 avaliador por contexto; `personal:combo … avaliadores N` muda.
+- O `personal:status` e o vigia avisam quando o token de acesso do Codex vence em menos de 24 h; renove o login do Codex antes do exame.
+- Os perfis `specialist` da equipe nascem ao aplicar o combo (`personal:combo … apply`), reservados só pela equipe (`teamOnlyProfiles`). Política nova com equipe começa com 1 avaliador por contexto; `personal:combo … avaliadores N` muda.
 
 #### Nível delicado
 

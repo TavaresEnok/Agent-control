@@ -204,6 +204,8 @@ export type SpecialistProfileDetail = {
   effort: string;
   accountId: string;
   chain: 'regular' | 'emergency';
+  /** Exam team only (policy `teamOnlyProfiles`): reserved by requiredProfileId, never by the generic paths. */
+  teamOnly?: true;
 };
 export type SpecialistExamPlan = {
   hasClaude: boolean;
@@ -272,7 +274,7 @@ export function classifyExamReservation(
   return {kind: 'use', seat: accepted};
 }
 
-type PolicySnapshotRow = {snapshot?: {roles?: {specialist?: {regular?: unknown; emergency?: unknown}}}};
+type PolicySnapshotRow = {snapshot?: {roles?: {specialist?: {regular?: unknown; emergency?: unknown}}; teamOnlyProfiles?: unknown}};
 type SpecialistProfileRow = {id: string; model: string; effort?: string; provider: string; account_id?: string};
 
 /**
@@ -332,16 +334,20 @@ async function specialistExamPlanFrom(
   allowedAccounts?: readonly string[],
 ): Promise<SpecialistExamPlan> {
   const specialist = row?.snapshot?.roles?.specialist;
+  const teamOnly = new Set(Array.isArray(row?.snapshot?.teamOnlyProfiles) ? row.snapshot.teamOnlyProfiles.filter((id): id is string => typeof id === 'string') : []);
   const regular = Array.isArray(specialist?.regular) ? specialist.regular.filter((id): id is string => typeof id === 'string') : [];
-  const emergency = Array.isArray(specialist?.emergency) ? specialist.emergency.filter((id): id is string => typeof id === 'string') : [];
+  const emergencyAll = Array.isArray(specialist?.emergency) ? specialist.emergency.filter((id): id is string => typeof id === 'string') : [];
+  // Team-only profiles stay out of every generic choice (examiner, reviewer, priority account); only `profiles` lists them,
+  // for the exam team, which reserves them by requiredProfileId.
+  const emergency = emergencyAll.filter(id => !teamOnly.has(id));
   const all = [...regular, ...emergency];
-  if (all.length === 0) return {hasClaude: false, reviewerProfileIds: [], accountByProfileId: {}, profiles: []};
+  if (all.length === 0 && emergencyAll.length === 0) return {hasClaude: false, reviewerProfileIds: [], accountByProfileId: {}, profiles: []};
   const profiles = (await pool.query(
     `SELECT p.id::text AS id, p.model, p.effort, a.provider, p.account_id::text AS account_id
      FROM ac_profiles p
      JOIN ac_accounts a ON a.id=p.account_id
      WHERE p.id = ANY($1::uuid[])`,
-    [all],
+    [[...regular, ...emergencyAll]],
   )).rows as SpecialistProfileRow[];
   const byId = new Map(profiles.map(item => [item.id, item]));
   const allowedSet = allowedAccounts ? new Set(allowedAccounts) : undefined;
@@ -357,7 +363,7 @@ async function specialistExamPlanFrom(
   }
   const primaryClaudeAccountId = firstClaudeAccountInPolicy(all, byId, allowedSet);
   const orderedProfiles: SpecialistProfileDetail[] = [];
-  for (const [chain, list] of [['regular', regular], ['emergency', emergency]] as const) {
+  for (const [chain, list] of [['regular', regular], ['emergency', emergencyAll]] as const) {
     for (const id of list) {
       const item = byId.get(id);
       const accountId = accountByProfileId[id];
@@ -369,6 +375,7 @@ async function specialistExamPlanFrom(
         effort: item.effort ?? '',
         accountId,
         chain,
+        ...(teamOnly.has(id) ? {teamOnly: true} : {}),
       });
     }
   }
@@ -546,7 +553,7 @@ export async function reserveSpecialistExamSeat(input: {
       : plan.profiles;
     const avoidProfileSet = new Set(avoidProfiles);
     const matching = ordered.filter(p =>
-      p.provider === 'claude'
+      p.provider === 'claude' && !p.teamOnly
       && (!targetAccounts || targetAccounts.includes(p.accountId))
       && (input.requiredModel === undefined || p.model === input.requiredModel)
       && (input.requiredEffort === undefined || p.effort === input.requiredEffort)

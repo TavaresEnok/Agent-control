@@ -172,7 +172,9 @@ export async function createModuleExamFixture(input: {
   const answer = input.answer ?? moduleExamFixtureAnswer;
   // A grouped review answers each item as its own review would, inside one envelope.
   const docker = await fakeDocker(socket, launch => {
-    const items = (JSON.parse(launch.task) as {items?: unknown[]}).items;
+    // Module 1 sends its confirmation request as text, not JSON: it is never a grouped review.
+    let items: unknown[] | undefined;
+    try { items = (JSON.parse(launch.task) as {items?: unknown[]}).items; } catch { items = undefined; /* a text task */ }
     if (!items) return answer(launch);
     const parts = items.map(item => answer({...launch, task: JSON.stringify(item)}));
     return parts.find(part => part.failureCode) ?? {failureCode: null,

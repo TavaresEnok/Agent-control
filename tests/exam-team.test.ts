@@ -6,6 +6,8 @@ import {Refusal} from '../src/contracts.ts';
 import {InstallationObject} from '../src/installation.ts';
 import {codexAccessExpiresAt, codexExamLoginStale} from '../src/exam-login.ts';
 import {moduleExamCodexBody} from '../src/module-exam-codex.ts';
+import {codexExamTokenNotices} from '../src/personal-health.ts';
+import {loadSpecialistExamPlan} from '../src/exam-provider.ts';
 import {examineFunctionalModule, examJobExited, type ModuleExamSeat} from '../src/module-exam.ts';
 import {
   BUILT_IN_EXAM_TEAM, EXAM_TEAM_MODULES, ExamTeam, builtInExamTeamActive, examTeamEntry, examTeamSeats, reserveExamTeamSeat,
@@ -305,4 +307,112 @@ test('Codex no exame: login só leitura e nunca renovado, sem ferramentas, sem g
   assert.match(codexBranch, /codexExamLoginStale/);
   // Nenhuma cópia nem escrita do login no ramo Codex: o token é lido do mount e usado em memória.
   assert.doesNotMatch(codexBranch, /writeFile|copyFile|mkdtemp|refresh/);
+});
+
+test('regras do esquema: segurança, banco e LGPD nunca abaixo de medium; módulo 1 só Sonnet 5.5, high no ajust; contas resolvidas distintas', () => {
+  const issue = (value: unknown) => ExamTeam.safeParse(value).error?.issues.map(item => item.message);
+  const sonnet = (effort: 'low' | 'medium' | 'high', account = '@claude') => ({provider: 'claude', model: 'claude-sonnet-5-5', effort, account}) as const;
+  const sol = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', account: '@codex'} as const;
+  for (const module of ['banco', 'conformidade']) {
+    assert.deepEqual(issue({[module]: {examiner: sonnet('low'), confirmer: sol}}), ['EXAM_TEAM_EFFORT_TOO_LOW'], module);
+    assert.deepEqual(issue({[module]: {examiner: sonnet('medium'), confirmer: {...sol, effort: 'low'}}}), ['EXAM_TEAM_EFFORT_TOO_LOW'], module);
+  }
+  assert.equal(ExamTeam.safeParse({qa: {examiner: {...sol, effort: 'low'}, confirmer: sonnet('high')}}).success, true);
+  assert.deepEqual(issue({seguranca: {examiner: sonnet('medium'), confirmer: sol}}), ['EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED']);
+  assert.deepEqual(issue({seguranca: {examiner: {...sonnet('high'), model: 'claude-opus-5-5'}, confirmer: sol}}), ['EXAM_TEAM_SECURITY_EXAMINER_UNSUPPORTED']);
+  assert.ok(ExamTeam.safeParse({seguranca: {examiner: sonnet('high'), reserves: [sonnet('medium', '@reserva')], confirmer: sol}}).success);
+  // Sem `confirmer`, a primeira reserva é a titular e precisa ser distinta.
+  assert.deepEqual(issue({banco: {examiner: sonnet('medium'), confirmerReserves: [{...sonnet('high'), model: 'claude-opus-5-5', account: '@reserva'}]}}), ['EXAM_TEAM_CONFIRMER_NOT_DISTINCT']);
+  // Uma reserva do confirmador que é o próprio examinador nunca é segunda opinião.
+  assert.deepEqual(issue({banco: {examiner: sonnet('medium'), confirmer: sol, confirmerReserves: [sonnet('medium')]}}), ['EXAM_TEAM_CONFIRMER_NOT_DISTINCT']);
+  // Apelido e label diferentes que nomeiam a mesma conta: a comparação é na conta resolvida.
+  const team = {banco: {examiner: sonnet('medium'), reserves: [], confirmer: sol, confirmerReserves: [sonnet('medium', 'ajust')]}};
+  assert.ok(ExamTeam.safeParse(team).success);
+  assert.throws(() => resolveExamTeam('banco', {...live, examTeam: team}, accounts), (error: Refusal) => error.code === 'EXAM_TEAM_CONFIRMER_NOT_DISTINCT');
+  // O módulo recusado não ganha perfis; os outros seguem.
+  assert.ok(examTeamSeats({...live, examTeam: team}, accounts).length > 0);
+});
+
+test('aviso de login do Codex: só o exp do token é lido, avisa a menos de 24 h e nunca mostra o token', async () => {
+  const jwt = (exp: number) => ['e30', Buffer.from(JSON.stringify({exp, segredo: 'nao-mostrar'})).toString('base64url'), 'assinatura-secreta'].join('.');
+  const now = new Date('2026-11-29T12:00:00Z');
+  const soon = randomUUID(), later = randomUUID(), broken = randomUUID(), claude = randomUUID();
+  const files: Record<string, string> = {
+    [soon]: JSON.stringify({tokens: {access_token: jwt(now.getTime() / 1000 + 5 * 3600)}}),
+    [later]: JSON.stringify({tokens: {access_token: jwt(now.getTime() / 1000 + 48 * 3600)}}),
+    [broken]: 'não é json',
+  };
+  const notices = await codexExamTokenNotices('/contas', [{id: soon, provider: 'codex'}, {id: later, provider: 'codex'},
+    {id: broken, provider: 'codex'}, {id: claude, provider: 'claude'}], now, '/inst.json',
+  async path => { const id = path.split('/')[2]!; if (!files[id]) throw new Error('ENOENT'); return files[id]!; });
+  assert.deepEqual(notices.map(notice => notice.key), ['codex-exam-token:' + soon]);
+  assert.match(notices[0]!.text, /vence em 5 h.*renove o login do Codex.*account-add \/inst\.json codex/);
+  assert.doesNotMatch(JSON.stringify(notices), /assinatura-secreta|nao-mostrar|e30/);
+});
+
+test('perfis só da equipe ficam fora das escolhas genéricas do especialista', async () => {
+  const [regular, teamOnly] = [randomUUID(), randomUUID()];
+  const pool = {query: async (text: string) => text.includes('ac_policy_revisions')
+    ? {rows: [{snapshot: {roles: {specialist: {regular: [regular], emergency: [teamOnly]}}, teamOnlyProfiles: [teamOnly]}}]}
+    : {rows: [{id: regular, model: 'claude-sonnet-5-5', effort: 'high', provider: 'claude', account_id: ajust},
+      {id: teamOnly, model: 'claude-opus-5-5', effort: 'medium', provider: 'claude', account_id: max}]}};
+  const plan = await loadSpecialistExamPlan(pool, randomUUID());
+  assert.deepEqual(plan.reviewerProfileIds, []);
+  assert.equal(plan.examinerProfileId, regular);
+  assert.deepEqual(plan.profiles.map(item => [item.id, item.teamOnly ?? false]), [[regular, false], [teamOnly, true]]);
+});
+
+test('amostra de achados de examinadores diferentes: o confirmador evita a conta e o perfil de todos', async () => {
+  const skipped = 'test.skip("valida pedidos", () => {})';
+  const files = ['src/a.test.ts', 'src/b.test.ts'];
+  const examiners = files.map(() => seatOf('claude', 'claude-sonnet-5-5'));
+  let examined = 0;
+  const targets: unknown[] = [];
+  const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), commit: 'a'.repeat(40), sameProviderConfirmer: true,
+    findings: files.map(file => qaStaticFinding(file, 1, skipped + ';')),
+    map: {files: files.map(file => ({file, code: skipped + ';\n', reason: null})), routes: []},
+    reserve: async (purpose, _avoid, target) => {
+      if (purpose === 'examiner') return {...examiners[examined++ % 2]!, grantId: randomUUID()};
+      targets.push(target);
+      throw new Refusal('MODULE_EXAM_REVIEWER_UNAVAILABLE');
+    },
+    release: async () => {},
+    worker: {run: async call => {
+      const task = JSON.parse(call.task);
+      return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: []});
+    }},
+  });
+  assert.equal(result.coverage.filter(row => row.status === 'lido').length, 2);
+  const sample = targets.find(target => ((target as {examiners?: unknown[]}).examiners?.length ?? 0) > 1) as {examiners: {accountId: string; profileId: string}[]};
+  assert.ok(sample, 'nenhuma chamada de amostra');
+  assert.deepEqual(sample.examiners.map(item => item.accountId).sort(), examiners.map(item => item.accountId).sort());
+  assert.deepEqual(sample.examiners.map(item => item.profileId).sort(), examiners.map(item => item.profileId).sort());
+});
+
+test('espera de cota da equipe: só pela conta do provedor que esgotou, nunca um Claude por padrão', async () => {
+  const titular = seatOf('codex', 'gpt-6.2-sol');
+  let gone = false;
+  const waits: {provider: string; accountId?: string}[] = [];
+  const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), findings: [], commit: 'a'.repeat(40), scope: false,
+    map: {files: [{file: 'src/m.ts', code: body, reason: null}], routes: []},
+    reserve: async () => { if (gone) throw new Refusal('EXAM_TEAM_SEATS_SKIPPED'); return {...titular, grantId: randomUUID()}; },
+    release: async () => {},
+    examinerFallback: () => { gone = true; return true; },
+    waitForClaudeQuota: async context => { waits.push(context); return false; },
+    worker: {run: async () => { throw examJobExited(new Refusal('PROVIDER_USAGE_LIMIT')); }},
+  });
+  assert.equal(waits.length, 0);
+  assert.equal(result.stopped, 'PROVIDER_USAGE_LIMIT');
+  // Quando quem esgotou é Claude, a espera nomeia essa conta.
+  const claudeSeat = seatOf('claude', 'claude-sonnet-5-5');
+  gone = false;
+  await examineFunctionalModule({module: 'qa', intentId: randomUUID(), findings: [], commit: 'a'.repeat(40), scope: false,
+    map: {files: [{file: 'src/m.ts', code: body, reason: null}], routes: []},
+    reserve: async () => { if (gone) throw new Refusal('EXAM_TEAM_SEATS_SKIPPED'); return {...claudeSeat, grantId: randomUUID()}; },
+    release: async () => {},
+    examinerFallback: () => { gone = true; return true; },
+    waitForClaudeQuota: async context => { waits.push(context); return false; },
+    worker: {run: async () => { throw examJobExited(new Refusal('PROVIDER_USAGE_LIMIT')); }},
+  });
+  assert.deepEqual(waits.map(item => [item.provider, item.accountId]), [['claude', claudeSeat.accountId]]);
 });

@@ -1,5 +1,6 @@
 import {loadExamTeam, type ResolvedExamTeam} from './exam-team.ts';
 import {composePersonalModuleExamRuntime, createPassiveExamWorkerFactory} from './module-exam-native.ts';
+import type {PassiveExamWorker} from './verify-runtime.ts';
 import {containFailure} from './failure-log.ts';
 import {findHostCollector,hostCollectorArgs} from './simple-host-tools.ts';
 import {simpleIsolation} from './installation.ts';
@@ -116,7 +117,7 @@ export type PersonalVerificationInput = {
   /** Module 1 exam team (src/exam-team.ts), static exam only. */
   examTeam?: ResolvedExamTeam | null;
   /** Passive module-exam worker for a confirmer that is not Claude. */
-  passiveWorkerFor?: (intentId: string) => VerifyWorker;
+  passiveWorker?: PassiveExamWorker;
 };
 
 /**
@@ -225,7 +226,7 @@ type ReadyVerification = {
   timeLimitMs: number;
   staticPolicy?: StaticCliPolicyGrant;
   examTeam?: ResolvedExamTeam | null;
-  passiveWorkerFor?: (intentId: string) => VerifyWorker;
+  passiveWorker?: PassiveExamWorker;
 };
 
 type ProgressState = {
@@ -303,7 +304,7 @@ function requireReady(input: PersonalVerificationInput): ReadyVerification {
     ...(input.allowedAccountIds !== undefined ? {allowedAccountIds: [...input.allowedAccountIds]} : {}),
     timeLimitMs: chosenTimeLimit(input.timeLimitMs),
     ...(input.examTeam ? {examTeam: input.examTeam} : {}),
-    ...(input.passiveWorkerFor ? {passiveWorkerFor: input.passiveWorkerFor} : {}),
+    ...(input.passiveWorker ? {passiveWorker: input.passiveWorker} : {}),
     staticPolicy: input.url === undefined
       ? heldStaticCliPolicy({worker: input.worker, projectId: input.projectId, commit: input.commit, authority: input.authority}) ?? undefined
       : undefined,
@@ -764,7 +765,7 @@ async function runJob(input: {
       };
       if (ready.staticPolicy && ready.examTeam) {
         verification.examTeam = ready.examTeam;
-        if (ready.passiveWorkerFor) verification.passiveWorkerFor = ready.passiveWorkerFor;
+        if (ready.passiveWorker) verification.passiveWorker = ready.passiveWorker;
         verification.onSeatSkip = seats => {
           state.skippedSeats = [...seats];
           progressWrites = progressWrites.then(() => writePrivateFile(progressPath, renderProgress(state))).catch(() => undefined /* progress is informational */);
@@ -1055,7 +1056,9 @@ function projectOf(config: Installation, projectId: string) {
 
 export async function resolvePersonalVerification(
   argv: readonly string[],
-  deps?: {composeRuntime?: typeof import('./personal-runtime.ts').composePersonalRuntime; docker?: Parameters<typeof installationExamPreflight>[3]},
+  deps?: {composeRuntime?: typeof import('./personal-runtime.ts').composePersonalRuntime; docker?: Parameters<typeof installationExamPreflight>[3];
+    /** Tests: the module-exam runtime of the passive Codex confirmer, instead of the one nativeBootstrap composes. */
+    moduleExamRuntime?: () => Promise<import('./module-exam-native.ts').ModuleExamRuntime>},
 ): Promise<{input: PersonalVerificationInput; close: () => Promise<void>}> {
   const parsed = parseVerifyArgs(argv);
   if (parsed.url !== undefined) dynamicScanPlan(parsed.url);
@@ -1118,9 +1121,10 @@ export async function resolvePersonalVerification(
     // Who examines and confirms module 1 (installation.json examTeam, or the built-in team when the roles are mapped).
     const examTeam = parsed.url === undefined ? await loadExamTeam(ledger.pool, principal, 'seguranca', config) : null;
     const boot = config.nativeBootstrap;
-    const passiveWorkerFor = examTeam && boot?.state === 'active' && examTeam.confirmer.some(item => item.provider !== 'claude')
-      ? createPassiveExamWorkerFactory({ledger, principal, authority, commit,
-        loadRuntime: () => composePersonalModuleExamRuntime(config, ledger, project.allowedAccountIds)}) as (intentId: string) => VerifyWorker
+    const moduleExamRuntime = deps?.moduleExamRuntime
+      ?? (boot?.state === 'active' ? () => composePersonalModuleExamRuntime(config, ledger, project.allowedAccountIds) : undefined);
+    const passiveWorker: PassiveExamWorker | undefined = examTeam && moduleExamRuntime && examTeam.confirmer.some(item => item.provider !== 'claude')
+      ? createPassiveExamWorkerFactory({ledger, principal, authority, commit, loadRuntime: moduleExamRuntime}) as PassiveExamWorker
       : undefined;
     const importExamJobs = parsed.url === undefined && boot?.state === 'active'
       ? async () => securityExamJobsFromStore({
@@ -1161,7 +1165,7 @@ export async function resolvePersonalVerification(
         preflight: installationExamPreflight(config, ledger, simple ? [] : [image], deps?.docker),
         ...(importExamJobs ? {importExamJobs} : {}),
         ...(examTeam ? {examTeam} : {}),
-        ...(passiveWorkerFor ? {passiveWorkerFor} : {}),
+        ...(passiveWorker ? {passiveWorker} : {}),
       },
       close: async () => {
         await ledger.releaseLease(authority!).catch(() => undefined /* an unreleased lease expires by itself */);

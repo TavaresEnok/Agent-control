@@ -98,10 +98,16 @@ export type SecurityVerificationInput = {
   /** Module 1 exam team (src/exam-team.ts), used with the static CLI policy only. The examiner walks its Claude chain and the
    * confirmer its own chain on another account; the high-finding reviewer stays Opus 5.5 medium on the team's Opus seat. */
   examTeam?: ResolvedExamTeam | null;
-  /** Passive worker for a confirmer that is not Claude (Codex): the request alone, no tools, the module-exam isolation. */
-  passiveWorkerFor?: (intentId: string) => VerifyWorker;
+  /** Passive worker for a confirmer that is not Claude (Codex): the request alone, no tools, the module-exam isolation.
+   * `accounts` are the Codex accounts its module-exam runtime really has (nativeBootstrap and project restriction applied). */
+  passiveWorker?: PassiveExamWorker;
   /** Team seats passed over, for the progress file. */
   onSeatSkip?: (seats: readonly string[]) => void;
+};
+
+export type PassiveExamWorker = {
+  accounts(): Promise<ReadonlySet<string>>;
+  workerFor(intentId: string, signal?: AbortSignal): VerifyWorker;
 };
 
 type StaticCliPolicy = {
@@ -523,7 +529,9 @@ async function examine(
   if (input.onPhase) await input.onPhase('confirmacao');
   // Each finding is planned in order first: reused from the journal, left unreviewed for lack of budget, or a live call.
   // The live calls may run several at once (confirmConcurrency); the report is built in the original order either way.
-  type ConfirmPlan = {finding: OpenFinding; high: boolean; key: string | null; outcome?: {confirm: ConfirmResult; verifier: {model: string; provider: string}}};
+  type ConfirmPlan = {finding: OpenFinding; high: boolean; key: string | null; outcome?: {confirm: ConfirmResult; verifier: {model: string; provider: string}};
+    /** Exam team: every confirmer seat was out; the finding stays probable with this code. */
+    teamUnavailable?: string};
   const plans: (ConfirmPlan | {finding: OpenFinding; unreviewed: true})[] = [];
   let plannedCalls = 0;
   for (const finding of open) {
@@ -546,7 +554,9 @@ async function examine(
     plans.push({finding, high, key});
   }
   const live = plans.filter((plan): plan is ConfirmPlan => !('unreviewed' in plan) && !plan.outcome);
-  const width = Math.max(1, Math.min(Math.floor(input.confirmConcurrency ?? 1) || 1, 8));
+  // With an exam team, one worker per module: the team's concurrency (default 1) replaces economy.securityConfirmations.
+  const teamWidth = staticPolicy && input.examTeam ? input.examTeam.concurrency : undefined;
+  const width = Math.max(1, Math.min(Math.floor(teamWidth ?? input.confirmConcurrency ?? 1) || 1, 8));
   const lanes = width > 1 ? Array.from({length: width}, (_, index) => `confirmacao-${index + 1}`) : [];
   await orderedPool(live, width, async plan => {
     const finding = plan.finding;
@@ -557,7 +567,9 @@ async function examine(
     const lane = lanes.shift();
     try {
       const content = await readRepoText(root, finding.file, finding.line, allowedFiles);
-      const reviewed = await reserveAndRun(
+      let reviewed: Awaited<ReturnType<typeof reserveAndRun>>;
+      try {
+      reviewed = await reserveAndRun(
         input,
         capacity,
         intent.id,
@@ -579,6 +591,14 @@ async function examine(
         staticPolicy,
         lane,
       );
+      } catch (error) {
+        // A team confirmer chain with no seat left never fails the whole exam: the finding stays probable, with the code.
+        if (error instanceof Refusal && error.code === TEAM_CONFIRMER_UNAVAILABLE) {
+          plan.teamUnavailable = (error as Refusal & {lastCode?: string}).lastCode ?? error.code;
+          return undefined;
+        }
+        throw error;
+      }
       let confirm;
       try {
         confirm = ConfirmResult.parse(coerceConfirmResult(parseJson(reviewed.output)));
@@ -597,7 +617,7 @@ async function examine(
     } finally {
       if (lane) lanes.push(lane);
     }
-  }, async (plan, outcome) => { plan.outcome = outcome; });
+  }, async (plan, outcome) => { if (outcome) plan.outcome = outcome; });
   for (const plan of plans) {
     const finding = plan.finding;
     if ('unreviewed' in plan || !plan.outcome) {
@@ -615,7 +635,9 @@ async function examine(
         reference: clipSecret(finding.reference, 200) || title,
         where: {file: finding.file, line: finding.line},
         scenario: clipSecret(finding.scenario, 2000) || title,
-        proof: UNREVIEWED_PROOF,
+        proof: 'teamUnavailable' in plan && plan.teamUnavailable
+          ? `Sem revisão independente: nenhum confirmador da equipe de exame disponível (código ${plan.teamUnavailable}). Não é um achado confirmado.`
+          : UNREVIEWED_PROOF,
         suggestion: clipSecret(finding.suggestion, 2000) || 'Rever o ponto.',
         acceptance: REMEDIATION_ACCEPTANCE,
         sources: [...finding.sources, 'sem revisão'].map(source => clipSecret(source, 200)).filter(source => source.length > 0).slice(0, 20),
@@ -747,6 +769,11 @@ function nonEmptySessionId(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
+/** Every seat of the team's confirmer chain is out (quota, login, provider failure or no runtime). */
+const TEAM_CONFIRMER_UNAVAILABLE = 'EXAM_TEAM_CONFIRMER_UNAVAILABLE';
+/** Confirmer failures that take the seat out and hand the finding to the next reserve, never the whole exam. */
+const TEAM_CONFIRMER_SEAT_FAILURES: ReadonlySet<string> = new Set([...EXAM_SEAT_WIDE_FAILURES, 'MODULE_EXAM_PROVIDER_UNAVAILABLE',
+  'MODULE_EXAM_PROVIDER_FAILED', 'MODULE_EXAM_TIMEOUT', 'MODULE_EXAM_SCOPE_MISMATCH']);
 const UNREVIEWED_PROOF = 'Sem revisão independente: o orçamento de chamadas do modelo acabou antes da confirmação. Não é um achado confirmado.';
 const BUDGET_RETRY_NOTE = 'O orçamento de chamadas do modelo acabou antes do reexame individual de alguns arquivos; eles ficaram pendentes.';
 
@@ -789,8 +816,8 @@ async function reserveAndRun(
   const teamChain = team && purpose === 'examiner' ? team.examiner
     : team && purpose === 'reviewer' && !staticHighReviewer && !chosenReviewer ? team.confirmer : null;
   if (team && teamChain) {
-    return runTeamSeat(input, capacity, intentId, purpose, task, processId, trackedCalls, team, teamChain, capacityWait,
-      releaseGrant, staticPolicy!, avoidAccounts, avoidProfiles, lane);
+    return runTeamSeat(input, capacity, intentId, purpose, task, processId, trackedCalls, modelCallBudget, team, teamChain, capacityWait,
+      releaseGrant, staticPolicy!, signal, avoidAccounts, avoidProfiles, lane);
   }
   // Team mode: the high-finding reviewer is the team's Opus 5.5 medium seat (the Max by default), not the policy's first account.
   const teamOpus = team && staticHighReviewer ? team.confirmer.filter(item => item.provider === 'claude'
@@ -827,7 +854,8 @@ async function reserveAndRun(
               // The project chose the reviewer: that model and effort, never the examiner's own profile.
               requiredModel: chosenReviewer.model,
               requiredEffort: chosenReviewer.effort,
-              allowSameAccount: true,
+              // With an exam team the confirmation is always another account's; without one, as before.
+              ...(team ? {avoidReviewerAccountIds: avoidAccounts ?? []} : {allowSameAccount: true}),
               unavailableCode: 'VERIFY_REVIEWER_UNAVAILABLE',
             }
           : {
@@ -841,6 +869,9 @@ async function reserveAndRun(
   try {
     if (input.allowedAccountIds && !input.allowedAccountIds.includes(seat.accountId)) {
       throw new Refusal('PROJECT_ACCOUNTS_UNAVAILABLE', 409);
+    }
+    if (team && chosenReviewer && avoidAccounts?.includes(seat.accountId)) {
+      throw new Refusal('VERIFY_REVIEWER_UNAVAILABLE', 409);
     }
     if (staticExaminer && (seat.provider !== 'claude' || seat.model !== 'claude-sonnet-5-5')) {
       throw new Refusal('MODULE_EXAM_EXAMINER_UNAVAILABLE', 409);
@@ -922,9 +953,9 @@ export function examTeamSkipNotes(input: SecurityVerificationInput): string[] {
  */
 async function runTeamSeat(
   input: SecurityVerificationInput, capacity: Capacity, intentId: string, purpose: 'examiner' | 'reviewer', task: string,
-  processId: string, trackedCalls: {count: number}, team: ResolvedExamTeam, chain: ResolvedExamTeam['examiner'],
+  processId: string, trackedCalls: {count: number}, modelCallBudget: number, team: ResolvedExamTeam, chain: ResolvedExamTeam['examiner'],
   capacityWait: NonNullable<Parameters<typeof reserveExamTeamSeat>[0]['capacityWait']>, releaseGrant: (grantId: string) => Promise<void>,
-  staticPolicy: StaticCliPolicy, avoidAccounts?: readonly string[], avoidProfiles?: readonly string[], lane?: string,
+  staticPolicy: StaticCliPolicy, signal: AbortSignal | undefined, avoidAccounts?: readonly string[], avoidProfiles?: readonly string[], lane?: string,
 ): Promise<{seat: Seat; output: string; sessionId: string | null}> {
   const state = teamState(input);
   const onSkip = (item: ResolvedExamTeam['examiner'][number], reason: string) => {
@@ -933,10 +964,17 @@ async function runTeamSeat(
     state.texts.push(text);
     input.onSeatSkip?.([...state.texts]);
   };
+  // The Codex accounts the passive runtime really has; a failure to load it leaves Codex without runtime (reported as such).
+  const passiveAccounts = purpose === 'reviewer' && input.passiveWorker
+    ? await input.passiveWorker.accounts().catch(() => new Set<string>() /* no runtime: the seat is reported EXAM_TEAM_RUNTIME_UNAVAILABLE */)
+    : new Set<string>();
+  const seatFailures = purpose === 'reviewer' ? TEAM_CONFIRMER_SEAT_FAILURES : EXAM_SEAT_WIDE_FAILURES;
   for (;;) {
+    // Each retry on a reserve is a model call of its own: the budget is checked again.
+    if (trackedCalls.count >= modelCallBudget) throw new Error('VERIFY_MODEL_BUDGET');
     const reserved = await reserveExamTeamSeat({
       capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId, chain,
-      supported: provider => provider === 'claude' || (provider === 'codex' && purpose === 'reviewer' && Boolean(input.passiveWorkerFor)),
+      supported: (provider, accountId) => provider === 'claude' || (provider === 'codex' && passiveAccounts.has(accountId)),
       skip: item => state.skips.has(examSeatKey(item)),
       ...(input.allowedAccountIds !== undefined ? {allowedAccountIds: input.allowedAccountIds} : {}),
       // The second opinion is a fresh session on another account than the examiner's.
@@ -947,6 +985,9 @@ async function runTeamSeat(
       releaseGrant, onSkip,
     }).catch(error => {
       // Every seat of the chain was taken out by this run: the failure that took out the last one stands.
+      if (purpose === 'reviewer' && error instanceof Refusal && (error.code === 'EXAM_TEAM_SEATS_SKIPPED' || error.code === 'VERIFY_REVIEWER_UNAVAILABLE')) {
+        throw Object.assign(new Refusal(TEAM_CONFIRMER_UNAVAILABLE, 409), {lastCode: state.lastCode ?? error.code});
+      }
       if (error instanceof Refusal && error.code === 'EXAM_TEAM_SEATS_SKIPPED') throw new Refusal(state.lastCode ?? 'MODULE_EXAM_EXAMINER_UNAVAILABLE', 409);
       throw error;
     });
@@ -959,7 +1000,7 @@ async function runTeamSeat(
         grantId: seat.grantId, intentId, task: redactText(task, secrets).slice(0, 100_000), repo: input.examRoot ?? input.repoPath,
         writePaths: [] as const,
       });
-      const worker = seat.provider === 'claude' ? input.worker : input.passiveWorkerFor!(intentId);
+      const worker = seat.provider === 'claude' ? input.worker : input.passiveWorker!.workerFor(intentId, signal);
       trackedCalls.count += 1;
       const output = redactText(await worker.run(call), secrets);
       // The Claude native worker records the session it ran, bound to this grant: the high-finding review needs it.
@@ -972,11 +1013,12 @@ async function runTeamSeat(
       thrown = error;
       const code = error instanceof Refusal ? error.code : '';
       const item = chain.find(entry => entry.accountId === seat.accountId && entry.model === seat.model);
-      if (item && EXAM_SEAT_WIDE_FAILURES.has(code)) {
+      if (item && seatFailures.has(code) && !signal?.aborted) {
         state.skips.add(examSeatKey(item));
         state.lastCode = code;
         onSkip(item, code);
         if (chain.some(entry => !state.skips.has(examSeatKey(entry)))) { thrown = undefined; continue; }
+        if (purpose === 'reviewer') throw Object.assign(new Refusal(TEAM_CONFIRMER_UNAVAILABLE, 409), {lastCode: code});
       }
       throw error;
     } finally {
