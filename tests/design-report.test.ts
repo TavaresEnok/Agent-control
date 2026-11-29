@@ -371,15 +371,16 @@ test('recusa segredo AKIA e nao cria arquivo', async () => {
 
 test('o bruto do design é conferido por valor: estrutura nossa passa e valor sob nome de segredo sai mascarado', async () => {
   const hash = 'f'.repeat(64);
+  const digest = 'e'.repeat(64);
   const raw = {schema: 'design-achados-brutos-1', target: 'x', findings: [], ferramentas: ['axe'],
-    receipts: [{inputTokens: 5, outputTokens: 12, key: hash, digest: hash}], password: 'hunter2', credentials: [{value: 'segredo-aninhado'}]};
+    receipts: [{inputTokens: 5, outputTokens: 12, key: hash, digest}], password: 'hunter2', credentials: [{value: 'segredo-aninhado'}]};
   await withTemp(async data => {
     const written = await writeDesignReport(reportInput(data, {raw, captures: []}));
     const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
     const saved = JSON.parse(text) as typeof raw;
     assert.equal(saved.receipts[0]!.inputTokens, 5);
     assert.equal(saved.receipts[0]!.outputTokens, 12);
-    assert.equal(saved.receipts[0]!.digest, hash);
+    assert.equal(saved.receipts[0]!.digest, digest);
     for (const secret of ['hunter2', 'segredo-aninhado']) assert.equal(text.includes(secret), false, secret);
   });
   await withTemp(async data => {

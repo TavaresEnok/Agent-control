@@ -796,7 +796,9 @@ export class VerificationRoundDriver {
       await tx(this.deps.pool, async c => insertSteps(c, round.id, 'correcoes', 'correcao', plan.map(item => ({module: item.step.module,
         detail: {sourceRunId: item.step.runId, probableBudget: item.probableBudget, probableHeld: item.probableHeld},
         ...(sendable.includes(item) ? {} : {status: 'done' as const, outcome: 'PROVAVEIS_RETIDOS'})}))));
-      await this.setPhase(round, 'correcoes', {correction_base_commit: await this.deps.head(round).catch(() => null /* sem o commit base a reverificação trata os arquivos como desconhecidos e reexamina a segurança */)});
+      const moved = await this.setPhase(round, 'correcoes', {correction_base_commit: await this.deps.head(round).catch(() => null /* sem o commit base a reverificação trata os arquivos como desconhecidos e reexamina a segurança */)});
+      // The phase stayed (a module was resumed): the plan is made again when it completes, with the new findings.
+      if (!moved) await this.deps.pool.query(`DELETE FROM ac_verification_round_steps WHERE round_id=$1 AND phase='correcoes'`, [round.id]);
       return;
     }
     if (phase === 'correcoes') {

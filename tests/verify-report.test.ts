@@ -421,8 +421,10 @@ test('recusa qualquer segredo conhecido que sobrou e aceita a máscara', async (
 test('campos nossos com nome de segredo não derrubam o relatório: contagens, hash do diário e rota de autenticação', async () => {
   const hash = 'f'.repeat(64);
   const bruto = {
-    receipts: [{inputTokens: 5, outputTokens: 12, key: hash, digest: hash, cached: false, tokenLimit: null}],
-    map: {authRoute: '/login', keyFile: 'src/a.ts', routes: [{method: 'POST', path: '/login', file: 'src/a.ts', line: 3}]},
+    receipts: [{inputTokens: 5, outputTokens: 12, key: hash, digest: 'e'.repeat(64), cached: false, tokenLimit: null}],
+    meta: {author: 'Fulano', keywords: ['seguranca']},
+    // keyFile would be masked here, and its path with it wherever it repeats (A2): this raw has authRoute only.
+    map: {authRoute: '/login', routes: [{method: 'POST', path: '/login', file: 'src/a.ts', line: 3}]},
   };
   await withTemp(async data => {
     const written = await writeSecurityReport(reportInput(data, {raw: bruto}));
@@ -431,7 +433,8 @@ test('campos nossos com nome de segredo não derrubam o relatório: contagens, h
     assert.equal(saved.receipts[0]!.inputTokens, 5);
     assert.equal(saved.receipts[0]!.outputTokens, 12);
     assert.equal(saved.receipts[0]!.tokenLimit, null);
-    assert.equal(saved.receipts[0]!.digest, hash);
+    assert.equal(saved.receipts[0]!.digest, 'e'.repeat(64));
+    assert.deepEqual(saved.meta, bruto.meta);
     assert.equal(saved.receipts[0]!.key.includes(hash), false, 'a string under a secret-looking key is masked in the raw file');
     assert.deepEqual(saved.map.routes, bruto.map.routes);
     assert.ok(JSON.parse(await readFile(join(written.directory, 'run.json'), 'utf8')));
@@ -460,6 +463,20 @@ test('segredo real no bruto nunca chega ao disco: valor sob nome de segredo masc
     const written = await writeSecurityReport(reportInput(data, {raw: nested}));
     const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
     for (const secret of ['hunter2', 'abc123xyz', 'segredo-aninhado']) assert.equal(text.includes(secret), false, secret);
+  });
+});
+
+test('A1, A2 e A3 no relatório: nome secreto em palavra única, segredo repetido no vizinho e nome de campo sob segredo', async () => {
+  const names = ['adminpassword', 'ADMINPASSWORD', 'apisecret', 'jwtsecret', 'userpass', 'sessiontoken', 'refreshtoken', 'Passwort', 'passwordhash'];
+  const bruto = {
+    ...Object.fromEntries(names.map(name => [name, `hunter2-${name}`])),
+    findings: [{RuleID: 'generic', Secret: 'Xy7hunter2Q', Match: "const x = 'Xy7hunter2Q'"}],
+    tokens: {hunter2secretvalue: 'user1'},
+  };
+  await withTemp(async data => {
+    const written = await writeSecurityReport(reportInput(data, {raw: bruto}));
+    const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
+    for (const secret of [...names.map(name => `hunter2-${name}`), 'Xy7hunter2Q', 'hunter2secretvalue']) assert.equal(text.includes(secret), false, secret);
   });
 });
 

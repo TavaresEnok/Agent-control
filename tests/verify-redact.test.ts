@@ -425,12 +425,13 @@ test('depois de uma chave secreta toda string da subárvore é secreta, em objet
     }
   }
   // Below a secret key, numbers and literals are still not secrets; outside it, plain fields stay.
+  // The key names below a secret key become ordinals: a key name may be the secret itself.
   assert.deepEqual(maskSecretFields({credentials: {port: 5432, enabled: true, none: null}, nome: 'a'}),
-    {credentials: {port: 5432, enabled: true, none: null}, nome: 'a'});
+    {credentials: {'\u20261': 5432, '\u20262': true, '\u20263': null}, nome: 'a'});
 });
 
 test('nome de campo secreto: palavras e compostos conhecidos, sem o padrão sem âncora', () => {
-  for (const name of ['author', 'keywords', 'passed', 'passage', 'tokenizer', 'monkey']) {
+  for (const name of ['author', 'keywords', 'passed', 'passage', 'Author', 'keyword_list']) {
     assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), false, name);
     assert.deepEqual(maskSecretFields({[name]: 'valor comum'}), {[name]: 'valor comum'}, name);
   }
@@ -438,4 +439,32 @@ test('nome de campo secreto: palavras e compostos conhecidos, sem o padrão sem 
     assert.equal(jsonHasKnownSecret({[name]: 'valor comum'}), true, name);
     assert.equal(JSON.stringify(maskSecretFields({[name]: 'valor comum'})).includes('valor comum'), false, name);
   }
+});
+
+test('A1: nome secreto em palavra única é mascarado; A2: o valor some também dos vizinhos; A3: nome de campo sob segredo some', () => {
+  for (const name of ['adminpassword', 'ADMINPASSWORD', 'apisecret', 'jwtsecret', 'userpass', 'sessiontoken', 'refreshtoken', 'Passwort',
+    'passwordhash', 'senha', 'sessionid']) {
+    assert.equal(jsonHasKnownSecret({[name]: 'hunter2'}), true, name);
+    for (const out of [maskSecretFields({[name]: 'hunter2'}), redactJsonSecrets({[name]: 'hunter2'})]) {
+      assert.equal(JSON.stringify(out).includes('hunter2'), false, name);
+      assert.equal(jsonHasKnownSecret(out), false, name);
+    }
+  }
+  const gitleaks = {findings: [{RuleID: 'generic', Secret: 'Xy7hunter2Q', Match: "const x = 'Xy7hunter2Q'"}], nota: 'visto Xy7hunter2Q', ['Xy7hunter2Q']: 1};
+  for (const out of [maskSecretFields(gitleaks), redactJsonSecrets(gitleaks)]) {
+    assert.equal(JSON.stringify(out).includes('Xy7hunter2Q'), false);
+    assert.equal(jsonHasKnownSecret(out), false);
+  }
+  const keyed = {tokens: {hunter2secretvalue: 'user1'}, outro: 'hunter2secretvalue aqui'};
+  assert.equal(jsonHasKnownSecret(keyed), true);
+  for (const out of [maskSecretFields(keyed), redactJsonSecrets(keyed)]) {
+    assert.equal(JSON.stringify(out).includes('hunter2secretvalue'), false);
+    assert.equal(jsonHasKnownSecret(out), false);
+  }
+  // Still in clear: numbers, our digest, author and keywords. Still refused: known shapes.
+  const ours = maskSecretFields({inputTokens: 5, digest: 'e'.repeat(64), author: 'Fulano', keywords: ['a'], key: 'f'.repeat(64)}) as Record<string, unknown>;
+  assert.deepEqual({inputTokens: ours.inputTokens, digest: ours.digest, author: ours.author, keywords: ours.keywords},
+    {inputTokens: 5, digest: 'e'.repeat(64), author: 'Fulano', keywords: ['a']});
+  assert.equal(jsonHasKnownSecret(ours), false);
+  for (const value of [{a: ghp}, {password: ghp}, {x: 'AKIAIOSFODNN7EXAMPLE'}]) assert.equal(jsonHasKnownSecret(maskSecretFields(value)), true);
 });

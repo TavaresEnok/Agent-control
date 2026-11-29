@@ -52,14 +52,23 @@ test('a contagem por gravidade mostra o total e os confirmados, e a tabela por r
 
 test('o bruto dos módulos 2 a 9 é conferido por valor: estrutura nossa passa, segredo real nunca chega ao arquivo', () => {
   const hash = 'f'.repeat(64);
-  const ours = {coverage: [{tool: 'x', version: '1', status: 'ok', detail: 'd'}], findings: [], receipts: [{inputTokens: 5, key: hash, digest: hash}]};
+  const ours = {coverage: [{tool: 'x', version: '1', status: 'ok', detail: 'd'}], findings: [], receipts: [{inputTokens: 5, key: hash, digest: 'e'.repeat(64)}]};
   const body = moduleRawBody(ours);
   const saved = JSON.parse(body) as typeof ours;
   assert.equal(saved.receipts[0]!.inputTokens, 5);
-  assert.equal(saved.receipts[0]!.digest, hash);
+  assert.equal(saved.receipts[0]!.digest, 'e'.repeat(64));
   assert.deepEqual(saved.coverage, ours.coverage);
   assert.equal(moduleRawBody({password: {value: 'hunter2'}}).includes('hunter2'), false);
   const refused = (error: unknown) => error instanceof Refusal && error.code === 'VERIFY_SECRET_IN_REPORT';
   assert.throws(() => moduleRawBody({findings: [{evidence: `ghp_${'a'.repeat(20)}`}]}), refused);
   assert.throws(() => moduleRawBody({password: 'AKIAIOSFODNN7EXAMPLE'}), refused);
+});
+
+test('módulos: nome secreto em palavra única, segredo repetido no vizinho e nome de campo sob segredo nunca saem em claro', () => {
+  const body = moduleRawBody({adminpassword: 'hunter2', findings: [{Secret: 'Xy7hunter2Q', Match: "const x = 'Xy7hunter2Q'"}],
+    tokens: {hunter2secretvalue: 'user1'}, author: 'Fulano', keywords: ['a']});
+  for (const secret of ['hunter2', 'Xy7hunter2Q', 'hunter2secretvalue']) assert.equal(body.includes(secret), false, secret);
+  const saved = JSON.parse(body) as {author: string; keywords: string[]};
+  assert.equal(saved.author, 'Fulano');
+  assert.deepEqual(saved.keywords, ['a']);
 });

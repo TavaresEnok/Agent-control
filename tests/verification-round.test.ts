@@ -358,6 +358,7 @@ test('a resume that lands while the phase completes keeps the phase: the transit
       while (h.live.length) await h.finish(h.live[0]!.module);
       assert.ok(resumed, 'the phase reached its completion');
       assert.equal((await roundRow(db.ledger, round.id)).phase, 'modulos', 'the phase did not advance past the resumed module');
+      assert.equal((await roundSteps(db.ledger.pool, round.id)).filter(item => item.phase === 'correcoes').length, 0, 'the stale plan is dropped');
       const step = await stepRow(db.ledger, round.id, 'seguranca');
       assert.ok(step.status === 'pending' || step.status === 'running', step.status);
       assert.ok(!h.notices.some(item => item.localId.endsWith('-fase-correcoes')));

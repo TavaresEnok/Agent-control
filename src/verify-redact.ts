@@ -169,12 +169,25 @@ export function redactJsonDocument(text: string): string | null {
 }
 
 // Compound names written as one lowercase word, where isSecretKey sees no separate word. Compared without separators.
-const SECRET_COMPOUNDS = new Set(['authorization', 'authtoken', 'accesstoken', 'apikey', 'accesskey', 'secretkey', 'privatekey',
-  'clientsecret', 'dbpassword', 'connectionstring', 'pwd']);
+const SECRET_COMPOUNDS = new Set(['authorization', 'authtoken', 'authcode', 'accesstoken', 'apikey', 'accesskey', 'secretkey',
+  'privatekey', 'clientsecret', 'dbpassword', 'connectionstring', 'passcode', 'passkey', 'pwd', 'sessionid', 'sessionkey', 'cookie', 'bearer']);
+// Strong words name a secret anywhere in the key: adminpassword, ADMINPASSWORD, jwtsecret, refreshtoken, Passwort, passwordhash.
+// `senha` is the Portuguese word: the projects examined here are written in it.
+const STRONG_SECRET_PARTS = ['passw', 'passphrase', 'secret', 'token', 'credential', 'pwd', 'authorization', 'senha'];
+// Weak words name a secret as a whole word (isSecretKey) or at the end of the key (userpass, oauth, dbkey). As the prefix of a
+// longer word they do not: author, keywords, passed and passage stay in clear.
+const WEAK_SECRET_END = /(?:key|auth|pass)(?![a-z])/;
+const KEY_MASK = /^…\d+$/u;
 
-/** The key names a secret by its words (`apiKey`, `client_secret`) or as a known compound (`apikey`, `Authorization`). */
+/**
+ * The key names a secret. Every name the old assignment pattern matched is covered, except a weak word used as the prefix of a
+ * longer word (author, keywords), which is what made that pattern refuse our own reports.
+ */
 function isSecretName(key: string): boolean {
-  return isSecretKey(key) || SECRET_COMPOUNDS.has(key.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const lower = key.toLowerCase();
+  const joined = lower.replace(/[^a-z0-9]/g, '');
+  return isSecretKey(key) || SECRET_COMPOUNDS.has(joined) || STRONG_SECRET_PARTS.some(part => joined.includes(part))
+    || WEAK_SECRET_END.test(lower);
 }
 
 /**
@@ -186,38 +199,66 @@ function isSecretString(value: unknown, underSecret: boolean): value is string {
   return underSecret && typeof value === 'string' && secretText(value) !== null;
 }
 
-function maskJson(value: unknown, underSecret: boolean, text: (value: string) => string, keepKnown: boolean): unknown {
-  if (Array.isArray(value)) return value.map(item => maskJson(item, underSecret, text, keepKnown));
+/**
+ * The values maskJson will mask, to be masked again wherever else they appear: a gitleaks `Match` repeats its `Secret`.
+ * The same rule and the same minimum length (PROPAGATE_MIN_LENGTH) as redactJsonDocument: a shorter value is a common word or
+ * path (`admin`, `/login`) and masking it in every other string would eat the report. A short value is still masked under its
+ * own key, and the text patterns still catch `password = "x"` in a neighbour.
+ */
+function collectMasked(value: unknown, underSecret: boolean, keepKnown: boolean, found: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectMasked(item, underSecret, keepKnown, found);
+  } else if (value !== null && typeof value === 'object') {
+    for (const [name, item] of Object.entries(value)) {
+      if (underSecret && name.length >= PROPAGATE_MIN_LENGTH) found.add(name);
+      collectMasked(item, underSecret || isSecretName(name), keepKnown, found);
+    }
+  } else if (isSecretString(value, underSecret) && value.length >= PROPAGATE_MIN_LENGTH && !(keepKnown && hasKnownSecret(value))) {
+    found.add(value);
+  }
+}
+
+function maskJson(value: unknown, underSecret: boolean, text: (value: string) => string, keepKnown: boolean, found: readonly string[]): unknown {
+  if (Array.isArray(value)) return value.map(item => maskJson(item, underSecret, text, keepKnown, found));
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
+    let ordinal = 0;
     for (const [name, item] of Object.entries(value)) {
+      // Below a secret key a key name may be the secret itself ({"tokens":{"<secret>":"user1"}}): it becomes an ordinal.
+      const outName = underSecret ? `…${++ordinal}` : text(redactText(name, found));
       // defineProperty: a plain assignment to "__proto__" would swap the prototype and drop the field.
-      Object.defineProperty(out, text(name), {value: maskJson(item, underSecret || isSecretName(name), text, keepKnown),
+      Object.defineProperty(out, outName, {value: maskJson(item, underSecret || isSecretName(name), text, keepKnown, found),
         enumerable: true, writable: true, configurable: true});
     }
     return out;
   }
   if (isSecretString(value, underSecret) && !(keepKnown && hasKnownSecret(value))) return masked(value);
-  return typeof value === 'string' ? text(value) : value;
+  return typeof value === 'string' ? text(redactText(value, found)) : value;
+}
+
+function maskDocument(value: unknown, text: (value: string) => string, keepKnown: boolean): unknown {
+  const found = new Set<string>();
+  collectMasked(value, false, keepKnown, found);
+  return maskJson(value, false, text, keepKnown, [...found]);
 }
 
 /**
- * Masks every string under a secret-looking key and leaves the rest as it is. A known shape stays, so the check that follows
- * refuses the whole file. Input must be plain JSON data.
+ * Masks every string under a secret-looking key, and that same value wherever else it appears, and leaves the rest as it is.
+ * A known shape stays, so the check that follows refuses the whole file. Input must be plain JSON data.
  */
 export function maskSecretFields(value: unknown): unknown {
-  return maskJson(value, false, text => text, true);
+  return maskDocument(value, text => text, true);
 }
 
 /** maskSecretFields plus the text patterns over every other string and key. Input must be plain JSON data. */
 export function redactJsonSecrets(value: unknown): unknown {
-  return maskJson(value, false, text => redactUnknownSecrets(text), false);
+  return maskDocument(value, text => redactUnknownSecrets(text), false);
 }
 
 /**
- * True when a JSON value holds a live secret: a known shape in any string or key, or a string under a secret-looking key.
- * Checked value by value, never over the serialized text: there the assignment pattern matches our own structure, such as
- * `"inputTokens": 5` or `"key": "<sha256>"`, and refused a whole report.
+ * True when a JSON value holds a live secret: a known shape in any string or key, a string under a secret-looking key, or a key
+ * name below one that was not masked. Checked value by value, never over the serialized text: there the assignment pattern
+ * matches our own structure, such as `"inputTokens": 5` or `"key": "<sha256>"`, and refused a whole report.
  */
 export function jsonHasKnownSecret(value: unknown): boolean {
   const pending: {underSecret: boolean; value: unknown}[] = [{underSecret: false, value}];
@@ -237,7 +278,7 @@ export function jsonHasKnownSecret(value: unknown): boolean {
       continue;
     }
     for (const [name, item] of Object.entries(current.value)) {
-      if (hasKnownSecret(name)) return true;
+      if (hasKnownSecret(name) || (current.underSecret && !KEY_MASK.test(name))) return true;
       pending.push({underSecret: current.underSecret || isSecretName(name), value: item});
     }
   }
