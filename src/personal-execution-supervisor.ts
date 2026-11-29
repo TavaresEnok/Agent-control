@@ -179,7 +179,9 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
    }
    await rm(join(p.root,'cli-tmp'),{recursive:true,force:true});
    await rm(join(p.root,'host-job.json'),{force:true});
-   await writeFile(join(p.root,'worker-terminal.log'),(result.failureCode??'completed')+'\n',{mode:0o600});
+   // The worker's own log keeps its masked failure tail when it names the same result.
+   const log=join(p.root,'worker-terminal.log'),status=result.failureCode??'completed';
+   if((await readFile(log,'utf8').catch(()=>'')).split('\n',1)[0]!==status)await writeFile(log,status+'\n',{mode:0o600});
    const physical={isolation:'simple',jobId:input.jobId,...this.launcher(row),state:'exited',exitCode:result.exitCode,workerExitCode:result.exitCode,normalizedTokensUsed:result.normalizedTokensUsed,failureCode:result.failureCode};
    const payload={schemaVersion:1,isolation:'simple',jobId:input.jobId,intentId:input.intentId,grantId:input.grantId,contextId:authority.contextId,
     sessionId:input.sessionId,accountId:row.account_id,profileId:row.profile_id,profileDigest:row.profile_digest,epoch:Number(row.manager_epoch),

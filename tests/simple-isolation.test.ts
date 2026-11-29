@@ -9,7 +9,9 @@ import {test} from 'node:test';
 import {simpleIsolation,loadInstallation} from '../src/installation.ts';
 import {discardableTempContents,oldTestVolume,removableSimpleImage,simpleJobRetention,simpleTempRetention} from '../src/personal-simple-retention.ts';
 import {NativeExecutionRequest} from '../src/native-execution-shared.ts';
-import {runSimpleWorker,type HostJob} from '../src/simple-execution-worker.ts';
+import {cliErrorText,runSimpleWorker,type HostJob} from '../src/simple-execution-worker.ts';
+import {claudeLimitFromText} from '../src/quota-exhaustion.ts';
+import {Refusal} from '../src/contracts.ts';
 import {linkReadonlyCheckout,pinReadonlyCheckout,releaseIdleSharedWorktrees,sharedSimpleWorktree,worktreeGit} from '../src/simple-worktree.ts';
 import {isSecretClassBasename,replaceSecretClassFiles} from '../src/verify-redact.ts';
 import {stripExamHostileConfig} from '../src/verify-exam-isolation.ts';
@@ -59,6 +61,33 @@ test('failed or canceled jobs release the checkout and keep their result',async(
   await runSimpleWorker(f.job,f.spec,async()=>{throw new Error('canceled');});
   assert.ok(!existsSync(join(f.job,'work')));
   assert.equal(JSON.parse(await readFile(join(f.job,'output','execution-result.json'),'utf8')).exitCode,1);
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
+test('the model answer never turns a failed CLI run into PROVIDER_USAGE_LIMIT; the provider error still does',()=>{
+ const answer=JSON.stringify({type:'result',subtype:'success',is_error:false,result:'{"findings":[{"title":"Login sem rate limit"}]}'});
+ assert.ok(claudeLimitFromText([answer]),'the raw stdout reads as a limit');
+ assert.equal(cliErrorText('claude',answer),'');
+ assert.equal(claudeLimitFromText(['',cliErrorText('claude',answer)]),null);
+ const refused=JSON.stringify({type:'result',is_error:true,result:'Claude AI usage limit reached|1764460800'});
+ assert.ok(claudeLimitFromText([cliErrorText('claude',refused)]));
+ assert.equal(cliErrorText('claude','plain failure'),'plain failure');
+ const events=[{type:'item.completed',item:{type:'agent_message',text:'sem rate limit no login'}},{type:'turn.failed',error:{message:'stream disconnected'}}].map(e=>JSON.stringify(e)).join('\n');
+ assert.equal(cliErrorText('codex',events),'stream disconnected');
+});
+
+test('a failed job keeps a short masked tail of the provider error in worker-terminal.log',async()=>{
+ const f=await fixture();
+ try{
+  const lines=[...Array.from({length:10},(_,i)=>'linha antiga '+i),'API Error: 429 rate_limit_error token fixture-account-private-value','ghp_'+'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'];
+  await runSimpleWorker(f.job,f.spec,async()=>{throw Object.assign(new Refusal('PROVIDER_USAGE_LIMIT'),{diagnostic:lines.join('\n')});});
+  const log=await readFile(join(f.job,'worker-terminal.log'),'utf8');
+  assert.equal(log.split('\n')[0],'PROVIDER_USAGE_LIMIT');
+  assert.match(log,/429 rate_limit_error/);
+  assert.doesNotMatch(log,/fixture-account-private-value/);
+  assert.doesNotMatch(log,/a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8/);
+  assert.ok(log.split('\n').filter(Boolean).length<=7);
+  assert.equal(JSON.parse(await readFile(join(f.job,'output','execution-result.json'),'utf8')).failureCode,'PROVIDER_USAGE_LIMIT');
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 

@@ -17,6 +17,7 @@ import {providerFailureCode} from './exam-login.ts';
 import {CLAUDE_NO_AUTO_MEMORY_ENV} from './claude-hardening.ts';
 import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs,geminiLandlockOptions,readGeminiOutput} from './gemini-cli.ts';
 import {basename} from 'node:path';
+import {redactText,redactUnknownSecrets} from './verify-redact.ts';
 
 export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok'|'gemini';model:string;effort:string};
 
@@ -59,6 +60,27 @@ export function simpleCliArgs(job:HostJob,cwd:string,task:string){
  return args;
 }
 
+/** The CLI's own error text from its stdout. The model's answer is never read for a limit: an exam that writes about a
+ * missing "rate limit" is a finding, not a quota stop. Claude prints one JSON reply (its `result` counts only when
+ * `is_error`), Codex prints JSONL events (only `error` and `turn.failed` count); other stdout is kept as it is. */
+export function cliErrorText(provider:HostJob['provider'],out:string){
+ const text=out.trim();
+ if(provider==='claude'){
+  try{const reply=JSON.parse(text);if(reply&&typeof reply==='object'&&!Array.isArray(reply))return reply.is_error?String(reply.result??''):'';}catch{/* plain text: the CLI's own message */}
+  return text;
+ }
+ if(provider==='codex')return text.split('\n').map(line=>{
+  try{const event=JSON.parse(line);return event?.type==='error'?String(event.message??''):event?.type==='turn.failed'?String(event.error?.message??''):'';}catch{return line;}
+ }).filter(Boolean).join('\n');
+ return text;
+}
+
+/** The last lines of a failure, for worker-terminal.log. Raw here; runSimpleWorker masks them before writing. */
+export function failureTail(texts:readonly string[]){
+ return texts.join('\n').split('\n').map(line=>line.trim()).filter(Boolean).slice(-6).map(line=>line.slice(0,300)).join('\n');
+}
+const cliFailure=(code:string,texts:readonly string[])=>Object.assign(new Refusal(code),{diagnostic:failureTail(texts)});
+
 async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  const {input,provider,home}=job;
  const writer=input.role==='programmer';
@@ -78,7 +100,8 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
   const child=execFile(confined?'/usr/bin/python3':command,confined?['-I','-S',wrapper,...landlock,command,...args]:args,{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
    // agy reports its own failures in the JSON reply on stdout; it is read below.
    if(provider==='gemini'){geminiReply={out,err,code:error?(typeof error.code==='number'?error.code:1):0};done(out);return;}
-   if(error){const limit=claudeLimitFromText([err,out]);fail(new Refusal(limit?.failureCode??providerFailureCode(err)??'EXECUTION_NATIVE_FAILED'));}
+   if(error){const reply=cliErrorText(provider,out),limit=claudeLimitFromText([err,reply]);
+    fail(cliFailure(limit?.failureCode??providerFailureCode(err)??'EXECUTION_NATIVE_FAILED',[err,reply]));}
    else done(out);
   });
   child.stdin?.on('error',()=>{});child.stdin?.end(provider==='grok'||provider==='gemini'?'':task);
@@ -92,7 +115,7 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
   output=read.output;tokens=read.tokensUsed;usageCounters=read.counters;
  }else if(provider==='claude'){
   const reply=JSON.parse(output);
-  if(reply.is_error)throw new Refusal(claudeLimitFromText([String(reply.result)])?.failureCode??'EXECUTION_NATIVE_FAILED');
+  if(reply.is_error)throw cliFailure(claudeLimitFromText([String(reply.result)])?.failureCode??'EXECUTION_NATIVE_FAILED',[String(reply.result)]);
   output=reply.structured_output===undefined?String(reply.result??''):JSON.stringify(reply.structured_output);
   const u=reply.usage;
   if(u){usageCounters={input:u.input_tokens??null,output:u.output_tokens??null,cache:(u.cache_creation_input_tokens??0)+(u.cache_read_input_tokens??0),reasoning:null};
@@ -132,11 +155,11 @@ export async function finalizeSimpleWork(repo:string,worktree:TrustedWorktree,in
 export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
  const input=NativeExecutionRequest.parse(job.input);
  const dir=join(root,'output'),work=join(root,'work'),scratch=join(root,'cli-tmp');
- let release:(()=>Promise<unknown>)|undefined,worktree:TrustedWorktree|undefined;
+ let release:(()=>Promise<unknown>)|undefined,worktree:TrustedWorktree|undefined,secrets:string[]=[],diagnostic='';
  let result:ReturnType<typeof Result.parse>={schemaVersion:1,jobId:input.jobId,output:'',exitCode:1,failureCode:'EXECUTION_NATIVE_FAILED',nativeSessionId:null,normalizedTokensUsed:null,usageWindows:null};
  try{
   await mkdir(scratch,{mode:0o700});
-  const secrets=await readMountedCredentialSecrets(job.provider,job.home);
+  secrets=await readMountedCredentialSecrets(job.provider,job.home);
   assertNoNativeTaskSecrets(input.task,secrets);
   let cwd=work;
   if(input.role==='programmer'){
@@ -157,12 +180,17 @@ export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
    await writeFile(join(dir,'artifact.json'),JSON.stringify(artifact),{flag:'wx',mode:0o600});
   }
   result=Result.parse({...result,...response,output:redactSecrets(response.output,secrets),exitCode:0,failureCode:null});
- }catch(error){result.failureCode=error instanceof Refusal?error.code:'EXECUTION_NATIVE_FAILED';}
+ }catch(error){
+  result.failureCode=error instanceof Refusal?error.code:'EXECUTION_NATIVE_FAILED';
+  // A short, masked tail of the provider's own error, so the next PROVIDER_USAGE_LIMIT or failure can be explained.
+  const raw=(error as {diagnostic?:unknown}).diagnostic;
+  if(typeof raw==='string'&&raw)diagnostic=redactUnknownSecrets(redactSecrets(redactText(failureTail([raw]),secrets),secrets)).slice(0,2000);
+ }
  finally{try{await release?.();}finally{await rm(scratch,{recursive:true,force:true});}}
  const pending=join(dir,'result.pending');
  await writeFile(pending,JSON.stringify(result),{mode:0o600});
  await rename(pending,join(dir,'execution-result.json'));
- await writeFile(join(root,'worker-terminal.log'),(result.failureCode??'completed')+'\n',{mode:0o600});
+ await writeFile(join(root,'worker-terminal.log'),(result.failureCode??'completed')+'\n'+(diagnostic?diagnostic+'\n':''),{mode:0o600});
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){

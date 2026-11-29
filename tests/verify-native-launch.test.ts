@@ -258,6 +258,26 @@ test('createRecheckNativeWorker usa a reserva de reviewer e ignora a concessão 
   assert.equal(retired, true);
 });
 
+test('job nativo que falha com código devolve a falha, não uma resposta vazia, para a equipe passar à reserva', async () => {
+  for (const code of ['PROVIDER_USAGE_LIMIT', 'exam_login_stale']) {
+    const asked = call();
+    let retired = 0;
+    const chosen = supervisor(asked.accountId, {
+      async start() { return {state: 'running'}; },
+      async reconcile() { return {state: 'failed', output: '', failureCode: code}; },
+      async retireTerminal() { retired += 1; return {state: 'removed'}; },
+    });
+    const worker = createCapacityNativeWorker({supervisors: [chosen], principal: 'owner', authority: authority(), ledger, base, wait: async () => {}});
+    await assert.rejects(() => worker.run(asked), (error: unknown) => {
+      assert.ok(error instanceof Refusal);
+      assert.equal(error.code, code.toUpperCase());
+      assert.equal((error as {examJobExited?: unknown}).examJobExited, true);
+      return true;
+    });
+    assert.equal(retired, 1);
+  }
+});
+
 test('timeout só solta a concessão depois de parar e confirmar a saída', async () => {
   const asked = call();
   const events: string[] = [];

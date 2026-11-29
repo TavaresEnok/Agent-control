@@ -2,6 +2,8 @@ import {pollSchedule} from './manager-discipline.ts';
 import {randomUUID} from 'node:crypto';
 import {Capacity} from './capacity.ts';
 import {Id, Refusal, type Authority} from './contracts.ts';
+import {preLaunchFailureCode} from './exam-breaker.ts';
+import {safeFailureCode} from './exam-login.ts';
 import {reserveSpecialistExamSeat} from './exam-provider.ts';
 import type {Ledger} from './ledger.ts';
 import {buildReadonlyExamRequest} from './verify-personal-worker.ts';
@@ -71,6 +73,8 @@ export type SecurityExamSupervisor = {
     output?: string;
     sessionId?: unknown;
     receipt?: unknown;
+    /** The worker's failure code of a failed terminal job (PROVIDER_USAGE_LIMIT, PROVIDER_AUTH_FAILED, ...). */
+    failureCode?: unknown;
   }>;
   retireTerminal(principal: string, authority: Authority, jobId: string): Promise<unknown>;
   /** Authenticates a receipt under this supervisor's own key. A supervisor that cannot vouch for a receipt proves nothing. */
@@ -95,7 +99,7 @@ async function observeExam(
   request: SecurityExamRequest,
   wait: Wait,
   poll: Poll = LEGACY_POLL,
-): Promise<{state: string; output?: string; sessionId?: unknown; receipt?: unknown}> {
+): Promise<{state: string; output?: string; sessionId?: unknown; receipt?: unknown; failureCode?: unknown}> {
   await supervisor.start(principal, authority, request);
   for (let attempt = 0; attempt < poll.attempts; attempt += 1) {
     const outcome = await supervisor.reconcile(principal, authority, request);
@@ -200,7 +204,7 @@ async function finishExam(
   identity?: {accountId: string; profileId: string},
   poll: Poll = LEGACY_POLL,
 ): Promise<{output: string; verifiedSessionId: string | null}> {
-  let outcome: {state: string; output?: string; sessionId?: unknown; receipt?: unknown};
+  let outcome: {state: string; output?: string; sessionId?: unknown; receipt?: unknown; failureCode?: unknown};
   try {
     outcome = await observeExam(supervisor, principal, authority, request, wait, poll);
   } catch (error) {
@@ -219,6 +223,12 @@ async function finishExam(
     throw error;
   }
   const retired = await supervisor.retireTerminal(principal, authority, request.jobId);
+  // A failed job with a failure code is a failure, never an empty answer: the exam team takes the seat out on
+  // PROVIDER_USAGE_LIMIT and moves to the reserve instead of paying again for the same refused call. The supervisor already
+  // sealed the receipt and released the grant, so the job is proven gone.
+  if (outcome.state === 'failed' && typeof outcome.failureCode === 'string' && outcome.failureCode) {
+    throw Object.assign(new Refusal(safeFailureCode(preLaunchFailureCode(outcome.failureCode), 'MODULE_EXAM_PROVIDER_FAILED')), {examJobExited: true});
+  }
   return {
     output: outcome.output ?? '',
     verifiedSessionId: identity
