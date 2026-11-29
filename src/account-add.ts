@@ -161,7 +161,7 @@ async function runClaudeLogin(staging:string,options:DeviceLoginOptions){
 
 /** The agy login as the product reads it: a private regular token file, not a symlink. Its contents are never read here. */
 async function assertGeminiLoginSaved(home:string){
- const info=await lstat(join(home,GEMINI_TOKEN_FILE)).catch(()=>undefined);
+ const info=await lstat(join(home,GEMINI_TOKEN_FILE)).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
  if(!info?.isFile()||info.nlink!==1||(info.mode&0o077)!==0||info.uid!==process.geteuid?.())throw new Refusal('GEMINI_LOGIN_NOT_SAVED',409);
 }
 

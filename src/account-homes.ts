@@ -22,7 +22,7 @@ function assertAdoptableName(name:string){
 /** No symlink anywhere under the CLI's state folders. The one exception is agy's own log pointer
  * `.gemini/antigravity-cli/cli.log`, a relative link to a file name in its `log/` folder. */
 async function assertNoLinks(base:string,relative:string,depth=0):Promise<void>{
- const path=join(base,relative),info=await lstat(path).catch(()=>undefined);
+ const path=join(base,relative),info=await lstat(path).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
  if(!info)return;
  if(info.isSymbolicLink()){
   if(relative==='.gemini/antigravity-cli/cli.log'&&/^log\/[A-Za-z0-9._-]+$/.test(await readlink(path)))return;
@@ -61,7 +61,7 @@ async function assertAdoptableHome(path:string,root:Identity,uid:string,required
  let current=path;
  for(const [index,part] of parts.entries()){
   current=join(current,part);
-  const step=await lstat(current,{bigint:true}).catch(()=>undefined);
+  const step=await lstat(current,{bigint:true}).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
   if(!step)throw new Refusal('ACCOUNT_ADOPT_LOGIN_MISSING');
   if(step.isSymbolicLink()||String(step.uid)!==uid)throw new Refusal('ACCOUNT_ADOPT_SOURCE_UNSAFE');
   const last=index===parts.length-1;

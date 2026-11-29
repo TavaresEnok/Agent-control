@@ -157,7 +157,7 @@ export function geminiSettingsRisks(text:string):string[]{
 
 async function walk(home:string,relative:string,out:string[],links:string[],depth=0){
  if(volatile(relative))return;
- const path=join(home,relative),info=await lstat(path).catch(()=>undefined);
+ const path=join(home,relative),info=await lstat(path).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
  if(!info)return;
  if(info.isSymbolicLink()){
   if(relative===GEMINI_LOG_LINK&&/^log\/[A-Za-z0-9._-]+$/.test(await readlink(path)))return;
@@ -189,22 +189,22 @@ export async function geminiConfigState(home:string):Promise<{present:string[];d
   const parts=root.split('/');
   let ok=true;
   for(let index=1;index<parts.length;index++){
-   const step=await lstat(join(home,...parts.slice(0,index))).catch(()=>undefined);
+   const step=await lstat(join(home,...parts.slice(0,index))).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
    if(step&&(!step.isDirectory()||step.isSymbolicLink())){links.push(parts.slice(0,index).join('/'));ok=false;break;}
   }
   if(ok)await walk(home,root,entries,links);
  }
  for(const relative of GEMINI_CONFIG_FILES){
-  const info=await lstat(join(home,relative)).catch(()=>undefined);
+  const info=await lstat(join(home,relative)).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
   if(!info||(info.isFile()&&!info.size))continue;
   if(!info.isFile()||!relative.endsWith('mcp_config.json')||mcpNamesServer(await readFile(join(home,relative),'utf8')))present.push(relative);
  }
  for(const relative of GEMINI_CONFIG_DIRS){
-  const info=await lstat(join(home,relative)).catch(()=>undefined);
+  const info=await lstat(join(home,relative)).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
   if(info&&(!info.isDirectory()||(await readdir(join(home,relative))).length))present.push(relative);
  }
  for(const relative of ['.gemini/antigravity-cli/settings.json','.gemini/settings.json']){
-  const info=await lstat(join(home,relative)).catch(()=>undefined);
+  const info=await lstat(join(home,relative)).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
   if(!info)continue;
   if(!info.isFile()){present.push(relative);continue;}
   present.push(...geminiSettingsRisks(await readFile(join(home,relative),'utf8')).map(key=>relative+':'+key));
@@ -217,7 +217,7 @@ export async function geminiConfigState(home:string):Promise<{present:string[];d
 export async function geminiSourceBinary(path=process.env.PATH??''){
  for(const dir of path.split(':').filter(item=>item.startsWith('/'))){
   const candidate=join(dir,GEMINI_BIN);
-  const info=await stat(candidate).catch(()=>undefined);
+  const info=await stat(candidate).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
   if(info?.isFile()&&info.mode&0o111)return realpath(candidate);
  }
  throw new Refusal('GEMINI_CLI_MISSING');
@@ -277,7 +277,7 @@ export async function verifyGeminiPinnedCopy(dataDirectory:string,accountId:stri
  * runs. GEMINI_CLI_CHANGED for a missing pin or copy, GEMINI_ACCOUNT_CONFIG_PRESENT otherwise. */
 export async function assertGeminiPinned(dataDirectory:string,accountId:string,home:string){
  const pin=await readPin(dataDirectory,accountId);
- const info=await lstat(pin.binary.copy).catch(()=>undefined);
+ const info=await lstat(pin.binary.copy).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
  if(!info?.isFile()||info.nlink!==1||(info.mode&0o777)!==0o500||info.uid!==process.geteuid?.()||info.size!==pin.binary.size||
   pin.binary.copy!==join(dataDirectory,'gemini-bin',pin.binary.sha256))throw new Refusal('GEMINI_CLI_CHANGED');
  const config=await geminiConfigState(home);

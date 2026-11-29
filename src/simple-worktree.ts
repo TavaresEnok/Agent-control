@@ -35,7 +35,7 @@ export async function addSimpleWorktree(repo:string,commit:string,path:string):P
  * worktree's `.git`, which must still be the same regular file (else SIMPLE_WORKTREE_GIT_TAMPERED). No global or system config,
  * hooks or fsmonitor; a filter or diff driver named by the worktree's `.gitattributes` runs only if the trusted config defines it. */
 export async function trustedWorktreeGit(worktree:TrustedWorktree,args:string[]){
- const info=await lstat(join(worktree.path,'.git')).catch(()=>undefined);
+ const info=await lstat(join(worktree.path,'.git')).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
  if(!info?.isFile()||info.nlink!==1||await readFile(join(worktree.path,'.git'),'utf8')!==worktree.gitFile)throw new Refusal('SIMPLE_WORKTREE_GIT_TAMPERED');
  const {stdout}=await exec('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.bare=false',
   '--git-dir',worktree.gitDir,'--work-tree',worktree.path,...args],{cwd:worktree.path,env:{...GIT_ENV,GIT_ATTR_NOSYSTEM:'1'},timeout:600000,maxBuffer:16*1024*1024});
