@@ -363,6 +363,79 @@ test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da M
   }
 });
 
+/** Module 1 team where the native exam job itself ends with PROVIDER_USAGE_LIMIT (the account had a stale "available" quota). */
+async function quotaJobRun(label: string, limited: (account: 'ajust' | 'max', attempt: number) => boolean) {
+  const env = await setupEnvironment(label, {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
+  try {
+    for (const model of ['claude-sonnet-5-5', 'claude-opus-5-5']) {
+      await env.capacity.registerModel(env.principal, {provider: 'claude', model, efforts: ['medium', 'high'], roles: [...roles], source: `synthetic://${label}`});
+    }
+    const ajust = randomUUID(), max = randomUUID();
+    for (const [id, name] of [[ajust, 'ajust'], [max, 'max']] as const) {
+      await env.capacity.addAccount(env.principal, env.projectId, {
+        id, provider: 'claude', label: name, resourceIdentity: `claude:${id}`, mode: 'synthetic',
+        eligibility: 'documented_supported', eligibilitySource: `synthetic://${label}`, maxConcurrent: 4,
+      });
+      await env.capacity.observeQuota(env.principal, id, {status: 'available', source: 'fixture', ttlSeconds: 3600});
+    }
+    const ids = {sonnetHighAjust: randomUUID(), sonnetMedMax: randomUUID(), opusMedMax: randomUUID()};
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetHighAjust, accountId: ajust, model: 'claude-sonnet-5-5', effort: 'high', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.sonnetMedMax, accountId: max, model: 'claude-sonnet-5-5', effort: 'medium', role: 'specialist'});
+    await env.capacity.addProfile(env.principal, env.projectId, {id: ids.opusMedMax, accountId: max, model: 'claude-opus-5-5', effort: 'medium', role: 'specialist'});
+    const rev = await env.capacity.publish(env.principal, env.projectId, 0, CapacityPolicy.parse({
+      schemaVersion: 1, maxProgrammersPerContext: 1, maxEvaluatorsPerContext: 2,
+      roles: {specialist: {regular: [ids.sonnetHighAjust, ids.sonnetMedMax], emergency: [ids.opusMedMax]}},
+    }));
+    const mainContext = await env.db.createContext(env.principal, env.projectId, randomUUID());
+    await env.capacity.assignPolicy(env.principal, mainContext, rev);
+    const {supervisor, launches} = createRecordingSupervisor(env.db, [ajust, max], []);
+    const tries = {ajust: 0, max: 0};
+    const reconcile = supervisor.reconcile.bind(supervisor);
+    supervisor.reconcile = async (principal, authority, request) => {
+      const launch = launches.find(l => l.grantId === request.grantId);
+      if (launch && launch.phase !== 'confirm') {
+        const account = launch.accountId === ajust ? 'ajust' : 'max';
+        tries[account] += 1;
+        if (limited(account, tries[account])) return {state: 'failed', output: '', failureCode: 'PROVIDER_USAGE_LIMIT'} as never;
+      }
+      return reconcile(principal, authority, request);
+    };
+    const resolved = await resolvePersonalVerification([env.installationPath, env.projectId], {
+      composeRuntime: async () => ({executions: [supervisor]}) as never,
+    });
+    const waits: number[] = [];
+    try {
+      let pending = Promise.resolve();
+      const begun = await beginPersonalVerification({...resolved.input, runTools: async () => {}, wait: async ms => { waits.push(ms); },
+        observe(job) { pending = job; }});
+      await pending.catch(() => undefined /* the outcome is read from the progress file */);
+      const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
+      return {progress, tries, waits, launches: launches.map(l => ({...l, account: l.accountId === ajust ? 'ajust' : 'max'}))};
+    } finally {
+      await resolved.close();
+    }
+  } finally {
+    await env.close();
+  }
+}
+
+test('módulo 1 com a equipe: job do ajust que termina sem cota passa o exame à Max na hora, sem repetir a chamada no ajust', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const run = await quotaJobRun('examteamjob', account => account === 'ajust');
+  assert.equal(run.tries.ajust, 1, 'o ajust sem cota só é tentado uma vez');
+  assert.ok(run.launches.some(l => l.phase === 'exam' && l.account === 'max'));
+  assert.notEqual(run.progress.status, 'failed');
+  assert.ok(run.progress.skippedSeats.some((seat: string) => seat.startsWith('claude claude-sonnet-5-5 em ajust: PROVIDER_USAGE_LIMIT, volta a ser tentada')));
+});
+
+test('módulo 1 com a equipe: todas as vagas sem cota esperam a cota e o exame continua em vez de falhar', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const run = await quotaJobRun('examteamwait', (_account, attempt) => attempt === 1);
+  // Mapa: ajust e Max sem cota, espera, o ajust volta e faz o mapa e o exame; a Max não é chamada de novo.
+  assert.deepEqual(run.tries, {ajust: 3, max: 1});
+  assert.ok(run.waits.some(ms => ms > 0 && ms <= 15 * 60 * 1000), 'esperou a cota, no máximo 15 minutos de cada vez');
+  assert.notEqual(run.progress.status, 'failed');
+  assert.ok(run.progress.skippedSeats.some((seat: string) => seat.startsWith('todas as vagas sem cota; o exame espera até')));
+});
+
 /** Module 1 with a Codex confirmer on the real module-exam supervisor (fake Docker): Claude examines on the recording
  * supervisor, the Codex confirmation runs through createPassiveExamWorkerFactory under the module 1 intent. */
 async function codexConfirmerRun(label: string, codexAnswer: () => {output: string; failureCode: string | null}) {

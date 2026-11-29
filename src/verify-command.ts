@@ -810,6 +810,10 @@ async function runJob(input: {
           progressWrites = progressWrites.then(() => writePrivateFile(progressPath, renderProgress(state))).catch(() => undefined /* progress is informational */);
         };
       }
+      verification.onJournalRefused = text => {
+        state.note = state.note?.includes(text) ? state.note : `${state.note ? `${state.note} ` : ''}${text}`;
+        progressWrites = progressWrites.then(() => writePrivateFile(progressPath, renderProgress(state))).catch(() => undefined /* progress is informational */);
+      };
       if (ready.modelCallBudget !== undefined) verification.modelCallBudget = ready.modelCallBudget;
       if (ready.accountRoot) verification.accountRoot = ready.accountRoot;
       if (ready.allowedAccountIds !== undefined) verification.allowedAccountIds = ready.allowedAccountIds;

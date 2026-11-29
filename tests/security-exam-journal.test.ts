@@ -52,6 +52,23 @@ test('diário: só reaproveita o mesmo commit, o mesmo conteúdo e os mesmos ite
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
 
+test('diário: uma entrada recusada pelo esquema ou pela gravação nunca some em silêncio', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-journal-refused-'));
+  try {
+    const path = securityJournalPath(dir, 'proj', COMMIT);
+    const journal = await loadSecurityJournal(path, COMMIT);
+    const heard: string[] = [];
+    const bad = {...exam('src/a.ts', SHA), checklist: ['x'.repeat(81)]};
+    assert.equal(await appendSecurityJournal(journal, bad, text => heard.push(text)), false);
+    assert.match(heard[0]!, /exame.*esquema em checklist\.0/);
+    // The journal folder is a file: the write fails and says so.
+    await writeFile(join(dir, 'verificacoes'), 'x');
+    assert.equal(await appendSecurityJournal(journal, exam('src/a.ts', SHA), text => heard.push(text)), false);
+    assert.match(heard[1]!, /gravação \(E[A-Z]+\)/);
+    assert.equal(heard.length, 2);
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
 test('diário: lê a fatia, os arquivos e os itens do pedido de exame', () => {
   assert.deepEqual(parseExamTask('Pedido de exame.\nResponda...\nFatia: fatia-3\nArquivos:\n- a.ts\n- b/c.go\nItens: A01, B02\nMapa:'),
     {sliceId: 'fatia-3', files: ['a.ts', 'b/c.go'], checklist: ['A01', 'B02']});

@@ -8,7 +8,7 @@ import {Capacity} from './capacity.ts';
 import {Refusal, type Authority} from './contracts.ts';
 import {finishExamIntent, finishExamIntentTx} from './exam-intent.ts';
 import {clearExamContextCapacityWaits, DEFAULT_EXAM_CAPACITY_WAIT_DEADLINE_MS, reserveSpecialistExamSeat, type SpecialistExamSeat} from './exam-provider.ts';
-import {EXAM_SEAT_WIDE_FAILURES, examAccountResetAt, examSeatBackText, examSeatKey, examSeatSkips, reserveExamTeamSeat, skippedSeatText, type ResolvedExamTeam} from './exam-team.ts';
+import {EXAM_SEAT_LIMIT_RETRY_MS, EXAM_SEAT_WIDE_FAILURES, examAccountResetAt, examSeatBackText, examSeatKey, examSeatSkips, reserveExamTeamSeat, skippedSeatText, type ResolvedExamTeam} from './exam-team.ts';
 import {Ledger, type Intent} from './ledger.ts';
 import {readMountedCredentialSecrets} from './native-worker-security.ts';
 import {loadSecurityChecklist} from './verify-checklist.ts';
@@ -106,6 +106,8 @@ export type SecurityVerificationInput = {
   passiveWorker?: PassiveExamWorker;
   /** Team seats passed over, for the progress file. */
   onSeatSkip?: (seats: readonly string[]) => void;
+  /** A journal entry the journal refused (schema or write): the progress file says the paid call was not kept. */
+  onJournalRefused?: (text: string) => void;
 };
 
 export type PassiveExamWorker = {
@@ -304,6 +306,12 @@ async function examine(
   const history = await deletedHistoryExcerpt(input.repoPath, input.examRoot ? input.commit : undefined);
   const coverage = new Map<string, CoverageRow>();
   const journal = input.journalPath ? await loadSecurityJournal(input.journalPath, input.commit) : null;
+  // A refused journal entry is never silent: one note in the report and in the progress file per distinct reason.
+  const journalRefused = (text: string) => {
+    if (notes.includes(text)) return;
+    notes.push(text);
+    input.onJournalRefused?.(text);
+  };
   const shaCache = new Map<string, Promise<string | null>>();
   const shaOf = (file: string) => {
     let known = shaCache.get(file);
@@ -311,7 +319,7 @@ async function examine(
     return known;
   };
   if (journal && input.importExamJobs) {
-    const imported = await importJournalJobs(journal, input, shaOf);
+    const imported = await importJournalJobs(journal, input, shaOf, journalRefused);
     if (imported) notes.push(`${imported} chamadas do examinador de rodadas anteriores entraram no diário, pelos recibos assinados.`);
   }
   const open: OpenFinding[] = [];
@@ -388,7 +396,7 @@ async function examine(
           findings: exam.data.findings,
           seat: {provider: examined.seat.provider, model: examined.seat.model, accountId: examined.seat.accountId, profileId: examined.seat.profileId, grantId: examined.seat.grantId},
           sessionId: examined.sessionId,
-        });
+        }, journalRefused);
       }
       for (const finding of exam.data.findings) {
         if (retry && open.some(item => item.file === finding.file && item.line === finding.line && item.title === clipSecret(replaceSecretTokens(finding.title), 200))) continue;
@@ -619,7 +627,7 @@ async function examine(
           kind: 'confirmacao', schemaVersion: 1, commit: journal.commit, key, confirm,
           verifier: {provider: reviewed.seat.provider, model: reviewed.seat.model, accountId: reviewed.seat.accountId, profileId: reviewed.seat.profileId, grantId: reviewed.seat.grantId},
           examinerAccountId: finding.examinerAccountId,
-        });
+        }, journalRefused);
       }
       return {confirm, verifier: {model: reviewed.seat.model, provider: reviewed.seat.provider}};
     } finally {
@@ -977,7 +985,11 @@ async function runTeamSeat(
   staticPolicy: StaticCliPolicy, signal: AbortSignal | undefined, avoidAccounts?: readonly string[], avoidProfiles?: readonly string[], lane?: string,
 ): Promise<{seat: Seat; output: string; sessionId: string | null}> {
   const state = teamState(input);
+  const now = input.now ?? Date.now;
+  /** Seats Capacity refused this attempt because the account's quota is spent (the ledger's reset), by seat key. */
+  let ledgerOut = new Set<string>();
   const onSkip = (item: ResolvedExamTeam['examiner'][number], reason: string) => {
+    if (reason === 'PROVIDER_USAGE_LIMIT' || reason === 'NO_ELIGIBLE_CAPACITY') ledgerOut.add(examSeatKey(item));
     const text = skippedSeatText({provider: item.provider, model: item.model, account: item.label, reason});
     if (state.texts.includes(text)) return;
     state.texts.push(text);
@@ -988,9 +1000,38 @@ async function runTeamSeat(
     ? await input.passiveWorker.accounts().catch(() => new Set<string>() /* no runtime: the seat is reported EXAM_TEAM_RUNTIME_UNAVAILABLE */)
     : new Set<string>();
   const seatFailures = purpose === 'reviewer' ? TEAM_CONFIRMER_SEAT_FAILURES : EXAM_SEAT_WIDE_FAILURES;
+  /**
+   * Every seat of the chain is out and at least one only until its quota resets: the exam waits (at most 15 minutes at a
+   * time, never past its deadline) and goes on with the work it already did, instead of failing. A login out for the whole
+   * exam, or a refusal that is not quota, still fails as before; the next run resumes from the journal.
+   */
+  let quotaWaits = 0;
+  const waitForQuota = async (): Promise<boolean> => {
+    // 48 pauses of at most 15 minutes outlast the 6-hour round: a sleep that does not pass time cannot loop forever.
+    if (++quotaWaits > 48) return false;
+    const at = now();
+    let until = Infinity;
+    for (const item of chain) {
+      const back = state.skips.back(examSeatKey(item));
+      if (back > at && back !== Infinity) until = Math.min(until, back);
+      else if (!back && ledgerOut.has(examSeatKey(item))) {
+        const reset = await examAccountResetAt(input.ledger, item.accountId);
+        if (reset !== null && reset > at) until = Math.min(until, reset);
+      }
+    }
+    if (until === Infinity || signal?.aborted || (capacityWait.deadlineAt !== undefined && until > capacityWait.deadlineAt)) return false;
+    const pause = Math.min(Math.max(until - at, 1000), EXAM_SEAT_LIMIT_RETRY_MS);
+    const text = `todas as vagas sem cota; o exame espera até ${new Date(at + pause).toISOString().slice(0, 16)}Z e continua`;
+    if (!state.texts.includes(text)) { state.texts.push(text); input.onSeatSkip?.([...state.texts]); }
+    await (capacityWait.sleep ? capacityWait.sleep(pause, signal) : new Promise<void>(resolve => setTimeout(resolve, pause)));
+    // After the wait the seats out on quota are tried again in chain order; a login out for the exam stays out.
+    state.skips.clearLimits();
+    return !signal?.aborted;
+  };
   for (;;) {
     // Each retry on a reserve is a model call of its own: the budget is checked again.
     if (trackedCalls.count >= modelCallBudget) throw new Error('VERIFY_MODEL_BUDGET');
+    ledgerOut = new Set();
     const reserved = await reserveExamTeamSeat({
       capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId, chain,
       supported: (provider, accountId) => provider === 'claude' || (provider === 'codex' && passiveAccounts.has(accountId)),
@@ -1002,7 +1043,10 @@ async function runTeamSeat(
       capacityWait, ...(lane ? {lane} : {}),
       unavailableCode: purpose === 'examiner' ? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : 'VERIFY_REVIEWER_UNAVAILABLE',
       releaseGrant, onSkip,
-    }).catch(error => {
+    }).catch(async error => {
+      const allOut = error instanceof Refusal && (error.code === 'EXAM_TEAM_SEATS_SKIPPED'
+        || error.code === (purpose === 'examiner' ? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : 'VERIFY_REVIEWER_UNAVAILABLE'));
+      if (allOut && await waitForQuota()) return null;
       // Every seat of the chain was taken out by this run: the failure that took out the last one stands.
       if (purpose === 'reviewer' && error instanceof Refusal && (error.code === 'EXAM_TEAM_SEATS_SKIPPED' || error.code === 'VERIFY_REVIEWER_UNAVAILABLE')) {
         throw Object.assign(new Refusal(TEAM_CONFIRMER_UNAVAILABLE, 409), {lastCode: state.lastCode ?? error.code});
@@ -1010,6 +1054,7 @@ async function runTeamSeat(
       if (error instanceof Refusal && error.code === 'EXAM_TEAM_SEATS_SKIPPED') throw new Refusal(state.lastCode ?? 'MODULE_EXAM_EXAMINER_UNAVAILABLE', 409);
       throw error;
     });
+    if (!reserved) continue;
     const seat: Seat = {provider: reserved.provider, model: reserved.model, accountId: reserved.accountId, profileId: reserved.profileId, grantId: reserved.grantId};
     let thrown: unknown;
     try {
@@ -1042,7 +1087,8 @@ async function runTeamSeat(
         const back = state.skips.take(examSeatKey(item), code, resetAt);
         state.lastCode = code;
         onSkip(item, back === Infinity ? code : `${code}, ${examSeatBackText(back)}`);
-        if (chain.some(entry => !state.skips.has(examSeatKey(entry)))) { thrown = undefined; continue; }
+        // The last seat out on quota: the next reservation finds every seat out and waits for the earliest reset.
+        if (chain.some(entry => !state.skips.has(examSeatKey(entry))) || code === 'PROVIDER_USAGE_LIMIT') { thrown = undefined; continue; }
         if (purpose === 'reviewer') throw Object.assign(new Refusal(TEAM_CONFIRMER_UNAVAILABLE, 409), {lastCode: code});
       }
       throw error;
@@ -1428,7 +1474,8 @@ function confirmedAchado(finding: OpenFinding, confirm: ConfirmResult, verifier:
  * project and commit; here the answer is cleaned and parsed exactly as a live call, and each file gets its content hash now.
  * A job whose slice is already journaled, or whose task or answer does not parse, is skipped.
  */
-async function importJournalJobs(journal: SecurityExamJournal, input: SecurityVerificationInput, shaOf: (file: string) => Promise<string | null>): Promise<number> {
+async function importJournalJobs(journal: SecurityExamJournal, input: SecurityVerificationInput, shaOf: (file: string) => Promise<string | null>,
+  onRefused?: (text: string) => void): Promise<number> {
   let jobs: readonly ImportedExamJob[];
   try { jobs = await input.importExamJobs!(); } catch { return 0; }
   let imported = 0;
@@ -1446,7 +1493,7 @@ async function importJournalJobs(journal: SecurityExamJournal, input: SecurityVe
     const saved = await appendSecurityJournal(journal, {
       kind: 'exame', schemaVersion: 1, commit: journal.commit, intentId: job.intentId, jobId: job.jobId, sliceId: task.sliceId,
       checklist: task.checklist, declared: exam.data.checklist, files, findings: exam.data.findings, seat: job.seat, sessionId: job.sessionId,
-    });
+    }, onRefused);
     if (saved) imported += 1;
   }
   return imported;

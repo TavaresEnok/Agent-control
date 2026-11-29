@@ -95,16 +95,30 @@ function remember(journal: SecurityExamJournal, entry: JournalExam | JournalConf
   } else journal.confirms.set(entry.key, entry);
 }
 
-/** Appends one entry (private file, created on first use). A write failure never stops the exam. */
-export async function appendSecurityJournal(journal: SecurityExamJournal, entry: JournalExam | JournalConfirm): Promise<boolean> {
+/** Why an entry was not kept, short and without content: the schema path that failed or the write error code. */
+export function journalRefusalText(kind: string, reason: string): string {
+  return `Diário do exame recusou uma entrada (${kind}): ${reason}. Essa chamada paga será feita de novo na próxima rodada.`;
+}
+
+/**
+ * Appends one entry (private file, created on first use). A write failure never stops the exam, but it is never silent:
+ * `onRefused` hears the schema path or the write error, so the progress file says the work was not kept.
+ */
+export async function appendSecurityJournal(journal: SecurityExamJournal, entry: JournalExam | JournalConfirm,
+  onRefused?: (reason: string) => void): Promise<boolean> {
   const checked = Entry.safeParse(entry);
-  if (!checked.success || checked.data.commit !== journal.commit) return false;
+  if (!checked.success || checked.data.commit !== journal.commit) {
+    const issue = checked.success ? null : checked.error.issues[0];
+    onRefused?.(journalRefusalText(entry.kind, issue ? `esquema em ${issue.path.join('.') || 'raiz'} (${issue.code})` : 'commit diferente'));
+    return false;
+  }
   const parsed = checked.data;
   try {
     await mkdir(join(journal.path, '..'), {recursive: true, mode: 0o700});
     await appendFile(journal.path, JSON.stringify(parsed) + '\n', {encoding: 'utf8', mode: 0o600});
     await chmod(journal.path, 0o600);
-  } catch {
+  } catch (error) {
+    onRefused?.(journalRefusalText(entry.kind, `gravação (${String((error as NodeJS.ErrnoException).code ?? 'erro')})`));
     return false;
   }
   remember(journal, parsed);

@@ -245,6 +245,8 @@ export function examSeatSkips(now: () => number = Date.now) {
       return back;
     },
     has: (key: string) => (until.get(key) ?? 0) > now(),
+    /** When the seat comes back: 0 when it is not out, Infinity when it is out until the end of the exam. */
+    back: (key: string) => { const at = until.get(key) ?? 0; return at > now() ? at : 0; },
     /** After a quota wait the timed seats come back; a stale or refused login stays out. */
     clearLimits() { for (const [key, back] of until) if (back !== Infinity) until.delete(key); },
   };
