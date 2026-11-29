@@ -14,7 +14,7 @@ import {loadSecurityChecklist} from './verify-checklist.ts';
 import {acceptSecurityVerification, assertPersonalActivation} from './verify-intent.ts';
 import {authorizedStaticCliPolicy} from './verify-command.ts';
 import {readNativeExamSession, readNativeWorkerCapacityPoll} from './verify-native-launch.ts';
-import {isSecretClassBasename, redactText, redactUnknownSecrets, secretFileStub} from './verify-redact.ts';
+import {isSecretClassBasename, redactJsonSecrets, redactText, redactUnknownSecrets, secretFileStub} from './verify-redact.ts';
 import {reserveSecurityReportDirectory, writeSecurityReport} from './verify-report.ts';
 import {takeExamStripNote} from './exam-strip-note.ts';
 import {examFileSha256, examFileTokens, listExamFiles, planSecuritySlices, singleFileSlice, type AuxiliaryFiles, type SecurityBatch, type VendoredFiles} from './verify-slices.ts';
@@ -1167,15 +1167,9 @@ function clipSecret(value: string, max: number): string {
   return redactUnknownSecrets(value).slice(0, max);
 }
 
+/** Text patterns over every string and key, and a string under a secret-looking key (`password`, `apiKey`) masked whole. */
 function redactPersisted(value: unknown): unknown {
-  if (typeof value === 'string') return redactUnknownSecrets(value);
-  if (Array.isArray(value)) return value.map(item => redactPersisted(item));
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) out[redactUnknownSecrets(key)] = redactPersisted(item);
-    return out;
-  }
-  return value;
+  return redactJsonSecrets(value);
 }
 
 function textSource(value: unknown): string {

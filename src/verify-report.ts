@@ -2,7 +2,7 @@ import {randomBytes} from 'node:crypto';
 import {chmod, lstat, mkdir, readFile, readdir, realpath, rm, writeFile} from 'node:fs/promises';
 import {isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {Refusal} from './contracts.ts';
-import {hasKnownSecret} from './verify-redact.ts';
+import {hasKnownSecret, jsonHasKnownSecret, maskSecretFields} from './verify-redact.ts';
 import {batchReceiptsMarkdown, type BatchCallReceipt} from './exam-batch-proof.ts';
 import {Achado, CoverageRow, ReportSummary, ToolResult, type PartialStop} from './verify-types.ts';
 
@@ -10,48 +10,35 @@ const REPORT_DIRECTORY = /^\d{8}-\d{6}(?:-[a-f0-9]{8})?-seguranca$/;
 const NEW_REPORT_DIRECTORY = /^\d{8}-\d{6}-[a-f0-9]{8}-seguranca$/;
 const ACHADO_FILE = /^ACH-\d{3}\.md$/;
 
-function hasLiveAccessKey(text: string): boolean {
-  return hasKnownSecret(text);
-}
-
-function assertNoLiveAccessKey(value: unknown): void {
-  const pending: unknown[] = [value];
-  const seen = new Set<object>();
-  while (pending.length > 0) {
-    const current = pending.pop();
-    if (typeof current === 'string') {
-      if (hasLiveAccessKey(current)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
-      continue;
-    }
-    if (current === null || typeof current !== 'object') continue;
-    if (seen.has(current)) continue;
-    seen.add(current);
-    if (Array.isArray(current)) {
-      pending.push(...current);
-      continue;
-    }
-    for (const [key, item] of Object.entries(current)) {
-      if (hasLiveAccessKey(key)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
-      pending.push(item);
-    }
-  }
-}
-
 function guard(text: string): string {
-  if (hasLiveAccessKey(text)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
+  if (hasKnownSecret(text)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
   return text;
 }
 
-function serializedRaw(raw: unknown): string {
-  assertNoLiveAccessKey(raw);
-  let body: string;
+/** JSON bodies are checked value by value: the text patterns over serialized JSON match our own keys (`inputTokens`). */
+function guardJson(value: unknown): string {
+  let body: string | undefined;
   try {
-    body = JSON.stringify(raw, null, 2);
+    body = JSON.stringify(value, null, 2);
   } catch {
     throw new Refusal('VERIFY_REPORT_INVALID', 400);
   }
   if (typeof body !== 'string') throw new Refusal('VERIFY_REPORT_INVALID', 400);
-  return guard(`${body}\n`);
+  if (jsonHasKnownSecret(JSON.parse(body) as unknown)) throw new Refusal('VERIFY_SECRET_IN_REPORT', 400);
+  return `${body}\n`;
+}
+
+/** A string under a secret-looking key is masked in the raw file; a known secret shape anywhere refuses it. */
+function serializedRaw(raw: unknown): string {
+  let plain: unknown;
+  try {
+    const body = JSON.stringify(raw);
+    if (typeof body !== 'string') throw new Error('not JSON');
+    plain = JSON.parse(body) as unknown;
+  } catch {
+    throw new Refusal('VERIFY_REPORT_INVALID', 400);
+  }
+  return guardJson(maskSecretFields(plain));
 }
 
 function isErrno(error: unknown, code: string): boolean {
@@ -533,10 +520,10 @@ export async function writeSecurityReport(input: {
     }))},
     {segments: ['mapa.md'], body: guard(input.mapMarkdown)},
     {segments: ['cobertura.md'], body: guard(`${coverageMarkdown(coverage, input.partial)}${input.receipts?.length ? `\n${batchReceiptsMarkdown(input.receipts)}` : ''}`)},
-    {segments: ['achados.json'], body: guard(`${JSON.stringify({achados}, null, 2)}\n`)},
+    {segments: ['achados.json'], body: guardJson({achados})},
     ...achados.map(achado => ({segments: ['achados', `${achado.id}.md`], body: guard(achadoMarkdown(achado))})),
     {segments: ['bruto', 'achados-brutos.json'], body: rawBody},
-    {segments: ['run.json'], body: guard(`${JSON.stringify(summary, null, 2)}\n`)},
+    {segments: ['run.json'], body: guardJson(summary)},
   ];
   for (const file of planned) {
     for (const segment of file.segments) assertSafeSegment(segment);

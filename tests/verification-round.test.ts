@@ -11,7 +11,7 @@ import {runPersonalModuleCli} from '../src/personal-module-cli.ts';
 import {parseRoundArgs, runPersonalRoundCli} from '../src/personal-round-cli.ts';
 import {correctionState, publishRoundNotice, roundChildArgs, roundDriverDeps, roundPromotionMarker, roundStepDirectory} from '../src/verification-round-driver.ts';
 import {
-  MAX_PARALLEL_MODULES, RETRY_MS, VerificationRoundDriver, affectedModules, assertRoundAllowsModule, classifyExamOutcome, finalModules,
+  MAX_PARALLEL_MODULES, MAX_STEP_ATTEMPTS, RETRY_MS, VerificationRoundDriver, affectedModules, assertRoundAllowsModule, classifyExamOutcome, finalModules,
   isSecuritySensitivePath, latestRound, outcomeForCode, pauseRoundsForPromotion, personalRoundRequest, pickLaunches, resumeRound,
   resumeRoundsAfterPromotion, roundConversationReply, roundSteps, runningRoundSteps, startRound, stopRound, titularAccount,
   type CorrectionState, type ExamOutcome, type RoundDriverDeps, type RoundStep,
@@ -293,6 +293,38 @@ test('every outcome code maps to its handling; a round with a module never exami
     assert.match(summary, /incompleta/);
     assert.match(summary, /Sem exame completo:\n- módulo 1 \(segurança\) \(exame dos módulos 1 a 9\): VERIFY_LEASE_LOST/);
     assert.match(summary, /módulo 2 \(QA\) \(relatório parcial\)/);
+  } finally {
+    await db.close();
+  }
+});
+
+test('resuming the round runs again the modules that failed in the current phase, with their attempts reset', {skip: !url, timeout: 60000}, async () => {
+  const db = await database('roundretry');
+  try {
+    const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
+    const h = harness(db.ledger.pool);
+    await h.driver.tick();
+    await h.finish('seguranca', {kind: 'failed', code: 'VERIFY_SECRET_IN_REPORT', runId: null});
+    await h.finish('seguranca', {kind: 'failed', code: 'VERIFY_SECRET_IN_REPORT', runId: null});
+    const failed = await stepRow(db.ledger, round.id, 'seguranca');
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.attempts, MAX_STEP_ATTEMPTS);
+    const launchesBefore = Number(failed.detail.launches);
+    await resumeRound(db.ledger.pool, db.project);
+    const reset = await stepRow(db.ledger, round.id, 'seguranca');
+    assert.equal(reset.status, 'pending');
+    assert.equal(reset.attempts, 0);
+    assert.equal(reset.outcome, null);
+    assert.equal(reset.finishedAt, null);
+    assert.equal(Number(reset.detail.launches), launchesBefore, 'a new launch never reuses an old result folder');
+    while (!h.live.some(item => item.module === 'seguranca')) {
+      assert.ok(h.live.length > 0, 'module 1 runs again');
+      await h.finish(h.live[0]!.module);
+    }
+    const again = await stepRow(db.ledger, round.id, 'seguranca');
+    assert.equal(again.status, 'running');
+    assert.equal(again.attempts, 1);
+    assert.equal((await roundRow(db.ledger, round.id)).phase, 'modulos');
   } finally {
     await db.close();
   }

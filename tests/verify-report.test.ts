@@ -418,6 +418,49 @@ test('recusa qualquer segredo conhecido que sobrou e aceita a máscara', async (
   });
 });
 
+test('campos nossos com nome de segredo não derrubam o relatório: contagens, hash do diário e rota de autenticação', async () => {
+  const hash = 'f'.repeat(64);
+  const bruto = {
+    receipts: [{inputTokens: 5, outputTokens: 12, key: hash, digest: hash, cached: false, tokenLimit: null}],
+    map: {authRoute: '/login', keyFile: 'src/a.ts', routes: [{method: 'POST', path: '/login', file: 'src/a.ts', line: 3}]},
+  };
+  await withTemp(async data => {
+    const written = await writeSecurityReport(reportInput(data, {raw: bruto}));
+    const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
+    const saved = JSON.parse(text) as typeof bruto;
+    assert.equal(saved.receipts[0]!.inputTokens, 5);
+    assert.equal(saved.receipts[0]!.outputTokens, 12);
+    assert.equal(saved.receipts[0]!.tokenLimit, null);
+    assert.equal(saved.receipts[0]!.digest, hash);
+    assert.equal(saved.receipts[0]!.key.includes(hash), false, 'a string under a secret-looking key is masked in the raw file');
+    assert.deepEqual(saved.map.routes, bruto.map.routes);
+    assert.ok(JSON.parse(await readFile(join(written.directory, 'run.json'), 'utf8')));
+    assert.ok(JSON.parse(await readFile(join(written.directory, 'achados.json'), 'utf8')));
+  });
+});
+
+test('segredo real no bruto nunca chega ao disco: valor sob nome de segredo mascarado, forma conhecida recusada', async () => {
+  const bruto = {saida: {password: 'hunter2', apiKey: 'abc123xyz', client_secret: 'segredo-do-cliente'}, lista: [{token: 'tok-ficticio'}]};
+  await withTemp(async data => {
+    const written = await writeSecurityReport(reportInput(data, {raw: bruto}));
+    const text = await readFile(join(written.directory, 'bruto', 'achados-brutos.json'), 'utf8');
+    for (const secret of ['hunter2', 'abc123xyz', 'segredo-do-cliente', 'tok-ficticio']) assert.equal(text.includes(secret), false, secret);
+  });
+  for (const leak of [{nota: `achado ghp_${'a'.repeat(20)}`}, {chave: 'AKIAIOSFODNN7EXAMPLE'}, {password: `ghp_${'a'.repeat(20)}`}]) {
+    await withTemp(async data => {
+      const outcome = await writeSecurityReport(reportInput(data, {raw: leak})).then(written => written.directory, (error: unknown) => error);
+      if (typeof outcome === 'string') {
+        const text = await readFile(join(outcome, 'bruto', 'achados-brutos.json'), 'utf8');
+        assert.equal(/ghp_a{20}|AKIAIOSFODNN7EXAMPLE/.test(text), false);
+      } else assert.ok(refused('VERIFY_SECRET_IN_REPORT')(outcome));
+    });
+  }
+  await withTemp(async data => {
+    await assert.rejects(writeSecurityReport(reportInput(data, {raw: {chave: 'AKIAIOSFODNN7EXAMPLE'}})), refused('VERIFY_SECRET_IN_REPORT'));
+    assert.deepEqual(await readdir(data), []);
+  });
+});
+
 test('reserva o diretório e a escrita reutiliza esse nome', async () => {
   await withTemp(async data => {
     const module = await import('../src/verify-report.ts') as Record<string, unknown>;

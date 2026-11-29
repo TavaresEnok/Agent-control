@@ -3,7 +3,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {hasKnownSecret, isSecretClassBasename, redactUnknownSecrets, secretPreview} from '../src/verify-redact.ts';
+import {hasKnownSecret, isSecretClassBasename, jsonHasKnownSecret, maskSecretFields, redactJsonSecrets, redactUnknownSecrets, secretPreview} from '../src/verify-redact.ts';
 
 const ghp = `ghp_${'a'.repeat(20)}`;
 const glpat = `glpat-${'b'.repeat(20)}`;
@@ -381,4 +381,28 @@ test('key não casa monkey nem keyboard e ainda casa a chave real', () => {
   assert.equal(redactUnknownSecrets('o token ficou no texto'), 'o token ficou no texto');
   assert.equal(hasKnownSecret('"secretPreview": null'), false);
   assert.equal(redactUnknownSecrets('"secretPreview": null'), '"secretPreview": null');
+});
+
+test('JSON conferido por valor e nome de campo: estrutura nossa passa, valor sob nome de segredo não', () => {
+  const hash = 'f'.repeat(64);
+  // The text pattern over serialized JSON matched our own structure; that is why JSON bodies are checked by value.
+  for (const value of [{inputTokens: 5}, {outputTokens: 12}, {key: hash}, {keyFile: 'src/a.ts'}, {authRoute: '/login'}]) {
+    assert.equal(hasKnownSecret(JSON.stringify(value)), true, JSON.stringify(value));
+  }
+  for (const value of [{inputTokens: 5}, {outputTokens: 12}, {digest: hash}, {secretPreview: null}, {tokens: true}, {key: 'abcd\u2026'}, {key: ''}]) {
+    assert.equal(jsonHasKnownSecret(value), false, JSON.stringify(value));
+  }
+  for (const value of [{password: 'hunter2'}, {apiKey: 'abc123xyz'}, {client_secret: 'x1'}, {Authorization: 'segredo'},
+    {nota: ghp}, [{chave: 'AKIAIOSFODNN7EXAMPLE'}], {[ghp]: 1}, {key: hash}]) {
+    assert.equal(jsonHasKnownSecret(value), true, JSON.stringify(value));
+  }
+  const masked = maskSecretFields({password: 'hunter2', apiKey: 'abc123xyz', inputTokens: 5, list: [{key: hash}], keep: 'texto'}) as Record<string, unknown>;
+  assert.equal(jsonHasKnownSecret(masked), false);
+  assert.equal(JSON.stringify(masked).includes('hunter2'), false);
+  assert.equal(JSON.stringify(masked).includes(hash), false);
+  assert.equal(masked.inputTokens, 5);
+  assert.equal(masked.keep, 'texto');
+  const redacted = redactJsonSecrets({nota: ghp, password: 'hunter2', n: 3}) as Record<string, unknown>;
+  assert.equal(jsonHasKnownSecret(redacted), false);
+  assert.equal(redacted.n, 3);
 });

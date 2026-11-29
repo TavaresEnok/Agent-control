@@ -452,7 +452,7 @@ Os resultados são lidos pelo código de recusa (a linha `AC_EXAM_CODE=` que cad
 | `VERIFY_ALREADY_RUNNING`, `DESIGN_BUSY`, `CAPACITY_BUSY`, `CAPACITY_QUEUED`, morte por sinal, unidade perdida | Volta à fila sem gastar tentativa (no máximo 6 vezes). |
 | Disjuntor (andamento `stopped`) | Pausa `DISJUNTOR` até o dono retomar. |
 | `VERIFY_EXAM_INCOMPLETE`, `MODULE_EXAM_INCOMPLETE`, `VERIFY_TOOLS_FAILED` com relatório | Etapa `PARCIAL`: os achados vão às correções. |
-| Outro código | Conta tentativa; na segunda, a etapa falha e a rodada segue. |
+| Outro código | Conta tentativa; na segunda, a etapa falha e a rodada segue. "Retomar rodada" repete, com as tentativas zeradas, os módulos que falharam na fase atual. |
 
 A rodada termina `concluída` só quando todo módulo tem resultado. Um módulo que falhou, foi pulado ou ficou sem design deixa a rodada `incompleta`, e o resumo lista cada um com o motivo. A conversa recebe os avisos: início, cada fase, totais das correções, correção aguardando aprovação, pausas e o resumo final.
 

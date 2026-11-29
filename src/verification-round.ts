@@ -262,7 +262,8 @@ export async function stopRound(pool: pg.Pool | pg.PoolClient, projectId: string
 }
 
 export type ResumeOptions = {designUrl?: string; forceDesign?: boolean; withoutDesign?: boolean; withProbable?: boolean};
-/** Resumes a paused round (breaker, missing design URL, held probable findings, promotion). `forceDesign` lets module 10 start
+/** Resumes a paused round (breaker, missing design URL, held probable findings, promotion) and runs again the failed modules
+ * of the current phase, with their attempts reset. `forceDesign` lets module 10 start
  * before (a)-(c) settle; `withoutDesign` finishes the round without module 10; `withProbable` sends the probable findings held
  * back by the ceiling. */
 export async function resumeRound(pool: pg.Pool, projectId: string, options: ResumeOptions = {}): Promise<RoundRow> {
@@ -276,6 +277,11 @@ export async function resumeRound(pool: pg.Pool, projectId: string, options: Res
       design_url=COALESCE($2,design_url),force_design=force_design OR $3,skip_design=skip_design OR $4,summary=summary || $5::jsonb,
       updated_at=clock_timestamp() WHERE id=$1 RETURNING *`,
     [round.id, options.designUrl ?? null, options.forceDesign === true, options.withoutDesign === true, JSON.stringify(decision)])).rows[0];
+    // The owner fixed the cause: a module of the current phase that spent its attempts runs again. `launches` stays, so a new
+    // launch never reuses an old result folder.
+    await c.query(`UPDATE ac_verification_round_steps SET status='pending',attempts=0,outcome=NULL,run_id=NULL,unit=NULL,pid=NULL,
+      seat_account=NULL,not_before=NULL,launched_at=NULL,finished_at=NULL,detail=detail - 'requeues' - 'lastCode'
+      WHERE round_id=$1 AND phase=$2 AND status='failed' AND kind<>'correcao'`, [round.id, row.phase]);
     return roundOf(row);
   });
 }

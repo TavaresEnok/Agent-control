@@ -168,6 +168,72 @@ export function redactJsonDocument(text: string): string | null {
   return redacted === compact ? text : `${redacted}\n`;
 }
 
+/**
+ * A string filed under a key that names a secret is a secret, even when it has no known shape: `{"password":"hunter2"}`.
+ * The key is read by its words (`apiKey`, `client_secret`) and also as `name=value` text, like the assignment pattern.
+ * Numbers, booleans and null are never secrets, and an existing mask is not one either.
+ */
+function isSecretField(key: string | null, value: unknown): value is string {
+  if (key === null || typeof value !== 'string' || secretText(value) === null) return false;
+  // A placeholder value: the name alone decides, so a known shape under any key is still refused, not masked.
+  return isSecretKey(key) || hasKnownSecret(`${key}=valor`);
+}
+
+function maskJson(value: unknown, key: string | null, text: (value: string) => string, keepKnown = false): unknown {
+  if (Array.isArray(value)) return value.map(item => maskJson(item, key, text, keepKnown));
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [name, item] of Object.entries(value)) {
+      // defineProperty: a plain assignment to "__proto__" would swap the prototype and drop the field.
+      Object.defineProperty(out, text(name), {value: maskJson(item, name, text, keepKnown), enumerable: true, writable: true, configurable: true});
+    }
+    return out;
+  }
+  if (isSecretField(key, value) && !(keepKnown && hasKnownSecret(value))) return masked(value);
+  return typeof value === 'string' ? text(value) : value;
+}
+
+/**
+ * Masks every string under a secret-looking key and leaves the rest as it is. A known shape stays, so the check that follows
+ * refuses the whole file. Input must be plain JSON data.
+ */
+export function maskSecretFields(value: unknown): unknown {
+  return maskJson(value, null, text => text, true);
+}
+
+/** maskSecretFields plus the text patterns over every other string and key. Input must be plain JSON data. */
+export function redactJsonSecrets(value: unknown): unknown {
+  return maskJson(value, null, text => redactUnknownSecrets(text));
+}
+
+/**
+ * True when a JSON value holds a live secret: a known shape in any string or key, or a string under a secret-looking key.
+ * Checked value by value, never over the serialized text: there the assignment pattern matches our own structure, such as
+ * `"inputTokens": 5` or `"key": "<sha256>"`, and refused a whole report.
+ */
+export function jsonHasKnownSecret(value: unknown): boolean {
+  const pending: {key: string | null; value: unknown}[] = [{key: null, value}];
+  const seen = new Set<object>();
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (typeof current.value === 'string') {
+      if (hasKnownSecret(current.value) || isSecretField(current.key, current.value)) return true;
+      continue;
+    }
+    if (current.value === null || typeof current.value !== 'object' || seen.has(current.value)) continue;
+    seen.add(current.value);
+    if (Array.isArray(current.value)) {
+      for (const item of current.value) pending.push({key: current.key, value: item});
+      continue;
+    }
+    for (const [name, item] of Object.entries(current.value)) {
+      if (hasKnownSecret(name)) return true;
+      pending.push({key: name, value: item});
+    }
+  }
+  return false;
+}
+
 /** True when text still contains a live known secret. A mask from secretPreview does not count. */
 export function hasKnownSecret(text: string): boolean {
   return UNKNOWN_PATTERNS.some(pattern => pattern === AWS_SECRET_KEY
