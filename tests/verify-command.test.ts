@@ -573,6 +573,91 @@ test('andamentos running de rodadas terminais não bloqueiam a próxima verifica
   }
 });
 
+async function deadPid(): Promise<number> {
+  const {spawn} = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', ''], {stdio: 'ignore'});
+  await new Promise(done => child.once('exit', done));
+  return child.pid!;
+}
+
+test('dono morto do andamento: a linha falha, o andamento fica terminal, o lock sai e o exame novo segue', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ac-verify-dead-owner-'));
+  const projectId = randomUUID();
+  const directory = join(root, 'verificacoes', projectId, 'andamento');
+  const marker = join(directory, '.running');
+  const gone = randomUUID();
+  const reused = randomUUID();
+  let observed: Promise<void> | undefined;
+  try {
+    const commit = await commitDirectory(root);
+    await mkdir(directory, {recursive: true});
+    // Um PID que já saiu, e o PID deste processo num andamento de um dia atrás: o processo vivo começou depois, é outro.
+    await writeFile(join(directory, `${gone}.json`), JSON.stringify({id: gone, status: 'running', phase: 'ferramentas',
+      startedAt: new Date().toISOString(), pid: await deadPid(), argv: ['node', 'personal-verify-cli.ts']}));
+    await writeFile(join(directory, `${reused}.json`), JSON.stringify({id: reused, status: 'running', phase: 'modelo',
+      startedAt: new Date(Date.now() - 86_400_000).toISOString(), pid: process.pid}));
+    await writeFile(marker, gone);
+    const failedRows: unknown[] = [];
+    const ledger = {pool: {query: async (sql: string, params: unknown[]) => {
+      if (sql.startsWith('UPDATE ac_verify_runs')) {
+        assert.match(sql, /module = 'verify' AND status = 'running'/);
+        assert.equal(params[0], projectId);
+        failedRows.push(params[1]);
+        return {rows: [], rowCount: 1};
+      }
+      if (sql.includes("status = 'running'")) return {rows: [], rowCount: 0};
+      return {rows: [], rowCount: 0};
+    }}} as unknown as Ledger;
+    const begun = await beginPersonalVerification({
+      ...blockedInput(root, root, {projectId, commit, ledger}),
+      runTools: async () => { throw Error('fim da coleta de teste'); },
+      observe: job => { observed = job; },
+    });
+    assert.deepEqual(new Set(failedRows), new Set([gone, reused]));
+    for (const id of [gone, reused]) {
+      const row = JSON.parse(await readFile(join(directory, `${id}.json`), 'utf8'));
+      assert.equal(row.status, 'failed');
+      assert.equal(row.phase, 'failed');
+      assert.equal(row.lastFailureCode, 'EXAM_INTERRUPTED');
+    }
+    assert.notEqual(begun.id, gone);
+    await assert.rejects(observed!, /fim da coleta de teste/);
+    await assert.rejects(stat(marker), {code: 'ENOENT'});
+  } finally {
+    await observed?.catch(() => undefined);
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test('dono vivo do andamento continua recusando, sem tocar na linha, no andamento nem no lock', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ac-verify-live-owner-'));
+  const projectId = randomUUID();
+  const directory = join(root, 'verificacoes', projectId, 'andamento');
+  const marker = join(directory, '.running');
+  const live = randomUUID();
+  let tools = 0;
+  try {
+    const commit = await commitDirectory(root);
+    await mkdir(directory, {recursive: true});
+    const body = JSON.stringify({id: live, status: 'running', phase: 'ferramentas', startedAt: new Date().toISOString(), pid: process.pid});
+    await writeFile(join(directory, `${live}.json`), body);
+    await writeFile(marker, live);
+    const ledger = {pool: {query: async (sql: string) => {
+      assert.doesNotMatch(sql, /^UPDATE/);
+      return {rows: [], rowCount: 0};
+    }}} as unknown as Ledger;
+    await assert.rejects(() => beginPersonalVerification({
+      ...blockedInput(root, root, {projectId, commit, ledger}),
+      runTools: async () => { tools += 1; },
+    }), (error: unknown) => error instanceof Refusal && error.code === 'VERIFY_ALREADY_RUNNING' && error.status === 409);
+    assert.equal(tools, 0);
+    assert.equal(await readFile(join(directory, `${live}.json`), 'utf8'), body);
+    assert.equal(await readFile(marker, 'utf8'), live);
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
 test('contêiner fora da lista não cria rede; na lista, o rm acontece se as ferramentas lançam', async () => {
   const dataDirectory = await mkdtemp(join(tmpdir(), 'ac-verify-forbid-'));
   const databases = await mkdtemp(join(tmpdir(), 'ac-verify-forbid-db-'));

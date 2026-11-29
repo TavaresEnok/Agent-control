@@ -596,7 +596,43 @@ export async function evaluationSlots(ledger: Ledger): Promise<number> {
   return Number.isSafeInteger(limit) && (limit as number) >= 1 ? limit as number : 1;
 }
 
+/**
+ * A security run whose owner died by a signal (SIGTERM, SIGKILL) leaves its progress `running`, its `.running` lock and, past
+ * the tools, its ledger row. The owner counts as dead only as personal:status decides it: the progress names a PID that no
+ * longer exists, or one a later process took. Then the row fails, the progress turns terminal and the lock goes. A row without
+ * a PID, or with a live PID, stays as it is and keeps refusing.
+ */
+async function retireDeadVerifyOwners(ready: ReadyVerification): Promise<void> {
+  const running = (await readVerificationProgress(ready.dataDirectory, ready.projectId))
+    .filter(row => row.status === 'running' && row.pid !== undefined && Id.safeParse(row.id).success);
+  if (!running.length) return;
+  const {examStatusRow, processStartedAt} = await import('./personal-status-cli.ts');
+  const {processAlive} = await import('./verify-modules-status.ts');
+  const now = Date.now();
+  const dead = running.filter(row => examStatusRow({id: ready.projectId, label: ''}, row, now, processAlive, processStartedAt).state === 'abandonado');
+  if (!dead.length) return;
+  const pool = ready.ledger.pool as {query?: (sql: string, params: readonly unknown[]) => Promise<unknown>} | undefined;
+  const progressDir = join(resolve(ready.dataDirectory), 'verificacoes', ready.projectId, 'andamento');
+  for (const row of dead) {
+    const progressPath = join(progressDir, `${row.id}.json`);
+    try {
+      if (!(await lstat(progressPath)).isFile()) continue;
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) continue;
+      throw error;
+    }
+    if (typeof pool?.query === 'function') {
+      await pool.query("UPDATE ac_verify_runs SET status='failed', finished_at=clock_timestamp() WHERE project_id = $1 AND id = $2 AND module = 'verify' AND status = 'running'",
+        [ready.projectId, row.id]);
+    }
+    await writePrivateFile(progressPath, renderProgress({...row, status: 'failed', phase: 'failed', lastFailureCode: 'EXAM_INTERRUPTED'} as ProgressState));
+    await releaseRunningLock(join(progressDir, '.running'), row.id);
+    await endRound({dataDirectory: ready.dataDirectory, projectId: ready.projectId, roundId: row.id});
+  }
+}
+
 async function assertVerificationAvailable(ready: ReadyVerification): Promise<void> {
+  await retireDeadVerifyOwners(ready);
   const pool = ready.ledger.pool as {query?: (sql: string, params: readonly unknown[]) => Promise<{rows?: unknown; rowCount?: unknown}>} | undefined;
   if (typeof pool?.query === 'function') {
     const found = await pool.query(

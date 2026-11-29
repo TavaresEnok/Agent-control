@@ -11,7 +11,7 @@ import {VerifyWorkerCall} from './verify-types.ts';
 import type {ModuleRawFinding} from './verification-modules.ts';
 import {findModuleExamRoutes, moduleExamRouteKey, moduleExamRouteMatcher, redactModuleExamText, type ModuleExamMap} from './module-exam-map.ts';
 import {buildCollectorReviewCase, type ModuleExamCollectorContext} from './module-exam-collector-proof.ts';
-import {moduleCollectorHypothesis, moduleExamQuestions, moduleReviewObservationTitle, moduleReviewProofReason, moduleReviewTask, readModuleReviewVerdict, type ModuleReviewDecision, type ModuleReviewEvidence, type ModuleReviewObservation} from './module-exam-proof.ts';
+import {decodeModuleJsonFields, moduleCollectorHypothesis, moduleExamQuestions, moduleReviewObservationTitle, moduleReviewProofReason, moduleReviewTask, readModuleReviewVerdict, type ModuleReviewDecision, type ModuleReviewEvidence, type ModuleReviewObservation} from './module-exam-proof.ts';
 import {scanModuleExamSource} from './module-exam-syntax.ts';
 import {isModuleExamTerminalNotice, parseModuleExamJsonObject} from './module-exam-worker.ts';
 import {distinctExamSessions, examFindingId, examFindingIdentity, examSubjectDigest, HIGH_REVIEWER_MODEL, HIGH_REVIEWER_PROVIDER, HIGH_SESSION_UNPROVEN} from './module-exam-sessions.ts';
@@ -58,6 +58,15 @@ const ExamResponse = z.object({
     hypothesis: z.string().trim().min(2).max(300).endsWith('?'),
     title: z.string().min(1).max(200), severity: ExamSeverity}).strict())).max(20),
 }).strict();
+/** The list fields of one exam answer that a model may send encoded as a JSON string. */
+const EXAM_RESPONSE_JSON_FIELDS = {filesRead: 'array', checklist: 'array', routesReviewed: 'array', findings: 'array'} as const;
+const examResponseOf = (value: unknown) => ExamResponse.safeParse(decodeModuleJsonFields(value, EXAM_RESPONSE_JSON_FIELDS));
+/** The batch envelope: `results` may come encoded, and so may the list fields of each item. */
+function batchResultsOf(value: unknown, kind: 'exame-lote' | 'confirmacao-lote', item: (entry: unknown) => unknown = entry => entry) {
+  const envelope = z.object({kind: z.literal(kind), results: z.array(z.unknown())}).strict()
+    .safeParse(decodeModuleJsonFields(value, {results: 'array'}));
+  return envelope.success ? envelope.data.results.map(item) : null;
+}
 export type ModuleExamSeat = {provider: string; model: string; accountId: string; profileId: string; grantId: string};
 export type ModuleExamCoverage = {file: string; status: 'lido' | 'nao_julgado'; reason: string | null; examiner: ModuleExamExecution | null; checklist: string[];
   read?: {binding: string; commit?: string; sourceDigest: string; complete: boolean; requestId?: string; promptDigest?: string}};
@@ -595,7 +604,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           intentId: input.intentId, commit: input.commit ?? null, file: p.file.file});
         return {call, output: ''};
       }, (output, seat, call) => {
-        const result = ExamResponse.safeParse(parsedJson(output));
+        const result = examResponseOf(parsedJson(output));
         if (!result.success || result.data.binding !== req.binding || result.data.filesRead[0] !== p.file.file
           || result.data.checklist[0] !== input.module) throw new Refusal('MODULE_EXAM_RESPONSE_INVALID');
         accept(p, result.data, req, seat, call.examSessionId as string | undefined);
@@ -620,10 +629,10 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
         // A batch job has no per-file subject: it never carries a per-file session proof.
         return {call, output: ''};
       }, (output, seat) => {
-        const envelope = z.object({kind: z.literal('exame-lote'), results: z.array(z.unknown())}).strict().safeParse(parsedJson(output));
-        if (!envelope.success) throw new Refusal('MODULE_EXAM_RESPONSE_INVALID');
+        const results = batchResultsOf(parsedJson(output), 'exame-lote', entry => decodeModuleJsonFields(entry, EXAM_RESPONSE_JSON_FIELDS));
+        if (!results) throw new Refusal('MODULE_EXAM_RESPONSE_INVALID');
         // The response grows with the files: past the ceiling it may come cut, so the batch counts as failed.
-        const total = envelope.data.results.reduce<number>((sum, item) => {
+        const total = results.reduce<number>((sum, item) => {
           const listed = (item as {findings?: unknown} | null)?.findings;
           return sum + (Array.isArray(listed) ? listed.length : 0);
         }, 0);
@@ -631,7 +640,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
         const retry: Prepared[] = [];
         for (const p of group) {
           const req = reqs.get(p)!;
-          const item = envelope.data.results.find(candidate => (candidate as {binding?: unknown} | null)?.binding === req.binding);
+          const item = results.find(candidate => (candidate as {binding?: unknown} | null)?.binding === req.binding);
           const result = ExamResponse.safeParse(item);
           if (!result.success || result.data.filesRead[0] !== p.file.file || result.data.checklist[0] !== input.module) {
             retries.invalid++; retry.push(p); continue;
@@ -929,10 +938,10 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           });
           return ModuleExamCall.parse({...seat, role: 'specialist', intentId: input.intentId, task, writePaths: []});
         }, async (output, seat) => {
-          const envelope = z.object({kind: z.literal('confirmacao-lote'), results: z.array(z.unknown())}).strict().safeParse(parsedJson(output));
-          if (!envelope.success) throw new Refusal('MODULE_CONFIRMATION_INVALID');
+          const results = batchResultsOf(parsedJson(output), 'confirmacao-lote');
+          if (!results) throw new Refusal('MODULE_CONFIRMATION_INVALID');
           for (const [at, s] of sample.entries()) {
-            const verdict = envelope.data.results.find(item => (item as {binding?: unknown} | null)?.binding === tasks[at]!.binding);
+            const verdict = results.find(item => (item as {binding?: unknown} | null)?.binding === tasks[at]!.binding);
             if (applyVerdict(s, verdict, seat)) continue;
             s.finding.failure = 'MODULE_CONFIRMATION_INVALID';
             s.finding.reason = 'Confirmação indisponível. Código MODULE_CONFIRMATION_INVALID.';

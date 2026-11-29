@@ -343,8 +343,39 @@ export function moduleReviewTask(evidence: ReviewEvidence): string {
   });
 }
 
+/**
+ * Models sometimes answer a list or an object field encoded as a JSON string. Each listed field that came as a string whose
+ * trimmed text opens with the expected bracket and parses to that shape is replaced by the parsed value, once. Fields the schema
+ * expects as text are never listed, so they stay as they are; a string that does not parse stays and the schema refuses it.
+ */
+export function decodeModuleJsonFields(value: unknown, fields: Readonly<Record<string, 'array' | 'object'>>): unknown {
+  const isObject = (item: unknown): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item);
+  if (!isObject(value)) return value;
+  let decoded: Record<string, unknown> | null = null;
+  for (const [key, shape] of Object.entries(fields)) {
+    const raw = Object.hasOwn(value, key) ? value[key] : undefined;
+    if (typeof raw !== 'string') continue;
+    const text = raw.trim();
+    if (!text.startsWith(shape === 'array' ? '[' : '{')) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch { continue; }
+    if (shape === 'array' ? !Array.isArray(parsed) : !isObject(parsed)) continue;
+    (decoded ??= {...value})[key] = parsed;
+  }
+  return decoded ?? value;
+}
+
+/** The reviewer verdict: `observation` may come encoded, and its `facts` list too. */
+function decodeReviewVerdict(value: unknown): unknown {
+  const verdict = decodeModuleJsonFields(value, {observation: 'object'});
+  if (typeof verdict !== 'object' || verdict === null || Array.isArray(verdict)) return verdict;
+  const observation = (verdict as {observation?: unknown}).observation;
+  const facts = decodeModuleJsonFields(observation, {facts: 'array'});
+  return facts === observation ? verdict : {...verdict, observation: facts};
+}
+
 export function readModuleReviewVerdict(value: unknown) {
-  const parsed = ReviewVerdict.safeParse(value);
+  const parsed = ReviewVerdict.safeParse(decodeReviewVerdict(value));
   if (!parsed.success) return undefined;
   const {data} = parsed;
   return data.decision === undefined || data.decision === decisionByStatus[data.status] ? data : undefined;
