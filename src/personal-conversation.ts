@@ -16,7 +16,7 @@ export const REVIEW_SESSION_NOT_FRESH_TEXT='Revisão recusada antes de começar:
 /** Owner-facing text for a task that changed front-end files below the delicate level (simple and native finalizers). */
 export const FRONTEND_CHANGE_REQUIRES_DELICATE_TEXT='A tarefa mudou arquivos de front-end sem estar no nível delicado, e o front-end só é escrito pelo programador delicado (Opus). Nada foi integrado; o gerente precisa replanejar a tarefa com level "delicate".';
 /** Owner-facing text for a plan with front-end work when the project's team has no delicate programmer. */
-export const PLAN_DELICATE_TIER_REQUIRED_TEXT='O plano tem tarefa de front-end, e o combo aplicado neste projeto não tem programador delicado. Aplique um combo com o nível delicado (por exemplo "use o combo equilibrado") e peça o plano de novo.';
+export const PLAN_DELICATE_TIER_REQUIRED_TEXT='O plano tem tarefa de front-end, e o combo aplicado neste projeto não tem programador delicado. Aplique um combo com o nível delicado ("use o combo intermediário", "complexo" ou "economia" o trazem; "use o combo equilibrado" pede antes "accountRoles" com reserva, claude e codex no installation.json) e peça o plano de novo.';
 export function personalFailureText(code:string|null|undefined){
  if(code==='REVIEW_SESSION_NOT_FRESH')return REVIEW_SESSION_NOT_FRESH_TEXT;
  if(code==='FRONTEND_CHANGE_REQUIRES_DELICATE')return FRONTEND_CHANGE_REQUIRES_DELICATE_TEXT;

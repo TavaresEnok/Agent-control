@@ -100,7 +100,7 @@ test('one programmer and no reserves are accepted; a combo without a usable stan
 });
 
 const databaseUrl=process.env.AC_TEST_DATABASE_URL;
-test('complexo refuses without Claude and publishes Opus regular, Sonnet emergency and four programmers',{skip:databaseUrl?false:'AC_TEST_DATABASE_URL is unset'},async()=>{
+test('complexo refuses without Claude and publishes Opus regular, Sonnet emergency and five programmers (one delicate)',{skip:databaseUrl?false:'AC_TEST_DATABASE_URL is unset'},async()=>{
  const database=await isolatedDatabase(databaseUrl!,'combos'),db=new Ledger(database.url),dir=await mkdtemp(join(tmpdir(),'ac-combos-'));
  try{
   await db.migrate();
@@ -132,22 +132,24 @@ test('complexo refuses without Claude and publishes Opus regular, Sonnet emergen
   assert.equal((await db.pool.query('SELECT capacity_policy_revision FROM ac_contexts WHERE id=$1',[context])).rows[0].capacity_policy_revision,null);
   await add('claude');
   const applied=await applyPersonalCombo(db,principal,project,'complexo',dir);
-  assert.equal(applied.maxProgrammersPerContext,4);
+  assert.equal(applied.maxProgrammersPerContext,5);
   assert.equal(applied.programmerStandard.length,3);
   assert.equal(applied.programmerBasic.length,1);
+  // The delicate tier: Opus medium, so front-end plans work right after an upgrade.
+  assert.equal(applied.programmerDelicate?.length,1);
   assert.equal(applied.qaModel,true);
   const snapshot=(await db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[project,applied.revision])).rows[0].snapshot;
   const model=async(id:string)=>String((await db.pool.query('SELECT model FROM ac_profiles WHERE id=$1',[id])).rows[0].model);
   assert.equal(snapshot.combo,'complexo');
   assert.equal(await model(snapshot.roles.manager.regular[0]),'claude-opus-5-5');
   assert.equal(await model(snapshot.roles.manager.emergency[0]),'claude-sonnet-5-5');
-  assert.equal(snapshot.maxProgrammersPerContext,4);
+  assert.equal(snapshot.maxProgrammersPerContext,5);
   assert.equal(snapshot.programmerTiers.standard.length,3);
   assert.equal(snapshot.programmerTiers.basic.length,1);
   assert.equal(snapshot.programmerTiers.standardReserve.length,1);
   assert.equal(snapshot.programmerTiers.basicReserve.length,1);
-  assert.equal(snapshot.roles.programmer.regular.length,4);
-  assert.deepEqual(snapshot.roles.programmer.regular,[...applied.programmerStandard,...applied.programmerBasic]);
+  assert.equal(snapshot.roles.programmer.regular.length,5);
+  assert.deepEqual(snapshot.roles.programmer.regular,[...applied.programmerStandard,...applied.programmerBasic,...applied.programmerDelicate!]);
   assert.equal(Number((await db.pool.query('SELECT capacity_policy_revision FROM ac_contexts WHERE id=$1',[context])).rows[0].capacity_policy_revision),applied.revision);
   // Only the evaluator limit changes; roles and the rest of the policy stay, and the open context moves to the new revision.
   await assert.rejects(setPersonalEvaluators(db,principal,project,5),(error:unknown)=>error instanceof Refusal&&error.code==='COMBO_USAGE');

@@ -20,14 +20,19 @@ export type FrontEndScope={frontEndRoots?:readonly string[];backendRoots?:readon
 const FRONT_END_FILE=/\.(tsx|jsx|vue|svelte|astro|css|scss|sass|less|styl|html?|mdx|hbs|ejs|pug|erb|jinja|j2|svg)$|\.blade\.php$/i;
 const clean=(path:string)=>path.replace(/^\.\//,'').replace(/\/+$/,'');
 const under=(path:string,root:string)=>path===root||path.startsWith(root+'/');
-/** Front-end file or directory. Under a declared backend root: never. A screen, style, markup or template file: always.
- * Under a declared front-end root: yes. Only when the project declared no roots, any `web` or `template(s)` directory too
+const NOT_FRONT_END=/(^|\/)(tests?|__tests__|fixtures|docs)(\/|$)/i;
+/** Front-end file or directory. Under a declared backend root: never (a broad one such as `src` turns the rule off inside it).
+ * Under a declared front-end root: always. Under `tests`, `test`, `__tests__`, `fixtures` or `docs`: never. A screen, style,
+ * markup or template file: always. Only when the project declared no roots, any `web` or `template(s)` directory too
  * (case-insensitive). */
 export function frontEndPath(path:string,scope:FrontEndScope={}){
  const value=clean(path);
  if(scope.backendRoots?.some(root=>under(value,clean(root))))return false;
+ if(scope.frontEndRoots?.some(root=>under(value,clean(root))))return true;
+ // Test, fixture and documentation files are not screens, even when they are .html, .svg or .mdx.
+ if(NOT_FRONT_END.test(value))return false;
  if(FRONT_END_FILE.test(value))return true;
- if(scope.frontEndRoots?.length)return scope.frontEndRoots.some(root=>under(value,clean(root)));
+ if(scope.frontEndRoots?.length)return false;
  if(scope.backendRoots?.length)return false;
  return /(^|\/)(web|templates?)(\/|$)/i.test(value);
 }

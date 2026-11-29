@@ -245,6 +245,7 @@ export class ConversationEndpoint {
      }
     }
     const proposalText=`Proposta de plano ${result.revision}.${outline} Responda aprovar para iniciar ou descartar para ignorar.`;
+    const autoRefusal=this.options.personalConversation?await storedPlanFrontEndRefusal(this.ledger.pool,intent.context_id,result.revision):null;
     const message={role:'agent',content:{type:'output',data:{type:'assistant',uuid:localId,
       message:{role:'assistant',content:[{type:'text',text:proposalText}]}}},meta:{sentFrom:'cli',agentControl:{schemaVersion:1,kind:'proposal',callId,actions:['Aprovar','Descartar']}}};
     await this.ledger.tx(async c=>{
@@ -262,7 +263,7 @@ export class ConversationEndpoint {
       // approved decision with a fixed execution id, which the recovery in tick() turns into exactly one execution.
       if(this.options.personalConversation){
        const project=(await c.query('SELECT p.auto_approve_plans FROM ac_projects p JOIN ac_contexts x ON x.project_id=p.id WHERE x.id=$1',[intent.context_id])).rows[0];
-       if(project?.auto_approve_plans)await decideProposal(c,{contextId:intent.context_id,revision:result.revision,digest:result.digest,decision:'approved',source:'auto'});
+       if(project?.auto_approve_plans&&!autoRefusal)await decideProposal(c,{contextId:intent.context_id,revision:result.revision,digest:result.digest,decision:'approved',source:'auto'});
       }
       await this.ledger.refreshPending(c,intent.context_id);
     });
@@ -353,6 +354,15 @@ export class ConversationEndpoint {
   }
   /** Creates the execution of an approved proposal. The intent id comes from the decision, so a retry, a recovery
    * after a crash and a concurrent attempt all land on the same single intent. */
+  /** A proposal that cannot start is closed: the refusal is recorded (unstartedProposals skips it) and said once. */
+  private async refuseProposal(contextId:string,revision:number,code:string){
+   await this.ledger.tx(async c=>{
+    await this.ledger.authorize(c,this.options.principal,contextId);
+    await c.query(`INSERT INTO ac_audit(context_id,kind,detail) SELECT $1,'proposal.refused',$2::jsonb WHERE NOT EXISTS(SELECT 1 FROM ac_audit
+     WHERE context_id=$1 AND kind='proposal.refused' AND detail->>'revision'=$3)`,[contextId,JSON.stringify({revision,code}),String(revision)]);
+   });
+   await this.say('proposal-refused-'+revision,'A proposta '+revision+' não pode começar. '+(personalFailureText(code)??code));
+  }
   private async startDecidedProposal(decision:ProposalDecision):Promise<boolean>{
    if(decision.decision!=='approved'||!decision.intentId)return true;
    const intentId=decision.intentId;
@@ -361,7 +371,7 @@ export class ConversationEndpoint {
    if(await exists())return true;
    // A proposal stored before the front-end rule (or before the combo lost its delicate tier) is not started: the owner is told why.
    const frontEnd=await storedPlanFrontEndRefusal(this.ledger.pool,decision.contextId,decision.revision);
-   if(frontEnd){await this.say('proposal-frontend-'+decision.revision,'A proposta '+decision.revision+' não pode começar. '+(personalFailureText(frontEnd)??frontEnd));return false;}
+   if(frontEnd){await this.refuseProposal(decision.contextId,decision.revision,frontEnd);return false;}
    const context=(await this.ledger.pool.query('SELECT policy_revision FROM ac_contexts WHERE id=$1',[decision.contextId])).rows[0];
    try{
     await this.ledger.accept(this.options.principal,{schemaVersion:1,contextId:decision.contextId,intentId,deliveryAttemptId:stableId('proposal-start-delivery\0'+intentId),policyRevision:context.policy_revision,action:'plan.start',payload:{workflow:'managed-synthetic-v1',messageRef:'approved:'+decision.digest.slice(0,32),proposalRevision:decision.revision,proposalDigest:decision.digest,native:true}},this.options.authority,CONVERSATION_CHANNEL);
@@ -394,12 +404,15 @@ export class ConversationEndpoint {
    const row=(await this.ledger.pool.query("SELECT result FROM ac_semantic_planning_calls WHERE context_id=$1 AND state='published' ORDER BY created_at DESC,id DESC LIMIT 1",[context])).rows[0];
    if(!row){await this.say('proposal-missing','Não há proposta para decidir.');return;}
    const result=managerPlanPublishedSchema.parse(row.result);
+   // An approval of a plan that cannot run is recorded as a discard: nothing is left approved without an execution.
+   const refusal=approve?await storedPlanFrontEndRefusal(this.ledger.pool,context,result.revision):null;
    const outcome=await this.ledger.tx(async c=>{
     await this.ledger.authorize(c,this.options.principal,context);await this.ledger.fence(c,this.options.authority,true);
-    const decided=await decideProposal(c,{contextId:context,revision:result.revision,digest:result.digest,decision:approve?'approved':'discarded',source:'manual'});
-    if(decided.created&&!approve)await c.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'proposal.discarded',$2)",[context,{revision:result.revision}]);
+    const decided=await decideProposal(c,{contextId:context,revision:result.revision,digest:result.digest,decision:approve&&!refusal?'approved':'discarded',source:'manual'});
+    if(decided.created&&(!approve||refusal))await c.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'proposal.discarded',$2)",[context,{revision:result.revision,...(refusal?{refusal}:{})}]);
     return decided;
    });
+   if(outcome.created&&refusal){await this.refuseProposal(context,result.revision,refusal);return;}
    if(!outcome.created){
     // The standing decision wins. If it approved a proposal whose execution was never created, finish that now.
     await this.startDecidedProposal(outcome.decision);

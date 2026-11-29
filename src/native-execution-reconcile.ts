@@ -194,7 +194,8 @@ export abstract class NativeExecutionReconciler extends NativeExecutionExamRecov
     if(finalization.status==='uncertain')return {state:'uncertain' as const};
     if(!cancellation&&finalization.status==='ready')artifact=NativeArtifactIdentity.parse(finalization.identity);
     // The artifact is not offered for review when it changed front-end below the delicate level: the task is re-planned.
-    if(artifact&&(frontEndFailureCode=await this.frontEndChangeFailure(input,artifact)))artifact=null;
+    // Docker isolation: the commit exists only in the job's own clone until the artifact is registered, so it is read there.
+    if(artifact&&(frontEndFailureCode=await this.frontEndChangeFailure(input,artifact,this.paths(input.jobId).work)))artifact=null;
    }
   }
   const effectiveExitCode=resumeFailureCode?(result.exitCode!==0?result.exitCode:1):(finalization?.status==='failed'||frontEndFailureCode)&&result.exitCode===0?1:result.exitCode;

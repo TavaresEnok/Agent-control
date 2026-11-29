@@ -165,8 +165,8 @@ test('adding a repository registers it once, shares accounts and publishes polic
   check=new Ledger(fixture.url);
   const born=(await check.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 ORDER BY revision DESC LIMIT 1',[result.projectId])).rows[0].snapshot;
   assert.equal(born.combo,'intermediário');
-  assert.equal(born.maxProgrammersPerContext,3);
-  assert.equal(born.roles.programmer.regular.length,3);
+  assert.equal(born.maxProgrammersPerContext,4);
+  assert.equal(born.roles.programmer.regular.length,4);
   assert.equal(saved.managerTransport.contexts[1]?.profileId,born.roles.manager.regular[0]);
   assert.notEqual(saved.managerTransport.contexts[1]?.profileId,managerProfile);
   const first=await counts(check);

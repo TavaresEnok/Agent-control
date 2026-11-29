@@ -26,10 +26,13 @@ export async function decideProposal(c:pg.PoolClient,input:{contextId:string;rev
  if(stored.proposal_digest!==input.digest)throw new Refusal('PROPOSAL_DIGEST_CONFLICT');
  return {decision:view(stored),created:false};
 }
-/** Approved decisions whose execution intent is not in the ledger yet: a crash or a lost response left them unstarted. */
+/** Approved decisions whose execution intent is not in the ledger yet: a crash or a lost response left them unstarted.
+ * A proposal the product refused to start (audit `proposal.refused`) is closed and not listed. */
 export async function unstartedProposals(pool:pg.Pool,contextId:string):Promise<ProposalDecision[]>{
  return (await pool.query<Row>(`SELECT d.* FROM ac_proposal_decisions d WHERE d.context_id=$1 AND d.decision='approved'
-  AND NOT EXISTS(SELECT 1 FROM ac_intents i WHERE i.id=d.intent_id) ORDER BY d.revision`,[contextId])).rows.map(view);
+  AND NOT EXISTS(SELECT 1 FROM ac_intents i WHERE i.id=d.intent_id)
+  AND NOT EXISTS(SELECT 1 FROM ac_audit a WHERE a.context_id=d.context_id AND a.kind='proposal.refused' AND a.detail->>'revision'=d.revision::text)
+  ORDER BY d.revision`,[contextId])).rows.map(view);
 }
 export async function proposalDecisionOf(pool:pg.Pool,contextId:string,revision:number):Promise<ProposalDecision|null>{
  const row=(await pool.query<Row>('SELECT * FROM ac_proposal_decisions WHERE context_id=$1 AND revision=$2',[contextId,revision])).rows[0];

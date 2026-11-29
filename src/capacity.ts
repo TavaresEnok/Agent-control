@@ -40,6 +40,8 @@ export const CapacityPolicy = z.object({ schemaVersion: z.literal(1),
     standard: z.array(Id).min(1).max(20), basic: z.array(Id).max(20),
     standardReserve: z.array(Id).max(20).optional(), basicReserve: z.array(Id).max(20).optional(),
     delicate: z.array(Id).max(20).optional(), delicateReserve: z.array(Id).max(20).optional(),
+    /** Titular profiles on the big account (`@reserva`): chosen only when no other usable titular of the tier has a seat. */
+    lastResort: z.array(Id).max(60).optional(),
   }).strict().optional(),
   /** True only when the combo named a model QA profile. Absent means script QA only. */
   qaModel: z.boolean().optional(),
@@ -425,21 +427,27 @@ export class Capacity {
         }
       } else {
         if (balanced) {
-          // A combo's programmers are one per account: spread them. Among the usable titulars of the tier, an account with no
-          // running programmer wins, the one whose last programmer grant is oldest (never first), then chain order. When every
-          // titular account already runs one, the first titular is chosen and the request waits there, as before. The reserve
-          // chain is only reached when no titular is usable.
+          // A combo's programmers are spread over the accounts. Among the usable titulars of the tier: an account with a free seat
+          // (all roles) first; titulars on the big account (lastResort) only when no other has a seat; then the fewest running
+          // programmers, the oldest last programmer grant (none first), and chain order. With no seat anywhere, the request waits
+          // on the least-loaded account. The reserve chain is only reached when no titular is usable.
           const titulars = loaded.filter(row => chain.regular.includes(row.profileId) && usable(row) && notAvoidedAccount(row));
           if (titulars.length > 1) {
-            const {rows} = await c.query<{account_id: string; active: string; last: Date | null}>(
-              `SELECT account_id, count(*) FILTER (WHERE state<>'released') AS active, max(created_at) AS last FROM ac_capacity_grants
-               WHERE role='programmer' AND account_id=ANY($1::uuid[]) GROUP BY account_id`, [titulars.map(row => row.accountId)]);
-            const facts = new Map(rows.map(row => [row.account_id, {active: Number(row.active), last: row.last ? row.last.getTime() : null}]));
-            const free = titulars.filter(row => (facts.get(row.accountId!)?.active ?? 0) === 0);
-            const last = (row: LoadedProfile) => facts.get(row.accountId!)?.last ?? null;
-            choice = free.length
-              ? [...free].sort((a, b) => (last(a) ?? -Infinity) - (last(b) ?? -Infinity) || titulars.indexOf(a) - titulars.indexOf(b))[0]
-              : titulars[0];
+            // Bounded: running grants, and released ones of the last 7 days for the "last grant" order.
+            const {rows} = await c.query<{account_id: string; active: string; programmers: string; last: Date | null}>(
+              `SELECT account_id, count(*) FILTER (WHERE state<>'released') AS active,
+               count(*) FILTER (WHERE state<>'released' AND role='programmer') AS programmers,
+               max(created_at) FILTER (WHERE role='programmer') AS last FROM ac_capacity_grants
+               WHERE account_id=ANY($1::uuid[]) AND (state<>'released' OR created_at>clock_timestamp()-interval '7 days') GROUP BY account_id`,
+              [[...new Set(titulars.map(row => row.accountId))]]);
+            const facts = new Map(rows.map(row => [row.account_id, {active: Number(row.active), programmers: Number(row.programmers), last: row.last ? row.last.getTime() : -Infinity}]));
+            const fact = (row: LoadedProfile) => facts.get(row.accountId!) ?? {active: 0, programmers: 0, last: -Infinity};
+            const lastResort = new Set(policy.programmerTiers?.lastResort ?? []);
+            const seat = (row: LoadedProfile) => fact(row).active < row.maxConcurrent!;
+            const rank = (row: LoadedProfile) => [seat(row) ? 0 : 1, lastResort.has(row.profileId) ? 1 : 0, fact(row).programmers,
+              seat(row) ? fact(row).last : fact(row).active / Math.max(1, row.maxConcurrent!), titulars.indexOf(row)];
+            const compare = (a: LoadedProfile, b: LoadedProfile) => { const x = rank(a), y = rank(b); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i]! - y[i]!; return 0; };
+            choice = [...titulars].sort(compare)[0];
           } else choice = titulars[0];
         }
         choice ??=

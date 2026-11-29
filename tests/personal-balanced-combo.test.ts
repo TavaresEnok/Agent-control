@@ -3,7 +3,9 @@ import {useFixedDisk} from './fixtures/fixed-disk.ts';
 useFixedDisk();
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {promisify} from 'node:util';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
@@ -19,6 +21,9 @@ import {applyPersonalCombo,assertPanelComboSave,builtinCombos,describeAppliedCom
 import {personalComboRefusal,personalFailureText} from '../src/personal-conversation.ts';
 import {personalFirstCombo,publishFirstPersonalPolicies} from '../src/personal-policies.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
+import {frontEndChangeInRepository} from '../src/native-execution-core.ts';
+import {decideProposal,unstartedProposals} from '../src/proposal-decision.ts';
+const execFileAsync=promisify(execFile);
 
 const roles:AccountSettings['accountRoles']={claude:'Claude',reserva:'Enok Max',codex:'codex-titular'};
 const refused=(code:string)=>(error:unknown)=>error instanceof Refusal&&error.code===code;
@@ -271,15 +276,19 @@ test('the panel never receives a Gemini titular it cannot parse and cannot overw
   await assert.rejects(assertPanelComboSave(dir,stripped),refused('COMBO_PANEL_EDIT_UNSUPPORTED'));
   assert.match(personalComboRefusal('COMBO_PANEL_EDIT_UNSUPPORTED'),/combos\.json/);
   await assertPanelComboSave(dir,PersonalCombo.parse({...stripped,name:'novo'}));
-  await assertPanelComboSave(dir,PersonalCombo.parse({...stripped,name:'intermediário'}));
+  // The built-ins now carry the delicate tier, so a stripped save over them is refused too.
+  await assert.rejects(assertPanelComboSave(dir,PersonalCombo.parse({...stripped,name:'intermediário'})),refused('COMBO_PANEL_EDIT_UNSUPPORTED'));
   await assertPanelComboSave(dir,builtinCombos.find(item=>item.name==='equilibrado')!);
  }finally{await rm(dir,{recursive:true,force:true});}
 });
 
 test('front-end is found by file, case-insensitive directory and project roots; broad paths are caught after the work',()=>{
- for(const path of ['src/a.styl','pages/x.astro','docs/a.mdx','v/a.hbs','v/a.ejs','v/a.pug','v/a.erb','t/a.jinja','t/a.j2','resources/views/a.blade.php','assets/logo.svg','Web/app.ts','src/Templates/a.txt'])
+ for(const path of ['src/a.styl','pages/x.astro','site/a.mdx','v/a.hbs','v/a.ejs','v/a.pug','v/a.erb','t/a.jinja','t/a.j2','resources/views/a.blade.php','assets/logo.svg','Web/app.ts','src/Templates/a.txt'])
   assert.equal(frontEndPath(path),true,path);
- for(const path of ['src/a.php','src','app'])assert.equal(frontEndPath(path),false,path);
+ for(const path of ['src/a.php','src','app','tests/fixtures/page.html','test/logo.svg','src/__tests__/a.tsx','fixtures/web/a.ts','docs/guia.mdx'])assert.equal(frontEndPath(path),false,path);
+ // A broad backend root turns the rule off inside it; a declared front-end root wins over tests/docs.
+ assert.equal(frontEndPath('src/tela.tsx',{backendRoots:['src']}),false);
+ assert.equal(frontEndPath('docs/site/a.html',{frontEndRoots:['docs/site']}),true);
  const go={backendRoots:['internal/web','mail/templates']};
  assert.equal(frontEndPath('internal/web/handler.go',go),false);
  assert.equal(frontEndPath('mail/templates/welcome.txt',go),false);
@@ -309,10 +318,10 @@ test('front-end is found by file, case-insensitive directory and project roots; 
  assert.deepEqual(frontEndPlanNotes(parsed),['Tarefa tela no nível delicado por tocar front-end.']);
 });
 
-test('combo programmers spread over the accounts: 4 at once land on 3 accounts, and sequential tasks alternate',{skip},async()=>{
+test('combo programmers alternate between the own accounts and reach the big account only when those have no seat',{skip},async()=>{
  const f=await fixture('spread');
  try{
-  const ajust=await f.add('claude','Claude'),max=await f.add('claude','Enok Max'),codex=await f.add('codex','codex-titular');
+  const ajust=await f.add('claude','Claude',1),max=await f.add('claude','Enok Max'),codex=await f.add('codex','codex-titular',1);
   const applied=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{accountRoles:roles});
   const context=await f.db.createContext(f.principal,f.project,randomUUID());
   await f.capacity.assignPolicy(f.principal,context,applied.revision);
@@ -322,20 +331,19 @@ test('combo programmers spread over the accounts: 4 at once land on 3 accounts, 
   const name=(id:string)=>id===ajust?'Claude':id===max?'Max':id===codex?'Codex':'?';
   const reserve=()=>f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'programmer'},authority);
   const release=(id:string)=>f.capacity.transition(f.principal,id,authority,'released',{processId:'synthetic-spread',state:'not_started'});
+  const snapshot=CapacityPolicy.parse((await f.db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[f.project,applied.revision])).rows[0].snapshot);
+  // The Max titulars (standard Sonnet medium and the delicate Opus) are the last resort of their tier.
+  assert.equal(snapshot.programmerTiers!.lastResort!.length,2);
+  // Serial tasks alternate between the own accounts and never reach Max (Gemini has no account).
+  const serial:string[]=[];
+  for(let index=0;index<6;index++){const grant=await reserve();serial.push(name(grant.account_id));await release(grant.id);}
+  assert.deepEqual(serial,['Claude','Codex','Claude','Codex','Claude','Codex']);
+  // With both own accounts at their seat limit, the next task goes to Max instead of waiting.
   const held:Awaited<ReturnType<typeof reserve>>[]=[];
-  for(let index=0;index<4;index++)held.push(await reserve());
-  const accounts=held.map(grant=>name(grant.account_id));
-  // Each account with no running programmer first, in combo order; Gemini has no account. With all three busy, the first waits its turn there.
-  assert.deepEqual(accounts,['Claude','Codex','Max','Claude']);
-  assert.equal(new Set(accounts).size,3);
+  for(let index=0;index<3;index++)held.push(await reserve());
+  assert.deepEqual(held.map(grant=>name(grant.account_id)).sort(),['Claude','Codex','Max']);
+  assert.equal(name(held[2]!.account_id),'Max');
   for(const grant of held)await release(grant.id);
-  const count=new Map<string,number>();
-  for(let index=0;index<9;index++){
-   const grant=await reserve();count.set(name(grant.account_id),(count.get(name(grant.account_id))??0)+1);
-   await release(grant.id);
-  }
-  assert.equal(count.get('Claude'),count.get('Codex'));
-  assert.deepEqual([...count.values()].map(value=>value>=2),[true,true,true]);
  }finally{await f.close();}
 });
 
@@ -350,6 +358,8 @@ test('accountCaps: an unbound titular takes an account whose cap allows it, a re
   assert.deepEqual(await Promise.all(applied.reviewer.map(accountOf)),[max]);
   assert.deepEqual(applied.skippedReserves.filter(item=>item.provider==='codex'),[{role:'reviewer',provider:'codex',reason:'cap'}]);
   assert.match(describeAppliedCombo(applied),/Reserva do revisor \(Codex\) acima do teto da conta, pulada\./);
+  // The built-in delicate tier (Opus medium, unbound) lands on the Claude account whose cap allows Opus.
+  assert.deepEqual(await Promise.all((applied.programmerDelicate??[]).map(accountOf)),[max]);
   // A titular bound over its cap still refuses, with the account named.
   await writeOwnerCombo(f.dir,{name:'acima',roles:{manager:{provider:'claude',model:'claude-opus-5-5',effort:'high',account:'@claude'},
    reviewer:{provider:'claude',model:'claude-opus-5-5',effort:'medium'},programmer:{standard:[{provider:'claude',model:'claude-sonnet-5-5',effort:'medium'}]}}});
@@ -378,5 +388,34 @@ test('a project falls back to intermediário, and says so, when an account equil
   assert.deepEqual(result.fallback,{from:'equilibrado',to:'intermediário',code:'COMBO_ACCOUNT_UNAVAILABLE',account:'@codex'});
   assert.ok(errors.some(line=>line.startsWith('PERSONAL_FIRST_COMBO_FALLBACK ')&&line.includes('@codex')));
   assert.equal((await f.db.pool.query("SELECT snapshot->>'combo' combo FROM ac_policy_revisions WHERE project_id=$1",[f.project])).rows[0].combo,'intermediário');
+ }finally{await f.close();}
+});
+
+test('the Docker backstop reads the commit in the job clone and fails closed when the commit is not there',async()=>{
+ const base=await mkdtemp(join(tmpdir(),'ac-frontend-clone-'));
+ try{
+  const git=(cwd:string,...args:string[])=>execFileAsync('/usr/bin/git',['-c','user.name=t','-c','user.email=t@localhost','-C',cwd,...args]).then(out=>out.stdout.trim());
+  const project=join(base,'project'),work=join(base,'work');
+  await execFileAsync('/usr/bin/git',['init','-q',project]);
+  await writeFile(join(project,'a.ts'),'x\n');await git(project,'add','.');await git(project,'commit','-qm','base');
+  const start=await git(project,'rev-parse','HEAD');
+  await execFileAsync('/usr/bin/git',['clone','-q','--no-local',project,work]);
+  await writeFile(join(work,'tela.tsx'),'x\n');await git(work,'add','.');await git(work,'commit','-qm','tela');
+  const commit=await git(work,'rev-parse','HEAD');
+  assert.equal(await frontEndChangeInRepository(work,{base:start,commit},undefined,{}),'FRONTEND_CHANGE_REQUIRES_DELICATE');
+  assert.equal(await frontEndChangeInRepository(work,{base:start,commit},'delicate',{}),null);
+  // The project checkout does not hold the commit yet: a terminal code, not a throw that would keep the grant.
+  assert.equal(await frontEndChangeInRepository(project,{base:start,commit},undefined,{}),'FRONTEND_CHECK_FAILED');
+ }finally{await rm(base,{recursive:true,force:true});}
+});
+
+test('a proposal the product refused to start is closed and not retried',{skip},async()=>{
+ const f=await fixture('refused');
+ try{
+  const context=await f.db.createContext(f.principal,f.project,randomUUID());
+  await f.db.tx(c=>decideProposal(c,{contextId:context,revision:1,digest:'a'.repeat(64),decision:'approved',source:'auto'}));
+  assert.deepEqual((await unstartedProposals(f.db.pool,context)).map(item=>item.revision),[1]);
+  await f.db.pool.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'proposal.refused',$2)",[context,{revision:1,code:'PLAN_DELICATE_TIER_REQUIRED'}]);
+  assert.deepEqual(await unstartedProposals(f.db.pool,context),[]);
  }finally{await f.close();}
 });

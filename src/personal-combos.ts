@@ -48,6 +48,9 @@ const sonnet=(effort:ComboSlot['effort'],account?:string):ComboReserve=>({provid
 const opus=(effort:ComboSlot['effort']):ComboReserve=>({provider:'claude',model:'claude-opus-5-5',effort});
 const codex=(model:string):ComboReserve=>({provider:'codex',model,effort:'high'});
 const gemini:ComboReserve={provider:'gemini',model:GEMINI_MODEL,effort:'high',account:'@gemini'};
+/** Delicate tier of the Claude-only combos: Opus medium on the first Claude account whose cap allows it (the big account when
+ * caps are set). Optional, so a cap that allows Opus nowhere skips it with a notice instead of refusing the combo. */
+const delicateOpus=slot('claude','claude-opus-5-5','medium',1,[],{optional:true});
 /** complexo, intermediário and economia are Claude only (AGENTS.md; Grok was retired): common work on Sonnet, grave work on Opus,
  * each reserve the other Claude model, never the slot itself. Their reviewer is Opus, a model other than the Sonnet programmers,
  * and always runs in a new session (assertFreshReviewLaunch); its Codex reserve is skipped without a logged-in Codex account.
@@ -60,19 +63,20 @@ export const builtinCombos:PersonalCombo[]=[
   programmer:{
    standard:[slot('claude','claude-sonnet-5-5','high',3,[opus('medium')])],
    basic:[slot('claude','claude-sonnet-5-5','medium',1,[opus('medium')])],
+   delicate:[delicateOpus],
   },
   qa:slot('claude','claude-sonnet-5-5','high',1,[opus('medium')]),
  }},
  {name:'intermediário',roles:{
   manager:slot('claude','claude-sonnet-5-5','high',1,[opus('medium')]),
   reviewer:slot('claude','claude-opus-5-5','high',1,[codex('gpt-6.1-sol')]),
-  programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,[opus('medium')])]},
+  programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,[opus('medium')])],delicate:[delicateOpus]},
   qa:slot('claude','claude-sonnet-5-5','medium',1,[opus('medium')]),
  }},
  {name:'economia',roles:{
   manager:slot('claude','claude-sonnet-5-5','medium',1,[opus('medium')]),
   reviewer:slot('claude','claude-opus-5-5','medium',1,[codex('gpt-6.1-terra')]),
-  programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,[opus('medium')])]},
+  programmer:{standard:[slot('claude','claude-sonnet-5-5','medium',3,[opus('medium')])],delicate:[delicateOpus]},
  }},
  {name:'equilibrado',roles:{
   manager:slot('claude','claude-opus-5-5','medium',1,[],{account:'@reserva'}),
@@ -440,13 +444,19 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
    }
    return ids;
   };
+  // The big account (accountRoles.reserva): its programmer titulars are taken last (CapacityPolicy programmerTiers.lastResort).
+  const reservaName=settings?.accountRoles?.reserva;
+  const reservaIds=new Set(reservaName?(await c.query('SELECT id FROM ac_accounts WHERE id::text=$1 OR label=$1',[reservaName])).rows.map(row=>String(row.id)):[]);
+  const lastResort:string[]=[];
   /** Titulars of one role and tier first, then their reserves in slot order, so a reserve equal to a titular is not added twice. */
   const group=async(role:Role,tier?:Tier)=>{
    const items=plan.filter(item=>item.use.role===role&&item.use.tier===tier);
    const regular:string[]=[],emergency:string[]=[],known=new Set<string>();
    for(const item of items){
     if('skip' in item.titular)continue;
-    regular.push(...await take(role,item.titular.accountId,item.use.slot,item.use.slot.count));
+    const ids=await take(role,item.titular.accountId,item.use.slot,item.use.slot.count);
+    regular.push(...ids);
+    if(role==='programmer'&&reservaIds.has(item.titular.accountId))lastResort.push(...ids);
     known.add(item.titular.accountId+'\0'+item.use.slot.model+'\0'+item.use.slot.effort);
    }
    for(const item of items)for(const {entry,target} of item.reserves){
@@ -499,6 +509,7 @@ export async function applyPersonalCombo(ledger:Ledger,owner:string,projectId:st
   if(basic.emergency.length)programmerTiers.basicReserve=basic.emergency;
   if(delicate.regular.length)programmerTiers.delicate=delicate.regular;
   if(delicate.emergency.length)programmerTiers.delicateReserve=delicate.emergency;
+  if(lastResort.length)programmerTiers.lastResort=lastResort;
   const policy=CapacityPolicy.parse({
    schemaVersion:1,maxProgrammersPerContext:programmerCount,maxEvaluatorsPerContext:prev?.maxEvaluatorsPerContext??2,roles,
    combo:combo.name,programmerTiers,qaModel:Boolean(combo.roles.qa),
