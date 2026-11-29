@@ -20,7 +20,18 @@ import {createPersonalModuleExam, createPersonalModuleRecheck, type ModuleExamRu
 import {examineFunctionalModule, type ModuleExamSeat} from '../src/module-exam.ts';
 import {examFindingIdentity} from '../src/module-exam-sessions.ts';
 import {NativeExecutionSupervisor} from '../src/native-execution-supervisor.ts';
-import {moduleCliFailureText, runPersonalModuleCli} from '../src/personal-module-cli.ts';
+import {moduleCliFailureText, runPersonalModuleCli as moduleCli} from '../src/personal-module-cli.ts';
+
+// The fixture model changes its answers and seats between runs at the same commit, which a real model never does: each full
+// run here proves its own selection, so the module journal of the previous run is dropped first (its reuse is proved in
+// module-exam.test.ts). A recheck (--reverificar) does not read the journal.
+const runPersonalModuleCli: typeof moduleCli = async (module, args, deps) => {
+  if (!args.includes('--reverificar') && args[0] && args[1]) {
+    const {dataDirectory} = JSON.parse(await readFile(args[0], 'utf8')) as {dataDirectory: string};
+    await rm(join(dataDirectory, 'verificacoes', args[1], 'diario'), {recursive: true, force: true});
+  }
+  return moduleCli(module, args, deps);
+};
 import {readModuleReport, recheckModuleFindings, runVerificationModule} from '../src/verification-modules.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 import {qaStaticFinding, qaStaticTool, reviewFixtureVerdict, skipQuestion} from './fixtures/module-exam-review.ts';

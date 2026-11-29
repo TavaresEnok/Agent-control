@@ -169,3 +169,81 @@ export type ImportedExamJob = {
   seat: JournalSeat;
   sessionId: string | null;
 };
+
+/**
+ * Journal of the exams of modules 2 to 9, in the same pattern: one file per project, module and commit, one entry per judged
+ * file as soon as its answer is accepted. The next run of the same module at the same commit reuses a file only when its code
+ * has the same sha256 and the checklist is the same; the answer is checked again against the exam schema before it counts.
+ */
+export const ModuleJournalExam = z.object({
+  kind: z.literal('exame-modulo'),
+  schemaVersion: z.literal(1),
+  commit: Commit,
+  module: z.string().min(1).max(40),
+  file: z.string().min(1).max(400),
+  /** sha256 of the code the examiner saw (the module exam's sourceDigest). */
+  sha256: Hex64,
+  complete: z.boolean(),
+  checklist: z.array(z.string().min(1).max(80)).min(1).max(80),
+  /** The accepted answer for this file, validated again by the module exam before reuse. */
+  response: z.record(z.string(), z.unknown()),
+  seat: JournalSeat,
+  sessionId: z.string().min(1).max(240).nullable(),
+}).strict();
+export type ModuleJournalExam = z.infer<typeof ModuleJournalExam>;
+
+export type ModuleExamJournal = {path: string; commit: string; module: string; exams: ModuleJournalExam[]};
+
+export function moduleJournalPath(dataDirectory: string, projectId: string, module: string, commit: string): string {
+  if (!/^[a-z]{1,40}$/u.test(module)) throw new Error('MODULE_JOURNAL_MODULE_INVALID');
+  return join(dataDirectory, 'verificacoes', projectId, 'diario', `${module}-${Commit.parse(commit)}.jsonl`);
+}
+
+/** Reads the module journal. A broken or foreign line is skipped, never trusted. */
+export async function loadModuleJournal(path: string, module: string, commit: string): Promise<ModuleExamJournal> {
+  const journal: ModuleExamJournal = {path, commit: Commit.parse(commit), module, exams: []};
+  let text: string;
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.uid !== process.getuid?.()) return journal;
+    text = await readFile(path, 'utf8');
+  } catch {
+    return journal;
+  }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let parsed;
+    try { parsed = ModuleJournalExam.safeParse(JSON.parse(line)); } catch { continue; }
+    if (parsed.success && parsed.data.commit === journal.commit && parsed.data.module === module) journal.exams.push(parsed.data);
+  }
+  return journal;
+}
+
+/** Appends one judged file. A refusal (schema or write) is reported through `onRefused`, never silent. */
+export async function appendModuleJournal(journal: ModuleExamJournal, entry: ModuleJournalExam, onRefused?: (reason: string) => void): Promise<boolean> {
+  const checked = ModuleJournalExam.safeParse(entry);
+  if (!checked.success || checked.data.commit !== journal.commit || checked.data.module !== journal.module) {
+    const issue = checked.success ? null : checked.error.issues[0];
+    onRefused?.(journalRefusalText('exame-modulo', issue ? `esquema em ${issue.path.join('.') || 'raiz'} (${issue.code})` : 'commit ou módulo diferente'));
+    return false;
+  }
+  try {
+    await mkdir(join(journal.path, '..'), {recursive: true, mode: 0o700});
+    await appendFile(journal.path, JSON.stringify(checked.data) + '\n', {encoding: 'utf8', mode: 0o600});
+    await chmod(journal.path, 0o600);
+  } catch (error) {
+    onRefused?.(journalRefusalText('exame-modulo', `gravação (${String((error as NodeJS.ErrnoException).code ?? 'erro')})`));
+    return false;
+  }
+  journal.exams.push(checked.data);
+  return true;
+}
+
+/** The latest journaled judgment of `file` with this code hash and this checklist. */
+export function moduleJournaledJudgment(journal: ModuleExamJournal, file: string, sha256: string, checklist: readonly string[]): ModuleJournalExam | undefined {
+  for (let index = journal.exams.length - 1; index >= 0; index -= 1) {
+    const entry = journal.exams[index]!;
+    if (entry.file === file && entry.sha256 === sha256 && checklist.every(id => entry.checklist.includes(id))) return entry;
+  }
+  return undefined;
+}

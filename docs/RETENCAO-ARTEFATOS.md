@@ -76,6 +76,8 @@ Refeito imediatamente antes de remover; qualquer dúvida preserva e diz o motivo
 
 Itens `ac-*` no diretório temporário que não estão no registro são só contados e preservados.
 
+Os diários de exame (`<dataDirectory>/verificacoes/<projeto>/diario/*.jsonl`, por módulo e commit) ficam fora da retenção automática: nenhuma regra acima os alcança, e só saem com o projeto, por `personal:project --remover ... --apagar-dados`.
+
 ## Provas
 
 `tests/personal-artifact-producers.test.ts` chama os produtores reais (`prepareModuleSnapshot`, `runModuleCollectorContainer`,

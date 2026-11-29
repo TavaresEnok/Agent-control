@@ -166,6 +166,12 @@ export type ModuleExamInput = {
   sameProviderConfirmer?: boolean;
   /** Exam team: the seats passed over (configuration and runtime), reported in the notes. */
   seatSkips?: () => readonly string[];
+  /** Journal of this module at this commit (src/security-exam-journal.ts). A file judged before with the same code (sha256)
+   * and checklist is not paid again; every accepted answer is recorded as it arrives. `record` returns a refusal text. */
+  journal?: {
+    lookup(file: string, sha256: string): {response: unknown; seat: ModuleExamSeat; sessionId: string | null} | undefined;
+    record(entry: {file: string; sha256: string; complete: boolean; response: unknown; seat: ModuleExamSeat; sessionId: string | null}): Promise<string | undefined>;
+  };
 };
 export type ModuleExamProgress = {phase: 'exame' | 'confirmacao'; judged: number; total: number; modelCalls: number;
   lastFailureCode: string | null; failureStreak: number};
@@ -487,7 +493,9 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       return {read, binding};
     };
     /** Applies one validated per-file response. The receipt (read binding, requestId, promptDigest) is always per file. */
-    const accept = (p: Prepared, data: z.infer<typeof ExamResponse>, req: ReturnType<typeof requestFor>, seat: ModuleExamSeat, sessionId?: string) => {
+    const journalWrites: Promise<void>[] = [];
+    const accept = (p: Prepared, data: z.infer<typeof ExamResponse>, req: ReturnType<typeof requestFor>, seat: ModuleExamSeat, sessionId?: string,
+      fromJournal = false) => {
       p.row.status = 'lido';
       p.row.reason = null;
       p.row.examiner = identity(seat, sessionId);
@@ -513,6 +521,11 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           proof: '', verifier: null, examiner: {provider: seat.provider, accountId: seat.accountId, profileId: seat.profileId}, failure: null});
       }
       p.found = found;
+      // Kept as soon as it is accepted: a run that stops later does not pay for this file again.
+      if (input.journal && !fromJournal) {
+        journalWrites.push(input.journal.record({file: p.file.file, sha256: p.sourceDigest, complete: p.complete, response: data, seat,
+          sessionId: sessionId ?? null}).then(refused => { if (refused) notes.add(refused); }, () => undefined /* the journal never stops the exam */));
+      }
     };
     const retries = {split: 0, batch: 0, high: 0, invalid: 0};
     /** Reserve, call, release and quota-wait around one worker call. `use` returns the files that must still run alone. */
@@ -689,12 +702,27 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       verificationQuestions: p.prompt.verificationQuestions}).length / 4);
     const fileCost = (p: Prepared) => Math.ceil((p.code.length
       + JSON.stringify({...p.prompt, instruction: undefined, checklist: undefined, verificationQuestions: undefined}).length) / 4);
+    // A file judged at this commit with the same code and checklist comes from the journal. A high finding always goes
+    // through a live examiner session again, as in module 1.
+    const toExamine: Prepared[] = [];
+    let reused = 0;
+    for (const p of prepared) {
+      const saved = input.journal?.lookup(p.file.file, p.sourceDigest);
+      const data = saved ? examResponseOf(saved.response) : null;
+      if (saved && data?.success && data.data.filesRead[0] === p.file.file && data.data.checklist[0] === input.module
+        && !data.data.findings.some(finding => finding.severity === 'alta')) {
+        accept(p, data.data, requestFor(p), saved.seat, saved.sessionId ?? undefined, true);
+        reused++;
+      } else toExamine.push(p);
+    }
+    if (reused) notes.add(`${reused} arquivos reaproveitaram o julgamento gravado no diário do módulo, com o mesmo commit e o mesmo conteúdo.`);
+    if (reused) progress('exame');
     const groups: Prepared[][] = [];
-    for (let at = 0; at < prepared.length;) {
+    for (let at = 0; at < toExamine.length;) {
       const group: Prepared[] = [];
-      let tokens = sharedCost(prepared[at]!);
-      while (at + group.length < prepared.length) {
-        const next = prepared[at + group.length]!;
+      let tokens = sharedCost(toExamine[at]!);
+      while (at + group.length < toExamine.length) {
+        const next = toExamine[at + group.length]!;
         const cost = fileCost(next);
         if (group.length && (!batchBudget || tokens + cost > batchBudget.tokens || group.length >= batchBudget.files)) break;
         group.push(next);
@@ -705,10 +733,14 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       at += group.length;
       groups.push(group);
     }
-    await inPool(groups, concurrency, async group => {
-      checkAbort(input.signal);
-      if (group.length > 1) await runBatch(group, true); else await runAlone(group[0]!);
-    });
+    try {
+      await inPool(groups, concurrency, async group => {
+        checkAbort(input.signal);
+        if (group.length > 1) await runBatch(group, true); else await runAlone(group[0]!);
+      });
+    } finally {
+      await Promise.all(journalWrites);
+    }
     // Examiner findings join in file order, whatever order the calls ended in.
     collect: for (const p of prepared) {
       for (const candidate of p.found ?? []) {

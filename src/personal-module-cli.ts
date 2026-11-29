@@ -39,6 +39,7 @@ import {DEFAULT_MODULE_EXAM_BATCH, type ModuleExamBatch} from './module-exam.ts'
 import {assertPersonalActivation} from './verify-intent.ts';
 import {recoverPersonalOrphanedExams} from './personal-orphaned-exams.ts';
 import {failAbandonedVerifyContext} from './verify-abandon.ts';
+import {moduleJournalPath} from './security-exam-journal.ts';
 
 const moduleActions = '[--esperar-cota | --corrigir <runId> <ACH-001...> | --medir-correcao <runId> | --reverificar <runId> <ACH-001...> | --descartar <runId>]';
 const messages: Record<string, string> = {
@@ -441,6 +442,9 @@ export async function runPersonalModuleCli(
         },
         team,
         onSeatSkip: seats => { void tracked.update({skippedSeats: [...seats]}); },
+        // Judged files are kept per module and commit: a run that stops is resumed by the next one without paying again.
+        journalPath: moduleJournalPath(config.dataDirectory, project.id, module, commit),
+        onJournalRefused: text => { void tracked.update({note: text}); },
       });
       return runVerificationModule({
         ...(team ? {sameProviderConfirmer: true} : {}),

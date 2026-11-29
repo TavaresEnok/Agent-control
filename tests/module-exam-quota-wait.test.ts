@@ -13,8 +13,25 @@ import {Refusal} from '../src/contracts.ts';
 import {Ledger, VERIFICATION_MODULES} from '../src/ledger.ts';
 import {CLAUDE_QUOTA_RETRY_INTERVAL_MS, examineFunctionalModule, moduleExamReadBinding, type ModuleExamSeat} from '../src/module-exam.ts';
 import type {ModuleExamClock} from '../src/module-exam-native.ts';
-import {moduleCliFailureText, parsePersonalModuleArgs, runPersonalModuleCli} from '../src/personal-module-cli.ts';
-import {runPersonalQaCli} from '../src/personal-qa-cli.ts';
+import {moduleCliFailureText, parsePersonalModuleArgs, runPersonalModuleCli as moduleCli} from '../src/personal-module-cli.ts';
+
+// Each run here proves its own quota path at the same commit: the module journal of the previous run is dropped first, so
+// files are reserved and examined again (the journal's reuse is proved in module-exam.test.ts).
+const runPersonalModuleCli: typeof moduleCli = async (module, args, deps) => {
+  if (!args.includes('--reverificar') && args[0] && args[1]) {
+    const {dataDirectory} = JSON.parse(await readFile(args[0], 'utf8')) as {dataDirectory: string};
+    await rm(join(dataDirectory, 'verificacoes', args[1], 'diario'), {recursive: true, force: true});
+  }
+  return moduleCli(module, args, deps);
+};
+const runPersonalQaCli: typeof qaCli = async (args, deps) => {
+  if (!args.includes('--reverificar') && args[0] && args[1]) {
+    const {dataDirectory} = JSON.parse(await readFile(args[0], 'utf8')) as {dataDirectory: string};
+    await rm(join(dataDirectory, 'verificacoes', args[1], 'diario'), {recursive: true, force: true});
+  }
+  return qaCli(args, deps);
+};
+import {runPersonalQaCli as qaCli} from '../src/personal-qa-cli.ts';
 import {readModuleReport, type ModuleCollectorOutput, type VerificationModuleRunResult} from '../src/verification-modules.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 import {createModuleExamFixture, moduleExamFixtureAnswer} from './fixtures/module-exam-native.ts';

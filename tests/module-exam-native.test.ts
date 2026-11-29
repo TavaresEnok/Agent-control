@@ -22,8 +22,18 @@ import {RECHECK_PROOF_VERSION} from '../src/module-recheck-measurement.ts';
 import {FUNCTION_COVERAGE_RULE} from '../src/module-recheck-regression.ts';
 import type {ModuleExamRuntime} from '../src/module-exam-native.ts';
 import {moduleExamClaudeArgs, parseModuleExamJsonObject, readModuleExamClaudeOutput, resolveModuleExamClaudeResult} from '../src/module-exam-worker.ts';
-import {moduleCliFailureText, parsePersonalModuleArgs, runPersonalModuleCli, type PersonalModuleCliDeps} from '../src/personal-module-cli.ts';
-import {runPersonalQaCli} from '../src/personal-qa-cli.ts';
+import {moduleCliFailureText, parsePersonalModuleArgs, runPersonalModuleCli as moduleCli, type PersonalModuleCliDeps} from '../src/personal-module-cli.ts';
+import {runPersonalQaCli as qaCli} from '../src/personal-qa-cli.ts';
+
+// The fixture model changes its answers between runs at the same commit, which a real model never does: each full run here
+// proves its own examiner path, so the module journal of the previous run is dropped first (its reuse is proved in
+// module-exam.test.ts). A recheck (--reverificar) does not read the journal and keeps it.
+let journalRoot: string | undefined;
+const dropJournal = async (args: readonly string[]) => {
+  if (journalRoot && !args.includes('--reverificar')) await rm(journalRoot, {recursive: true, force: true});
+};
+const runPersonalModuleCli: typeof moduleCli = async (module, args, deps) => { await dropJournal(args); return moduleCli(module, args, deps); };
+const runPersonalQaCli: typeof qaCli = async (args, deps) => { await dropJournal(args); return qaCli(args, deps); };
 import {readModuleReport, type ModuleCollectorOutput, type VerificationModuleRunResult} from '../src/verification-modules.ts';
 import {createModuleExamFixture, moduleExamFixtureAnswer} from './fixtures/module-exam-native.ts';
 import {qaStaticFinding, qaStaticTool, reviewFixtureVerdict, skipQuestion, type ReviewTaskFixture} from './fixtures/module-exam-review.ts';
@@ -306,6 +316,7 @@ test('CLI pessoal usa reservas e recibos do supervisor e preserva pendências na
       const collectorOutput: ModuleCollectorOutput = {coverage: [{tool: qaStaticTool, version: '1', status: 'ok', detail: 'leitura local'}],
         findings: [qaStaticFinding('index.ts', 1, skippedIndex + ';'), qaStaticFinding('other.ts', 1, skippedOther)]};
       let result: VerificationModuleRunResult | undefined;
+      journalRoot = join(dataDirectory, 'verificacoes', project, 'diario');
       const run = (moduleExamRuntime: NonNullable<PersonalModuleCliDeps['moduleExamRuntime']>) =>
         runPersonalModuleCli('qa', [installation, project], {collectorOutput, moduleExamRuntime,
           onResult(value) { result = value; }});

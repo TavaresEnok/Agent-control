@@ -37,6 +37,7 @@ import {NativeExecutionRequest, NativeExecutionSupervisor} from './native-execut
 import {renewPersonalQuota} from './personal-runtime.ts';
 import type {ModuleRecheckReview, VerificationModuleRunInput} from './verification-modules.ts';
 import {containFailure} from './failure-log.ts';
+import {appendModuleJournal, loadModuleJournal, moduleJournaledJudgment} from './security-exam-journal.ts';
 import {examAccountResetAt, examSeatBackText, examSeatKey, examSeatSkips, reserveExamTeamSeat, skippedSeatText, type ResolvedExamSeat, type ResolvedExamTeam} from './exam-team.ts';
 
 /** Uses the dedicated exam context and Capacity's project, profile and quota policy.
@@ -700,6 +701,10 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
   team?: ResolvedExamTeam | null;
   /** Every team seat passed over so far, for the progress file. */
   onSeatSkip?: (seats: readonly string[]) => void;
+  /** This module's journal at this commit (moduleJournalPath): judged files are kept and reused by the next run. */
+  journalPath?: string;
+  /** A journal entry refused (schema or write), for the progress file. */
+  onJournalRefused?: (text: string) => void;
 }): ModuleExamCallback {
   return async ({intentId, snapshot, module, findings, collector, signal}): Promise<ModuleExamResult> => {
     const clock = input.clock ?? defaultExamClock;
@@ -810,8 +815,24 @@ export function createPersonalModuleExam(input: Omit<WorkerInput, 'intentId' | '
       ? async (context: Parameters<NonNullable<ModuleExamInput['waitForClaudeQuota']>>[0]) =>
         await claudeQuotaWait(context) || await teamQuotaWait(context)
       : claudeQuotaWait ?? teamQuotaWait;
+    const journal = input.journalPath && input.commit ? await loadModuleJournal(input.journalPath, module, input.commit) : null;
+    const seatOf = (seat: ModuleExamSeat) => ({provider: seat.provider, model: seat.model, accountId: seat.accountId, profileId: seat.profileId, grantId: seat.grantId});
+    const journalAdapter: ModuleExamInput['journal'] = journal ? {
+      lookup(file, sha256) {
+        const entry = moduleJournaledJudgment(journal, file, sha256, [module]);
+        return entry ? {response: entry.response, seat: seatOf(entry.seat), sessionId: entry.sessionId} : undefined;
+      },
+      async record(entry) {
+        let refused: string | undefined;
+        await appendModuleJournal(journal, {kind: 'exame-modulo', schemaVersion: 1, commit: journal.commit, module, file: entry.file,
+          sha256: entry.sha256, complete: entry.complete, checklist: [module], response: entry.response as Record<string, unknown>,
+          seat: seatOf(entry.seat), sessionId: entry.sessionId}, text => { refused = text; input.onJournalRefused?.(text); });
+        return refused;
+      },
+    } : undefined;
     try {
       return await examineFunctionalModule({intentId, module, map, findings, commit: input.commit, signal, mapEnabled: input.mapEnabled,
+        ...(journalAdapter ? {journal: journalAdapter} : {}),
         ...(input.batch === false ? {} : {batch: input.batch ?? DEFAULT_MODULE_EXAM_BATCH}),
         ...(input.scope === false ? {scope: false} : {}),
         // One worker per module with a team (the owner's rule); its explicit concurrency is the only override.

@@ -6,7 +6,9 @@ import {join} from 'node:path';
 import {Refusal} from '../src/contracts.ts';
 import {findModuleExamRoutes, mapModuleSnapshot, moduleExamRouteMatcher} from '../src/module-exam-map.ts';
 import {hasModuleReviewProof, moduleReviewTask, readModuleReviewVerdict} from '../src/module-exam-proof.ts';
-import {examineFunctionalModule, moduleCollectorCandidate, moduleExamReviewEvidence, type ModuleExamSeat} from '../src/module-exam.ts';
+import {examineFunctionalModule, moduleCollectorCandidate, moduleExamReviewEvidence, type ModuleExamInput, type ModuleExamSeat} from '../src/module-exam.ts';
+import {appendModuleJournal, loadModuleJournal, moduleJournaledJudgment, moduleJournalPath} from '../src/security-exam-journal.ts';
+import {tmpdir} from 'node:os';
 import {qaStaticFinding, reviewFixtureVerdict, skipQuestion} from './fixtures/module-exam-review.ts';
 
 const seat = (provider: string): ModuleExamSeat => ({provider, model: `${provider}-model`, accountId: randomUUID(), profileId: randomUUID(), grantId: randomUUID()});
@@ -818,4 +820,55 @@ test('mapa desativado não é gerado nem enviado ao examinador', async () => {
     assert.equal(task.repoMap, undefined);
     assert.ok(!result.notes.some(note => note.includes('Mapa do repositório indisponível')));
   }
+});
+
+test('diário do módulo: arquivo julgado no mesmo commit e com o mesmo código não é pago de novo; código mudado ou achado alto voltam ao examinador', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ac-module-journal-'));
+  const commit = 'a'.repeat(40);
+  const examiner = seat('codex');
+  const path = moduleJournalPath(dir, 'proj', 'qa', commit);
+  const adapter = async (): Promise<NonNullable<ModuleExamInput['journal']>> => {
+    const journal = await loadModuleJournal(path, 'qa', commit);
+    return {
+      lookup(file, sha256) {
+        const entry = moduleJournaledJudgment(journal, file, sha256, ['qa']);
+        return entry ? {response: entry.response, seat: entry.seat, sessionId: entry.sessionId} : undefined;
+      },
+      async record(entry) {
+        let refused: string | undefined;
+        await appendModuleJournal(journal, {kind: 'exame-modulo', schemaVersion: 1, commit, module: 'qa', file: entry.file, sha256: entry.sha256,
+          complete: entry.complete, checklist: ['qa'], response: entry.response as Record<string, unknown>, seat: entry.seat, sessionId: entry.sessionId},
+          text => { refused = text; });
+        return refused;
+      },
+    };
+  };
+  const files = (code: string) => ({files: [{file: 'src/a.ts', code: 'export const a = 1;\n', reason: null}, {file: 'src/b.ts', code, reason: null}], routes: []});
+  const answer = (severity: string) => async (call: {task: string}) => {
+    const task = JSON.parse(call.task);
+    const line = task.file === 'src/b.ts' ? [{line: 1, snippet: 'export', hypothesis: 'É exportado?', title: 'Achado b', severity}] : [];
+    return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: line});
+  };
+  const run = async (code: string, worker: (call: {task: string}) => Promise<string>) => {
+    const asked: string[] = [];
+    const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), map: files(code), findings: [], commit, scope: false,
+      mapEnabled: false, journal: await adapter(), reserve: async () => examiner, release: async () => {},
+      worker: {run: async call => { asked.push(JSON.parse(call.task).file); return worker(call); }}});
+    return {result, asked};
+  };
+  try {
+    const first = await run('export const b = 2;\n', answer('media'));
+    assert.deepEqual(first.asked.sort(), ['src/a.ts', 'src/b.ts']);
+    const second = await run('export const b = 2;\n', async () => { throw new Error('não deveria chamar o modelo'); });
+    assert.deepEqual(second.asked, []);
+    assert.ok(second.result.coverage.every(row => row.status === 'lido' && row.examiner?.accountId === examiner.accountId));
+    assert.ok(second.result.findings.some(item => item.title === 'Achado b' && item.source === 'examinador'));
+    assert.ok(second.result.notes.some(note => note.startsWith('2 arquivos reaproveitaram o julgamento gravado no diário do módulo')));
+    // Código mudado: só esse arquivo volta ao examinador.
+    const changed = await run('export const b = 3;\n', answer('alta'));
+    assert.deepEqual(changed.asked, ['src/b.ts']);
+    // Achado alto gravado: o arquivo passa de novo por uma sessão viva.
+    const high = await run('export const b = 3;\n', answer('media'));
+    assert.deepEqual(high.asked, ['src/b.ts']);
+  } finally { await rm(dir, {recursive: true, force: true}); }
 });

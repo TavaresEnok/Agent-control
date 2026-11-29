@@ -230,6 +230,8 @@ test('dois exames concorrentes com uma vaga só: o segundo aguarda com pausa cre
         },
       };
 
+      // The previous arquitetura run judged every file at this commit: its module journal is dropped so this run reserves again.
+      await rm(join(dataDirectory, 'verificacoes', project, 'diario'), {recursive: true, force: true});
       await assert.rejects(
         runPersonalModuleCli('arquitetura', [installation, project], {
           collectorOutput,
