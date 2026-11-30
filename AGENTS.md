@@ -12,7 +12,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
   - Módulos 2, 3, 4, 6, 7 e 8: Codex Sol 6.2 (`gpt-6.2-sol`) `medium`.
   - Confirmação pela outra conta, em sessão nova: Codex onde o ajust examina, Sonnet 5.5 `medium` no ajust onde o Codex examina. Achado alto ainda ganha a segunda opinião do Opus 5.5 `medium`, em outra sessão.
   - Design (módulo 10): Opus 5.5 `medium` na Max (`@reserva`), para criar, examinar e revisar.
-  - Um trabalhador por módulo. Reserva na ordem: a própria conta, depois a Max (sempre a última); o Gemini fica fora dos exames.
+  - Um trabalhador por módulo. Reserva na ordem: a própria conta; nos módulos do Codex, depois o ajust (`@claude`, Sonnet 5.5 `medium`); por último a Max. O Gemini fica fora dos exames. O ajust não fica parado com cota sobrando.
 
 ## Modelos
 
