@@ -91,6 +91,18 @@ test('a failed job keeps a short masked tail of the provider error in worker-ter
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 
+test('a CLI killed by its own timeout fails with EXECUTION_TIMEOUT, not as infrastructure',async()=>{
+ const f=await fixture(),bin=join(f.root,'bin'),path=process.env.PATH;
+ await mkdir(bin);await writeFile(join(bin,'claude'),'#!/bin/sh\nexec sleep 30\n',{mode:0o755});
+ process.env.PATH=bin+':'+path;
+ try{
+  await runSimpleWorker(f.job,{...f.spec,input:{...f.spec.input,timeoutMs:1000}});
+  const result=JSON.parse(await readFile(join(f.job,'output','execution-result.json'),'utf8'));
+  assert.equal(result.failureCode,'EXECUTION_TIMEOUT');
+  assert.equal(result.exitCode,1);
+ }finally{process.env.PATH=path;await rm(f.root,{recursive:true,force:true});}
+});
+
 test('concurrent exams and reviewers share a detached commit until its last reader exits',async()=>{
  const f=await fixture();
  try{

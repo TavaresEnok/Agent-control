@@ -224,8 +224,8 @@ export function examTeamSeats(settings: ExamTeamSettings | undefined, accounts: 
 export const examSeatKey = (item: {accountId: string; model: string}) => item.accountId + '\0' + item.model;
 
 /** Codes after which a seat is taken out of this exam and the next reserve takes over: the account is out of quota,
- * its login is stale or refused. A busy seat is not one of them: it waits. */
-export const EXAM_SEAT_WIDE_FAILURES: ReadonlySet<string> = new Set(['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'PROVIDER_AUTH_FAILED']);
+ * its login is stale or refused, or its call ran out of time and exited. A busy seat is not one of them: it waits. */
+export const EXAM_SEAT_WIDE_FAILURES: ReadonlySet<string> = new Set(['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'PROVIDER_AUTH_FAILED', 'MODULE_EXAM_TIMEOUT']);
 
 /** A seat taken out by PROVIDER_USAGE_LIMIT with no known reset is tried again after this (the owner's 15-minute rule). */
 export const EXAM_SEAT_LIMIT_RETRY_MS = 15 * 60 * 1000;

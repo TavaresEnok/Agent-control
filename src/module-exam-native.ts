@@ -444,7 +444,7 @@ export async function composePersonalModuleExamRuntime(
   });
 }
 
-const timeoutMs = 120_000;
+const timeoutMs = 600_000;
 const confirmationWait = 2000;
 
 type WorkerInput = {
@@ -515,7 +515,8 @@ function createModuleExamNativeWorker(input: WorkerInput): ModuleExamWorker {
         if (outcome.state === 'failed') {
           // The pre-launch receipt carries its reason in lower case: a login reason must stop the exam and an
           // infrastructure reason (docker_*, native_*) must reach the breaker, not turn into a provider failure.
-          const reported = preLaunchFailureCode(outcome.failureCode);
+          // A CLI killed by its own timeout exited: the seat is taken out and the next reserve examines, outside the breaker.
+          const reported = outcome.failureCode === 'EXECUTION_TIMEOUT' ? 'MODULE_EXAM_TIMEOUT' : preLaunchFailureCode(outcome.failureCode);
           throw examJobExited(new Refusal(safeFailureCode(reported, 'MODULE_EXAM_PROVIDER_FAILED')));
         }
         return outcome.output;

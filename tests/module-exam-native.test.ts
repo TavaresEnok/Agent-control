@@ -490,8 +490,11 @@ test('CLI pessoal usa reservas e recibos do supervisor e preserva pendências na
 
       recheckAnswer = task => verdict(task);
       // Falha de infraestrutura do revisor chega com o próprio código, não como falha do provedor.
+      recheckFailure = 'EXECUTION_NATIVE_FAILED';
+      assert.deepEqual(await recheck(), ['ACH-001 pendente EXECUTION_NATIVE_FAILED']);
+      // O CLI morto pelo próprio tempo chega como tempo esgotado do exame.
       recheckFailure = 'EXECUTION_TIMEOUT';
-      assert.deepEqual(await recheck(), ['ACH-001 pendente EXECUTION_TIMEOUT']);
+      assert.deepEqual(await recheck(), ['ACH-001 pendente MODULE_EXAM_TIMEOUT']);
       recheckFailure = undefined;
       assert.deepEqual(await recheck(), ['ACH-001 pendente MODULE_RECHECK_PROOF_UNAVAILABLE']);
       await writeIndex(correctedCode, 'NOVA_CREDENCIAL_SINTETICA');

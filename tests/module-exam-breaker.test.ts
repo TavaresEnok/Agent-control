@@ -99,3 +99,22 @@ test('sem falha o exame segue inteiro, sem parada', async () => {
   assert.equal(result.stopped, null);
   assert.equal(h.progress.at(-1)!.judged, 5);
 });
+
+test('tempo esgotado com saída provada tira a vaga e a reserva segue: três seguidos não abrem o disjuntor', async () => {
+  const seats = Array.from({length: 4}, seat);
+  const taken = new Set<string>();
+  let calls = 0;
+  const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), map: mapOf(1), findings: [], commit: 'a'.repeat(40), scope: false,
+    reserve: async () => ({...seats.find(s => !taken.has(s.accountId))!, grantId: randomUUID()}),
+    release: async () => {},
+    examinerFallback: candidate => { taken.add(candidate.accountId); return true; },
+    worker: {run: async call => {
+      calls++;
+      if (calls <= 3) throw examJobExited(new Refusal('MODULE_EXAM_TIMEOUT'));
+      const task = JSON.parse(call.task);
+      return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: []});
+    }}});
+  assert.equal(calls, 4);
+  assert.equal(result.stopped, null);
+  assert.ok(result.coverage.every(row => row.status === 'lido'));
+});

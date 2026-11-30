@@ -101,7 +101,9 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
    // agy reports its own failures in the JSON reply on stdout; it is read below.
    if(provider==='gemini'){geminiReply={out,err,code:error?(typeof error.code==='number'?error.code:1):0};done(out);return;}
    if(error){const reply=cliErrorText(provider,out),limit=claudeLimitFromText([err,reply]);
-    fail(cliFailure(limit?.failureCode??providerFailureCode(err)??'EXECUTION_NATIVE_FAILED',[err,reply]));}
+    // Killed by execFile's own timeout: the call ran out of time, not the infrastructure.
+    const timedOut=error.killed===true&&error.signal==='SIGKILL';
+    fail(cliFailure(limit?.failureCode??providerFailureCode(err)??(timedOut?'EXECUTION_TIMEOUT':'EXECUTION_NATIVE_FAILED'),[err,reply]));}
    else done(out);
   });
   child.stdin?.on('error',()=>{});child.stdin?.end(provider==='grok'||provider==='gemini'?'':task);

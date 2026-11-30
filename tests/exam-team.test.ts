@@ -175,7 +175,7 @@ const seatOf = (provider: string, model: string, accountId = randomUUID()): Modu
   ({provider, model, accountId, profileId: randomUUID(), grantId: randomUUID()});
 
 test('examinador sem cota ou com login vencido: a reserva seguinte examina os mesmos arquivos, e o exame relata', async () => {
-  for (const code of ['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'PROVIDER_AUTH_FAILED']) {
+  for (const code of ['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'PROVIDER_AUTH_FAILED', 'MODULE_EXAM_TIMEOUT']) {
     const titular = seatOf('codex', 'gpt-6.2-sol'), reserve = seatOf('claude', 'claude-sonnet-5-5');
     const taken = new Set<string>();
     const used: string[] = [];
