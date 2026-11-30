@@ -10,7 +10,7 @@ import {codexExamTokenNotices} from '../src/personal-health.ts';
 import {loadSpecialistExamPlan} from '../src/exam-provider.ts';
 import {examineFunctionalModule, examJobExited, type ModuleExamSeat} from '../src/module-exam.ts';
 import {
-  BUILT_IN_EXAM_TEAM, EXAM_TEAM_MODULES, ExamTeam, builtInExamTeamActive, examTeamEntry, examTeamSeats, reserveExamTeamSeat,
+  BUILT_IN_EXAM_TEAM, EXAM_SEAT_LIMIT_RETRY_MS, examSeatSkips, EXAM_TEAM_MODULES, ExamTeam, builtInExamTeamActive, examTeamEntry, examTeamSeats, reserveExamTeamSeat,
   resolveExamTeam, type ExamTeamAccount, type ResolvedExamSeat,
 } from '../src/exam-team.ts';
 import {qaStaticFinding, reviewFixtureVerdict, skipQuestion} from './fixtures/module-exam-review.ts';
@@ -465,4 +465,16 @@ test('módulo 1 no ajust por label ou id também só roda Sonnet 5.5, medium ou 
   // A equipe embutida: Sonnet 5.5 medium no ajust examina o módulo 1 e confirma os módulos do Codex.
   assert.equal(resolveExamTeam('seguranca', live, accounts)!.examiner[0]!.effort, 'medium');
   assert.equal(resolveExamTeam('qa', live, accounts)!.confirmer[0]!.effort, 'medium');
+});
+
+test('tempo esgotado tira a vaga por 15 minutos; login vencido ou recusado fica fora até o fim', () => {
+  let now = 1_000_000;
+  const skips = examSeatSkips(() => now);
+  assert.equal(skips.take('tempo', 'MODULE_EXAM_TIMEOUT'), now + EXAM_SEAT_LIMIT_RETRY_MS);
+  assert.equal(skips.take('login', 'EXAM_LOGIN_STALE'), Infinity);
+  assert.equal(skips.take('auth', 'PROVIDER_AUTH_FAILED'), Infinity);
+  now += EXAM_SEAT_LIMIT_RETRY_MS + 1;
+  assert.equal(skips.has('tempo'), false);
+  assert.equal(skips.has('login'), true);
+  assert.equal(skips.has('auth'), true);
 });

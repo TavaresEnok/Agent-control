@@ -16,7 +16,7 @@ export const EXAM_DEPENDENCY_DOWN = 'EXAM_DEPENDENCY_DOWN';
 export function isInfrastructureFailure(code: string): boolean {
   return /^EXECUTION_/u.test(code) || code === 'WORKER_EXITED_WITHOUT_RESULT' || /_EGRESS_/u.test(code)
     || /^NATIVE_/u.test(code) || /^PERSONAL_DISK_/u.test(code)
-    || code === 'STORAGE_LOW_SPACE' || code === EXAM_DEPENDENCY_DOWN || code === 'MODULE_EXAM_TIMEOUT' || /^DOCKER_/u.test(code)
+    || code === 'STORAGE_LOW_SPACE' || code === EXAM_DEPENDENCY_DOWN || code === 'MODULE_EXAM_TIMEOUT' || code === 'MODULE_EXAM_STALLED' || /^DOCKER_/u.test(code)
     || code === 'MODULE_EXAM_TOOLS_CREATE_LOST';
 }
 

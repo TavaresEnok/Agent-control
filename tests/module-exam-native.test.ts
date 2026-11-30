@@ -20,7 +20,9 @@ import {moduleExamConnectHost, moduleExamSocket, monitorModuleExamEgress, startM
 import {moduleExamCodexBody, readModuleExamCodexOutput, readModuleExamCodexResponse} from '../src/module-exam-codex.ts';
 import {RECHECK_PROOF_VERSION} from '../src/module-recheck-measurement.ts';
 import {FUNCTION_COVERAGE_RULE} from '../src/module-recheck-regression.ts';
-import type {ModuleExamRuntime} from '../src/module-exam-native.ts';
+import {createPassiveExamWorkerFactory, type ModuleExamRuntime} from '../src/module-exam-native.ts';
+import {isInfrastructureFailure} from '../src/exam-breaker.ts';
+import {EXAM_SEAT_WIDE_FAILURES} from '../src/exam-team.ts';
 import {moduleExamClaudeArgs, parseModuleExamJsonObject, readModuleExamClaudeOutput, resolveModuleExamClaudeResult} from '../src/module-exam-worker.ts';
 import {moduleCliFailureText, parsePersonalModuleArgs, runPersonalModuleCli as moduleCli, type PersonalModuleCliDeps} from '../src/personal-module-cli.ts';
 import {runPersonalQaCli as qaCli} from '../src/personal-qa-cli.ts';
@@ -946,3 +948,35 @@ test('CLI pessoal usa reservas e recibos do supervisor e preserva pendências na
       await rm(root, {recursive: true, force: true});
     }
   });
+
+test('tempo do CLI vira MODULE_EXAM_TIMEOUT de vaga; o supervisor que não fecha o job vira MODULE_EXAM_STALLED, para o disjuntor', async t => {
+  const accountId = randomUUID();
+  const callOn = (reconcile: (stopped: boolean) => Awaited<ReturnType<ModuleExamRuntime[number]['supervisor']['reconcile']>>) => {
+    let stopped = false;
+    const supervisor = {
+      start: async () => undefined, stop: async () => { stopped = true; }, retireTerminal: async () => undefined,
+      closeModuleExamEgress: () => undefined, reconcile: async () => reconcile(stopped),
+    } as unknown as ModuleExamRuntime[number]['supervisor'];
+    const factory = createPassiveExamWorkerFactory({
+      ledger: {pool: {query: async () => ({rowCount: 1, rows: []})}} as never, principal: randomUUID(), authority: {} as never,
+      commit: 'a'.repeat(40), loadRuntime: async () => [{provider: 'codex', accountIds: new Set([accountId]), supervisor}],
+    });
+    const intentId = randomUUID();
+    return factory.workerFor(intentId).run({provider: 'codex', accountId, profileId: randomUUID(), model: 'gpt-6.2-sol',
+      grantId: randomUUID(), intentId, task: '{}', role: 'specialist'}).then(() => null, (error: unknown) => error as Refusal);
+  };
+  const timedOut = await callOn(() => ({state: 'failed', output: '', failureCode: 'EXECUTION_TIMEOUT'}));
+  assert.equal(timedOut?.code, 'MODULE_EXAM_TIMEOUT');
+  assert.equal((timedOut as {examJobExited?: boolean}).examJobExited, true);
+  assert.ok(EXAM_SEAT_WIDE_FAILURES.has('MODULE_EXAM_TIMEOUT'));
+
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let settled = false;
+  const stalled = callOn(stopped => stopped ? {state: 'failed', output: '', failureCode: 'EXECUTION_NATIVE_STOPPED'} : {state: 'running'})
+    .finally(() => { settled = true; });
+  while (!settled) { await new Promise(done => setImmediate(done)); t.mock.timers.tick(2000); }
+  const error = await stalled;
+  assert.equal(error?.code, 'MODULE_EXAM_STALLED');
+  assert.ok(isInfrastructureFailure('MODULE_EXAM_STALLED'));
+  assert.ok(!EXAM_SEAT_WIDE_FAILURES.has('MODULE_EXAM_STALLED'));
+});

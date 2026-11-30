@@ -118,3 +118,28 @@ test('tempo esgotado com saída provada tira a vaga e a reserva segue: três seg
   assert.equal(result.stopped, null);
   assert.ok(result.coverage.every(row => row.status === 'lido'));
 });
+
+test('lote que esgota o tempo roda os arquivos um a um na mesma vaga; só o arquivo isolado que também esgota passa à reserva', async () => {
+  const seats = Array.from({length: 2}, seat);
+  const taken = new Set<string>();
+  const used: {account: string; files: number}[] = [];
+  const result = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), map: mapOf(4), findings: [], commit: 'a'.repeat(40), scope: false,
+    batch: {tokens: 40_000, files: 20},
+    reserve: async () => ({...seats.find(s => !taken.has(s.accountId))!, grantId: randomUUID()}),
+    release: async () => {},
+    examinerFallback: candidate => { taken.add(candidate.accountId); return true; },
+    worker: {run: async call => {
+      const task = JSON.parse(call.task);
+      used.push({account: call.accountId, files: task.files ? task.files.length : 1});
+      // The batch, and then the isolated file src/m2.ts on the first seat, run out of time.
+      if (task.files || (task.file === 'src/m2.ts' && call.accountId === seats[0]!.accountId)) throw examJobExited(new Refusal('MODULE_EXAM_TIMEOUT'));
+      return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: []});
+    }}});
+  assert.equal(result.stopped, null);
+  assert.ok(result.coverage.every(row => row.status === 'lido'));
+  const [first, second] = seats.map(s => s!.accountId);
+  assert.deepEqual(used, [
+    {account: first, files: 4}, {account: first, files: 1}, {account: first, files: 1}, {account: first, files: 1},
+    {account: second, files: 1}, {account: second, files: 1},
+  ]);
+});

@@ -532,6 +532,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       }
     };
     const retries = {split: 0, batch: 0, high: 0, invalid: 0};
+    /** Batches that failed as a whole by running out of time: their files go one by one, never as halves. */
+    const timedOutGroups = new WeakSet<Prepared[]>();
     /** Reserve, call, release and quota-wait around one worker call. `use` returns the files that must still run alone. */
     const attempt = async (group: Prepared[], use: (seat: ModuleExamSeat) => Promise<{call: Record<string, unknown>; output: string}>,
       onOutput: (output: string, seat: ModuleExamSeat, call: Record<string, unknown>) => Prepared[] | Promise<Prepared[]>,
@@ -572,6 +574,13 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
           const raw = failure(error);
           // Every examiner seat of the team was taken out by this exam: the failure that took out the last one stands.
           const code = !seat && raw === 'EXAM_TEAM_SEATS_SKIPPED' ? lastExaminerSkip ?? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : raw;
+          // A batch that ran out of time goes back to the caller, which runs its files one by one on the same seat; only a
+          // single file that runs out of time too takes the seat out.
+          if (code === 'MODULE_EXAM_TIMEOUT' && seat && exited && onError === 'alone' && group.length > 1) {
+            timedOutGroups.add(group);
+            notes.add(`${examinerName(seat)}: lote de ${group.length} arquivos esgotou o tempo; os arquivos seguem um a um na mesma vaga.`);
+            return group;
+          }
           // Team: true when another examiner seat is free now, false when this failure took out the last one.
           const tookOut = seat && (!launched || exited) && EXAM_SEAT_WIDE_FAILURES.has(code) && input.examinerFallback
             ? await input.examinerFallback(seat, code) : null;
@@ -585,7 +594,9 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
             // limit is timed: the seat comes back at the reset (or after 15 minutes) and is tried first again.
             lastExaminerSkip = code;
             lastExaminerSeat = {provider: seat.provider, accountId: seat.accountId};
-            if (code === 'PROVIDER_USAGE_LIMIT') {
+            if (code === 'MODULE_EXAM_TIMEOUT') {
+              notes.add(`${examinerName(seat)} fora por 15 minutos: ${code}. A reserva seguinte examina até a vaga voltar.`);
+            } else if (code === 'PROVIDER_USAGE_LIMIT') {
               limitedExaminers.add(seat.accountId + '\0' + seat.model);
               notes.add(`${examinerName(seat)} fora por um intervalo: ${code}. A reserva seguinte examina até a vaga voltar (na liberação da cota, ou em 15 minutos sem horário).`);
             } else {
@@ -696,7 +707,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
       }, 'alone');
       // `attempt` hands back the same group only when the batch failed as a whole.
       if (alone === group) {
-        if (split && group.length > 2) {
+        if (split && group.length > 2 && !timedOutGroups.has(group)) {
           retries.split++;
           const half = Math.ceil(group.length / 2);
           for (const part of [group.slice(0, half), group.slice(half)]) {

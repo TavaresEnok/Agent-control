@@ -227,12 +227,14 @@ export const examSeatKey = (item: {accountId: string; model: string}) => item.ac
  * its login is stale or refused, or its call ran out of time and exited. A busy seat is not one of them: it waits. */
 export const EXAM_SEAT_WIDE_FAILURES: ReadonlySet<string> = new Set(['PROVIDER_USAGE_LIMIT', 'EXAM_LOGIN_STALE', 'PROVIDER_AUTH_FAILED', 'MODULE_EXAM_TIMEOUT']);
 
-/** A seat taken out by PROVIDER_USAGE_LIMIT with no known reset is tried again after this (the owner's 15-minute rule). */
+/** A seat taken out by PROVIDER_USAGE_LIMIT with no known reset, or by MODULE_EXAM_TIMEOUT, is tried again after this
+ * (the owner's 15-minute rule). */
 export const EXAM_SEAT_LIMIT_RETRY_MS = 15 * 60 * 1000;
 
 /**
  * Seats this exam took out. A quota limit is timed: the seat comes back at the known reset, or 15 minutes later without one,
- * and the next call tries it first again (the chain order). A stale or refused login stays out until the end of the exam.
+ * and the next call tries it first again (the chain order). A call that ran out of time comes back 15 minutes later too.
+ * A stale or refused login stays out until the end of the exam.
  */
 export function examSeatSkips(now: () => number = Date.now) {
   const until = new Map<string, number>();
@@ -240,7 +242,7 @@ export function examSeatSkips(now: () => number = Date.now) {
     /** Takes the seat out and returns when it comes back (Infinity: until the end of the exam). */
     take(key: string, code: string, resetAt?: number | null): number {
       const at = now();
-      const back = code !== 'PROVIDER_USAGE_LIMIT' ? Infinity
+      const back = code === 'MODULE_EXAM_TIMEOUT' ? at + EXAM_SEAT_LIMIT_RETRY_MS : code !== 'PROVIDER_USAGE_LIMIT' ? Infinity
         : resetAt !== null && resetAt !== undefined && resetAt > at ? resetAt : at + EXAM_SEAT_LIMIT_RETRY_MS;
       until.set(key, Math.max(until.get(key) ?? 0, back));
       return back;

@@ -1,6 +1,6 @@
 import {simpleIsolation} from './installation.ts';
 import {PersonalExecutionSupervisor} from './personal-execution-supervisor.ts';
-import {setTimeout as delay} from 'node:timers/promises';
+import timers, {setTimeout as delay} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
 import {Capacity} from './capacity.ts';
 import {Refusal, type Authority} from './contracts.ts';
@@ -445,6 +445,8 @@ export async function composePersonalModuleExamRuntime(
 }
 
 const timeoutMs = 600_000;
+// Read from the module object on each call, so a test clock (mock.timers) reaches the confirmation waits.
+const confirmationDelay: typeof timers.setTimeout = (...args) => timers.setTimeout(...args);
 const confirmationWait = 2000;
 
 type WorkerInput = {
@@ -467,7 +469,7 @@ function createModuleExamNativeWorker(input: WorkerInput): ModuleExamWorker {
           await supervisor.retireTerminal(principal, authority, request.jobId);
           return true;
         }
-        if (attempt < 3) await delay(confirmationWait);
+        if (attempt < 3) await confirmationDelay(confirmationWait);
       }
     } catch { /* The journal retains uncertain jobs and grants; retirement resumes from it. */ }
     return terminal;
@@ -499,9 +501,10 @@ function createModuleExamNativeWorker(input: WorkerInput): ModuleExamWorker {
             if (signal?.aborted) throw new Refusal('EXAM_INTERRUPTED');
             const observed = await supervisor.reconcile(principal, authority, request);
             if (observed.state === 'completed' || observed.state === 'failed') { outcome = observed; break; }
-            await delay(confirmationWait, undefined, {signal});
+            await confirmationDelay(confirmationWait, undefined, {signal});
           }
-          if (!outcome) throw new Refusal('MODULE_EXAM_TIMEOUT');
+          // The supervisor never closed the job: a stall of the infrastructure, for the breaker, not a seat timeout.
+          if (!outcome) throw new Refusal('MODULE_EXAM_STALLED');
         } catch (error) {
           closeEgress();
           const terminal = await stopAndReconcile(supervisor, request);
