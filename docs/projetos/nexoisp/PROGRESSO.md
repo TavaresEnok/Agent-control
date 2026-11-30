@@ -18,3 +18,4 @@ Projeto reaberto no AC em 29/11/2026, a partir do ramo `teste/ondas-1-4` (commit
 - COTA 29/11 14:43 UTC: a conta Codex (`4edff80b`) chegou ao limite de uso durante o módulo 2. Boa parte da cota tinha ido nas respostas recusadas da rodada anterior. Pela fila de reservas, o exame passou para a Max.
 - COTA 29/11 18:22 UTC: o QA parou com `PROVIDER_USAGE_LIMIT` na conta do Codex ou na do ajust (confirmador). Segundo o titular, só essas duas esgotaram hoje; a Max não esgotou nenhuma vez.
 - 29/11 18:37 UTC: o banco parou depois de 3 `EXECUTION_NATIVE_FAILED` seguidas na Max (`85790410`), que era a reserva do ajust esgotado. A causa não é cota, e o worker não registrou detalhes.
+- COTA 30/11 ~16:56 UTC: o ajust (`de7d4c47`) chegou ao limite durante o módulo 1. O exame seguiu na Max (`85790410`) e continuou do diário. O ajust é tentado de novo a cada 15 minutos.
