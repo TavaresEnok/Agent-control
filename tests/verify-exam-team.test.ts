@@ -10,7 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {Capacity, CapacityPolicy} from '../src/capacity.ts';
-import {canonical} from '../src/contracts.ts';
+import {canonical, Refusal} from '../src/contracts.ts';
 import {Ledger} from '../src/ledger.ts';
 import {beginPersonalVerification, resolvePersonalVerification as resolveVerification} from '../src/verify-command.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
@@ -315,7 +315,7 @@ test('módulo 1 com a equipe embutida: Sonnet medium no ajust examina, Codex sem
   }
 });
 
-test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da Max, e a Max não confirma o próprio exame', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da Max, e a Max confirma por último recurso em sessão nova, com outro perfil', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
   const env = await setupEnvironment('examteam2', {accountRoles: {claude: 'ajust', codex: 'chatgpt', reserva: 'max'}});
   try {
     for (const model of ['claude-sonnet-5-5', 'claude-opus-5-5']) {
@@ -350,10 +350,16 @@ test('módulo 1 com a equipe: ajust esgotado passa o exame ao Sonnet medium da M
       await pending.catch(() => undefined /* the outcome is read from the launches and the progress file */);
       const exam = launches.find(l => l.phase === 'exam');
       assert.deepEqual([exam?.accountId, exam?.profileId], [max, ids.sonnetMedMax]);
-      // O confirmador que sobra (Opus na Max) é da conta do examinador: nunca roda.
-      assert.equal(launches.filter(l => l.phase === 'confirm').length, 0);
+      // Sem vaga em outra conta, o confirmador que sobra (Opus na Max) confirma em sessão nova, nunca com o perfil do examinador.
+      const confirms = launches.filter(l => l.phase === 'confirm');
+      assert.equal(confirms.length, 1);
+      assert.deepEqual([confirms[0]!.accountId, confirms[0]!.profileId], [max, ids.opusMedMax]);
+      assert.notEqual(confirms[0]!.profileId, ids.sonnetMedMax);
+      assert.notEqual(confirms[0]!.grantId, exam!.grantId);
+      assert.notEqual(confirms[0]!.sessionId, exam!.sessionId);
       const progress = JSON.parse(await readFile(join(env.dataDirectory, 'verificacoes', env.projectId, 'andamento', `${begun.id}.json`), 'utf8'));
       assert.ok(progress.skippedSeats.includes('claude claude-sonnet-5-5 em ajust: PROVIDER_USAGE_LIMIT'));
+      // A vaga da conta do examinador ainda é pulada na primeira passada; só entra como último recurso.
       assert.ok(progress.skippedSeats.includes('claude claude-opus-5-5 em max: EXAM_TEAM_SAME_ACCOUNT'));
     } finally {
       await resolved.close();
@@ -680,6 +686,34 @@ test('política feita pelo combo: nos módulos 2 a 9 o Codex examina e o achado 
     const standard = await reservations.reserveReviewer(examiner, {severity: 'media', source: 'examinador', fromExaminer: true});
     assert.deepEqual([standard.accountId, standard.model], [team.ajust, 'claude-sonnet-5-5']);
     await reservations.release(standard, 'not_started');
+  } finally {
+    await env.close();
+  }
+});
+
+test('módulos 2 a 9 com a equipe: sem vaga em outra conta, a conta do examinador confirma em sessão nova, nunca com o perfil dele', {skip: databaseUrl ? false : 'AC_TEST_DATABASE_URL is unset'}, async () => {
+  const team = await comboBuiltTeam('examteam9');
+  const {env} = team;
+  try {
+    const authority = await env.db.acquire(env.principal, team.mainContext, randomUUID(), 'examteam9', 60);
+    const command: Command = {schemaVersion: 1, intentId: randomUUID(), deliveryAttemptId: randomUUID(), contextId: team.mainContext,
+      policyRevision: Number((await env.db.pool.query('SELECT capacity_policy_revision FROM ac_contexts WHERE id=$1', [team.mainContext])).rows[0].capacity_policy_revision),
+      action: 'plan.start', payload: {workflow: 'baseline-synthetic-v1', messageRef: 'encrypted:examteam9'}};
+    const intentId = (await env.db.accept(env.principal, command, authority, 'api')).id;
+    const resolvedTeam = await loadExamTeam(env.db.pool, env.principal, 'qa', team.settings);
+    const confirmer = resolvedTeam!.confirmer[0]!;
+    // Só a conta do primeiro confirmador tem runtime, e foi ela que examinou: nenhuma vaga de outra conta sobra.
+    const reservations = createModuleExamReservations({ledger: env.db, principal: env.principal, authority, intentId, module: 'qa',
+      team: resolvedTeam, supportedSeats: new Map([[confirmer.provider, new Set([confirmer.accountId])]])});
+    const target = {severity: 'media', source: 'examinador', fromExaminer: true} as const;
+    const examinerProfile = randomUUID();
+    const seat = await reservations.reserveReviewer({provider: confirmer.provider, accountId: confirmer.accountId, profileId: examinerProfile}, target);
+    assert.deepEqual([seat.accountId, seat.model], [confirmer.accountId, confirmer.model]);
+    assert.notEqual(seat.profileId, examinerProfile);
+    await reservations.release(seat, 'not_started');
+    // O perfil do examinador continua proibido, mesmo como último recurso.
+    await assert.rejects(reservations.reserveReviewer({provider: confirmer.provider, accountId: confirmer.accountId, profileId: seat.profileId}, target),
+      (error: Refusal) => error.code === 'MODULE_EXAM_REVIEWER_UNAVAILABLE');
   } finally {
     await env.close();
   }
