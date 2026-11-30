@@ -61,7 +61,8 @@ export const ExamTeam = z.object(Object.fromEntries(EXAM_TEAM_MODULES.map(name =
       ctx.addIssue({code: 'custom', path: [name, 'concurrency'], message: 'EXAM_TEAM_DESIGN_CONCURRENCY_UNSUPPORTED'});
     }
     // The second opinion comes from another account and another model family. Without `confirmer`, the first reserve is the
-    // primary one. A later reserve may share the examiner's account: it is skipped at runtime when that account examined.
+    // primary one. A later reserve may share the examiner's account: at runtime it waits until no other account's seat could be
+    // reserved, then confirms in a fresh session on another profile than the examiner's.
     const primary = confirmers[0];
     if (name !== 'design' && primary
       && (primary.account === entry.examiner.account || family(primary) === family(entry.examiner))) {
@@ -275,7 +276,7 @@ export function skippedSeatText(item: SkippedExamSeat): string {
  * Reserves the first seat of `chain` that the runtime supports and Capacity can fund, in order. A seat is passed over when its
  * provider or account has no runtime, the project does not allow its account, `skip` names it, `avoidAccountIds` names its
  * account, its specialist profile is not in the policy, or Capacity has no eligible capacity on it (account-wide exhaustion).
- * A busy seat waits in the capacity queue as every exam reservation does. `onSkip` hears every seat passed over.
+ * With `sameAccountLastResort`, the seats passed over for `avoidAccountIds` are tried after the whole chain. A busy seat waits in the capacity queue as every exam reservation does. `onSkip` hears every seat passed over.
  */
 export async function reserveExamTeamSeat(input: {
   capacity: Capacity; ledger: Ledger; principal: string; authority: Authority; intentId: string;
@@ -286,6 +287,9 @@ export async function reserveExamTeamSeat(input: {
   skip?: (item: ResolvedExamSeat) => boolean;
   avoidAccountIds?: readonly string[];
   avoidProfileIds?: readonly string[];
+  /** Confirmation only: when no seat of another account was reserved, the seats passed over for `avoidAccountIds` are tried
+   * last, in chain order, under every other rule (`avoidProfileIds` included). */
+  sameAccountLastResort?: boolean;
   capacityWait?: ExamCapacityWaitOptions;
   lane?: string;
   unavailableCode: string;
@@ -294,15 +298,17 @@ export async function reserveExamTeamSeat(input: {
 }): Promise<{provider: string; model: string; accountId: string; profileId: string; grantId: string; effort: string}> {
   const plan = await loadSpecialistExamPlan(input.ledger.pool, input.authority.contextId);
   let skippedByExam = false;
-  for (const item of input.chain) {
+  type Reserved = {provider: string; model: string; accountId: string; profileId: string; grantId: string; effort: string};
+  const sameAccount: ResolvedExamSeat[] = [];
+  const attempt = async (item: ResolvedExamSeat, lastResort: boolean): Promise<Reserved | null> => {
     const pass = (reason: string) => { input.onSkip?.(item, reason); };
-    if (input.skip?.(item)) { skippedByExam = true; pass('EXAM_TEAM_SEAT_SKIPPED'); continue; }
-    if (input.avoidAccountIds?.includes(item.accountId)) { pass('EXAM_TEAM_SAME_ACCOUNT'); continue; }
-    if (input.allowedAccountIds && !input.allowedAccountIds.includes(item.accountId)) { pass('PROJECT_ACCOUNTS_UNAVAILABLE'); continue; }
-    if (!input.supported(item.provider, item.accountId)) { pass('EXAM_TEAM_RUNTIME_UNAVAILABLE'); continue; }
+    if (input.skip?.(item)) { skippedByExam = true; pass('EXAM_TEAM_SEAT_SKIPPED'); return null; }
+    if (!lastResort && input.avoidAccountIds?.includes(item.accountId)) { sameAccount.push(item); pass('EXAM_TEAM_SAME_ACCOUNT'); return null; }
+    if (input.allowedAccountIds && !input.allowedAccountIds.includes(item.accountId)) { pass('PROJECT_ACCOUNTS_UNAVAILABLE'); return null; }
+    if (!input.supported(item.provider, item.accountId)) { pass('EXAM_TEAM_RUNTIME_UNAVAILABLE'); return null; }
     const profile = plan.profiles.find(row => row.provider === item.provider && row.accountId === item.accountId
       && row.model === item.model && row.effort === item.effort && !input.avoidProfileIds?.includes(row.id));
-    if (!profile) { pass('EXAM_TEAM_PROFILE_MISSING'); continue; }
+    if (!profile) { pass('EXAM_TEAM_PROFILE_MISSING'); return null; }
     let reserved: ReservedSeatGrant;
     try {
       reserved = await reserveWithCapacityQueue({
@@ -316,7 +322,7 @@ export async function reserveExamTeamSeat(input: {
       // No eligible profile on the account, or Capacity surfacing its exhausted quota: the account is out, the next seat goes.
       if (error instanceof Refusal && ['NO_ELIGIBLE_CAPACITY', 'ROLE_NOT_CONFIGURED', 'PROVIDER_USAGE_LIMIT'].includes(error.code)) {
         pass(error.code);
-        continue;
+        return null;
       }
       throw error;
     }
@@ -324,10 +330,21 @@ export async function reserveExamTeamSeat(input: {
       || reserved.grant.profile_id !== profile.id) {
       await input.releaseGrant(reserved.grant.id);
       pass('EXAM_TEAM_SEAT_MISMATCH');
-      continue;
+      return null;
     }
     return {provider: item.provider, model: item.model, accountId: item.accountId, profileId: profile.id,
       grantId: reserved.grant.id, effort: item.effort};
+  };
+  for (const item of input.chain) {
+    const seat = await attempt(item, false);
+    if (seat) return seat;
+  }
+  // No other account could confirm: the examiner's account confirms in a fresh session, never on the examiner's profile.
+  if (input.sameAccountLastResort) {
+    for (const item of sameAccount) {
+      const seat = await attempt(item, true);
+      if (seat) return seat;
+    }
   }
   throw new Refusal(skippedByExam ? 'EXAM_TEAM_SEATS_SKIPPED' : input.unavailableCode, 409);
 }

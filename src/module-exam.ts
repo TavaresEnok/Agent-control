@@ -971,7 +971,8 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
             throw new Refusal('MODULE_EXAM_HIGH_REVIEWER_UNAVAILABLE');
           }
         } else if ((seat.provider === examiner.provider && input.sameProviderConfirmer !== true)
-          || seat.profileId === examiner.profileId || seat.accountId === examiner.accountId) {
+          // Exam team: the examiner's account may confirm as a last resort, in a fresh session on another profile.
+          || seat.profileId === examiner.profileId || (seat.accountId === examiner.accountId && input.sameProviderConfirmer !== true)) {
           throw new Refusal('MODULE_EXAM_PROVIDER_NOT_DISTINCT');
         }
         const call: ReviewCall = ModuleExamCall.parse({...seat, role: 'specialist', intentId: input.intentId, task: moduleReviewTask(evidence), writePaths: []});
@@ -1009,7 +1010,7 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
         const tasks = sample.map(s => JSON.parse(moduleReviewTask(s.evidence!)) as {binding: string});
         await reviewCall(sample, false, seat => {
           if (sample.some(s => (seat.provider === s.examiner!.provider && input.sameProviderConfirmer !== true)
-            || seat.profileId === s.examiner!.profileId || seat.accountId === s.examiner!.accountId)) {
+            || seat.profileId === s.examiner!.profileId || (seat.accountId === s.examiner!.accountId && input.sameProviderConfirmer !== true))) {
             throw new Refusal('MODULE_EXAM_PROVIDER_NOT_DISTINCT');
           }
           const task = JSON.stringify({

@@ -166,7 +166,9 @@ export function createModuleExamReservations(input: ReservationInput): Pick<Requ
           capacity, ledger: input.ledger, principal: input.principal, authority: input.authority, intentId: input.intentId,
           chain: team.confirmer, supported, skip: skipped,
           ...(input.allowedAccountIds ? {allowedAccountIds: input.allowedAccountIds} : {}),
-          // A fresh session on another account: never the account nor the profile of any examiner behind these findings.
+          // A fresh session on another account; when none has a seat, the examiner's account in a fresh session as a last
+          // resort. Never the profile of any examiner behind these findings.
+          sameAccountLastResort: true,
           avoidAccountIds: [...new Set([avoid?.accountId, ...(target?.examiners ?? []).map(item => item.accountId)].filter((id): id is string => Boolean(id)))],
           avoidProfileIds: [...new Set([avoid?.profileId, ...(target?.examiners ?? []).map(item => item.profileId)].filter((id): id is string => Boolean(id)))],
           ...(input.capacityWait ? {capacityWait: input.capacityWait} : {}),

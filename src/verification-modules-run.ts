@@ -59,7 +59,8 @@ async function independentVerifier(exam: ModuleExamResult, id: string, finding: 
       return null;
     }
   } else if ((examiner.provider === verifier.provider && !sameProviderConfirmer)
-    || examiner.accountId === verifier.accountId || examiner.profileId === verifier.profileId) {
+    // Exam team: the examiner's account may confirm as a last resort, in a fresh session on another profile.
+    || (examiner.accountId === verifier.accountId && !sameProviderConfirmer) || examiner.profileId === verifier.profileId) {
     return null;
   }
   if (finding.examiner && (finding.examiner.profileId !== examiner.profileId || finding.examiner.accountId !== examiner.accountId ||

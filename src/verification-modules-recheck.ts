@@ -529,7 +529,7 @@ export async function recheckModuleFindings(
             }
           } else if (examiner && ((reviewed.reviewer.provider === examiner.provider && input.sameProviderConfirmer !== true)
             || reviewed.reviewer.profileId === examiner.profileId
-            || reviewed.reviewer.accountId === examiner.accountId)) {
+            || (reviewed.reviewer.accountId === examiner.accountId && input.sameProviderConfirmer !== true))) {
             throw new Refusal('MODULE_EXAM_PROVIDER_NOT_DISTINCT');
           }
           const parsed = parseModuleReviewJson(reviewed.output);

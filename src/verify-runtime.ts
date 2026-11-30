@@ -99,7 +99,8 @@ export type SecurityVerificationInput = {
   /** Optional abort signal to interrupt capacity queue waiting. */
   signal?: AbortSignal;
   /** Module 1 exam team (src/exam-team.ts), used with the static CLI policy only. The examiner walks its Claude chain and the
-   * confirmer its own chain on another account; the high-finding reviewer stays Opus 5.5 medium on the team's Opus seat. */
+   * confirmer its own chain on another account (the examiner's account, fresh session and other profile, only as a last
+   * resort); the high-finding reviewer stays Opus 5.5 medium on the team's Opus seat. */
   examTeam?: ResolvedExamTeam | null;
   /** Passive worker for a confirmer that is not Claude (Codex): the request alone, no tools, the module-exam isolation.
    * `accounts` are the Codex accounts its module-exam runtime really has (nativeBootstrap and project restriction applied). */
@@ -1039,8 +1040,9 @@ async function runTeamSeat(
       supported: (provider, accountId) => provider === 'claude' || (provider === 'codex' && passiveAccounts.has(accountId)),
       skip: item => state.skips.has(examSeatKey(item)),
       ...(input.allowedAccountIds !== undefined ? {allowedAccountIds: input.allowedAccountIds} : {}),
-      // The second opinion is a fresh session on another account than the examiner's.
-      ...(purpose === 'reviewer' && avoidAccounts?.length ? {avoidAccountIds: avoidAccounts} : {}),
+      // The second opinion is a fresh session on another account than the examiner's; when no other account has a seat, the
+      // examiner's account confirms in a fresh session on another profile.
+      ...(purpose === 'reviewer' && avoidAccounts?.length ? {avoidAccountIds: avoidAccounts, sameAccountLastResort: true} : {}),
       ...(avoidProfiles?.length ? {avoidProfileIds: avoidProfiles} : {}),
       capacityWait, ...(lane ? {lane} : {}),
       unavailableCode: purpose === 'examiner' ? 'MODULE_EXAM_EXAMINER_UNAVAILABLE' : 'VERIFY_REVIEWER_UNAVAILABLE',

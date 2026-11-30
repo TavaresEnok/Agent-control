@@ -170,6 +170,41 @@ test('reserva da equipe: anda na ordem quando a conta titular está esgotada, pu
   assert.deepEqual(notAllowed.skips, ['chatgpt:PROJECT_ACCOUNTS_UNAVAILABLE']);
 });
 
+test('confirmação sem vaga em outra conta: a conta do examinador confirma em sessão nova, com outro perfil, só como último recurso', async () => {
+  const examinerProfile = randomUUID();
+  const profiles = [
+    {id: randomUUID(), provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', account_id: codex},
+    {id: randomUUID(), provider: 'claude', model: 'claude-opus-5-5', effort: 'medium', account_id: max},
+    {id: examinerProfile, provider: 'claude', model: 'claude-sonnet-5-5', effort: 'medium', account_id: max},
+  ];
+  const run = async (fake: ReturnType<typeof fakeReservation>, chain: ResolvedExamSeat[], extra: Partial<Parameters<typeof reserveExamTeamSeat>[0]> = {}) => {
+    const skips: string[] = [];
+    const seat = await reserveExamTeamSeat({capacity: fake.capacity as never, ledger: {pool: fake.pool} as never, principal: 'o',
+      authority: {contextId: randomUUID(), epoch: 1} as never, intentId: randomUUID(), chain, supported: () => true,
+      unavailableCode: 'MODULE_EXAM_REVIEWER_UNAVAILABLE', releaseGrant: async id => { fake.released.push(id); },
+      onSkip: (item, reason) => skips.push(`${item.label}:${reason}`), avoidAccountIds: [max], avoidProfileIds: [examinerProfile], ...extra});
+    return {seat, skips};
+  };
+  const opusMax = resolved('claude', 'claude-opus-5-5', 'medium', max, 'max-opus');
+  const sonnetMax = resolved('claude', 'claude-sonnet-5-5', 'medium', max, 'max-sonnet');
+  const sol = resolved('codex', 'gpt-6.2-sol', 'medium', codex, 'chatgpt');
+  // (a) Outra conta esgotada: a Max, que examinou, confirma com outro perfil.
+  const a = await run(fakeReservation({profiles, exhausted: new Set([codex])}), [sol, opusMax], {sameAccountLastResort: true});
+  assert.equal(a.seat.accountId, max);
+  assert.equal(a.seat.profileId, profiles[1]!.id);
+  assert.deepEqual(a.skips, ['chatgpt:NO_ELIGIBLE_CAPACITY', 'max-opus:EXAM_TEAM_SAME_ACCOUNT']);
+  // (b) O perfil do examinador continua proibido, mesmo como último recurso.
+  await assert.rejects(run(fakeReservation({profiles, exhausted: new Set([codex])}), [sol, sonnetMax], {sameAccountLastResort: true}),
+    (error: Refusal) => error.code === 'MODULE_EXAM_REVIEWER_UNAVAILABLE');
+  // (c) Sem a opção, recusa como antes.
+  await assert.rejects(run(fakeReservation({profiles, exhausted: new Set([codex])}), [sol, opusMax]),
+    (error: Refusal) => error.code === 'MODULE_EXAM_REVIEWER_UNAVAILABLE');
+  // (d) Outra conta com cota vem antes da mesma conta, mesmo depois dela na cadeia.
+  const d = await run(fakeReservation({profiles}), [opusMax, sol], {sameAccountLastResort: true});
+  assert.equal(d.seat.accountId, codex);
+  assert.deepEqual(d.skips, ['max-opus:EXAM_TEAM_SAME_ACCOUNT']);
+});
+
 const body = 'export const v = 1;\nexport function f() { return v; }\n';
 const seatOf = (provider: string, model: string, accountId = randomUUID()): ModuleExamSeat =>
   ({provider, model, accountId, profileId: randomUUID(), grantId: randomUUID()});
@@ -219,7 +254,7 @@ test('sem reserva sobrando, a falha do examinador fica com o próprio código', 
   assert.equal(result.stopped, 'PROVIDER_USAGE_LIMIT');
 });
 
-test('confirmador da equipe: outra conta do mesmo provedor vale (reserva), sem cota passa à seguinte, mesma conta nunca', async () => {
+test('confirmador da equipe: outra conta do mesmo provedor vale (reserva), sem cota passa à seguinte, mesmo perfil nunca', async () => {
   const skipped = 'test.skip("valida pedidos", () => {})';
   const code = "import express from 'express'; const app = express(); app.get(\"/x\", h);\n" + skipped + ';';
   const finding = qaStaticFinding('src/routes.ts', 2, skipped + ';');
@@ -245,11 +280,10 @@ test('confirmador da equipe: outra conta do mesmo provedor vale (reserva), sem c
   assert.equal(result.findings[0]!.status, 'confirmado');
   assert.equal(result.findings[0]!.verifier?.profileId, opus.profileId);
   assert.ok(result.notes.some(note => note.includes('A reserva seguinte confirma')));
-  // Mesma conta do examinador: nunca confirma, mesmo em modo equipe.
+  // Mesmo perfil do examinador: nunca confirma, mesmo em modo equipe.
   const same = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), findings: [finding], commit: 'a'.repeat(40),
     map: {files: [{file: 'src/routes.ts', code, reason: null}], routes: []}, sameProviderConfirmer: true,
-    reserve: async purpose => purpose === 'examiner' ? {...examiner, grantId: randomUUID()}
-      : {...opus, accountId: examiner.accountId, grantId: randomUUID()},
+    reserve: async () => ({...examiner, grantId: randomUUID()}),
     release: async () => {},
     worker: {run: async call => {
       const task = JSON.parse(call.task);
@@ -257,6 +291,20 @@ test('confirmador da equipe: outra conta do mesmo provedor vale (reserva), sem c
     }},
   });
   assert.equal(same.findings[0]!.failure, 'MODULE_EXAM_PROVIDER_NOT_DISTINCT');
+  // Último recurso em modo equipe: a conta do examinador confirma em sessão nova, com outro perfil.
+  const lastResort = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), findings: [finding], commit: 'a'.repeat(40),
+    map: {files: [{file: 'src/routes.ts', code, reason: null}], routes: []}, sameProviderConfirmer: true,
+    reserve: async purpose => purpose === 'examiner' ? {...examiner, grantId: randomUUID()}
+      : {...opus, accountId: examiner.accountId, grantId: randomUUID()},
+    release: async () => {},
+    worker: {run: async call => {
+      const task = JSON.parse(call.task);
+      if (task.checklist) return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: [task.file], checklist: ['qa'], routesReviewed: [], findings: []});
+      return JSON.stringify(reviewFixtureVerdict(task, skipped));
+    }},
+  });
+  assert.equal(lastResort.findings[0]!.status, 'confirmado');
+  assert.equal(lastResort.findings[0]!.verifier?.accountId, examiner.accountId);
   // Sem modo equipe, o mesmo provedor continua recusado, como antes.
   const legacy = await examineFunctionalModule({module: 'qa', intentId: randomUUID(), findings: [finding], commit: 'a'.repeat(40),
     map: {files: [{file: 'src/routes.ts', code, reason: null}], routes: []},
