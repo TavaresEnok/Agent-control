@@ -78,6 +78,8 @@ export function hostLimitUsage(usageWindows:unknown,log:string,now=Date.now()){
 }
 /** Present while a host job waits for its account's quota; removed when the job is launched again or sealed. */
 const QUOTA_WAIT='quota-wait',QUOTA_RESULT='result.quota-limit';
+/** Last QUOTA_RELAUNCH_DEFERRED logged per job, so a refusing guard is not logged on every look. */
+const deferredLog=new Map<string,{code:string;at:number}>();
 const ignoreMissing=(error:NodeJS.ErrnoException)=>{if(error.code!=='ENOENT')throw error;};
 
 export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
@@ -223,24 +225,28 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
      // A guard that refuses (disk, admission, policy, account home) keeps the job waiting; the next look tries again.
      try{await this.assertRelaunchAllowed(principal,authority,input);}
      catch(error){
-      console.error(JSON.stringify({event:'QUOTA_RELAUNCH_DEFERRED',jobId:input.jobId,code:error instanceof Refusal?error.code:'GUARD_FAILED'}));
+      const code=error instanceof Refusal?error.code:'GUARD_FAILED',last=deferredLog.get(input.jobId),at=Date.now();
+      // Logged when the refusal changes, else at most once a minute per job.
+      if(!last||last.code!==code||at-last.at>=60000){deferredLog.set(input.jobId,{code,at});console.error(JSON.stringify({event:'QUOTA_RELAUNCH_DEFERRED',jobId:input.jobId,code}));}
       await writeFile(join(p.root,QUOTA_WAIT),'wait\n',{mode:0o600});return;
      }
+     deferredLog.delete(input.jobId);
      await this.relaunchAfterLimit(row,input,authority.contextId);return;
     }
    }
+   if(result.jobId!==input.jobId)throw new Refusal('NATIVE_EXECUTION_OUTPUT_INVALID');
    // A limit sealed here (module exam, or a stop request) still marks the account until the reset the provider stated.
    const limited=isProviderLimit(result.failureCode)?hostLimitUsage(result.usageWindows,await readFile(join(p.root,'worker-terminal.log'),'utf8').catch(()=>''),(await lstat(resultPath)).mtimeMs):undefined;
    if(limited!==undefined)await noteProviderExhaustion(this.ledger,row.account_id,limited);
    await rm(join(p.root,QUOTA_WAIT),{force:true});
    await rm(join(p.output,QUOTA_RESULT),{force:true});
+   deferredLog.delete(input.jobId);
    if(stopRequested){
     result.exitCode=1;result.failureCode='EXECUTION_NATIVE_STOPPED';result.output='';
     const pending=join(p.output,'result.stopped');
     await writeFile(pending,JSON.stringify(result),{mode:0o600});
     await rename(pending,join(p.output,'execution-result.json'));
    }
-   if(result.jobId!==input.jobId)throw new Refusal('NATIVE_EXECUTION_OUTPUT_INVALID');
    let artifact=result.exitCode===0&&input.role==='programmer'?NativeArtifactIdentity.parse(JSON.parse(await readFile(join(p.output,'artifact.json'),'utf8'))):null;
    const frontEnd=artifact?await this.frontEndChangeFailure(input,artifact):null;
    if(frontEnd){

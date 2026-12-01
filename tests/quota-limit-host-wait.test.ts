@@ -1,4 +1,4 @@
-import {test} from 'node:test';
+import {mock,test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,generateKeyPairSync} from 'node:crypto';
 import {chmod,lstat,mkdir,mkdtemp,readFile,rm,utimes,writeFile} from 'node:fs/promises';
@@ -161,7 +161,13 @@ test('a host job that hits the limit waits for the stated reset instead of faili
   await job.limited(`You've hit your 5-hour limit · resets ${claudeStamp(earlier+HOUR)}`,earlier);
   job.account.exhausted_until=new Date(minute(earlier+HOUR));
   job.setRefuse(true);
-  assert.deepEqual(await job.reconcile(),{state:'running'});
+  const logged=mock.method(console,'error',()=>{});
+  try{
+   assert.deepEqual(await job.reconcile(),{state:'running'});
+   assert.deepEqual(await job.reconcile(),{state:'running'});
+  }finally{logged.mock.restore();}
+  // The same refusal is logged once, not on every look.
+  assert.equal(logged.mock.calls.filter(call=>String(call.arguments[0]).includes('QUOTA_RELAUNCH_DEFERRED')).length,1);
   assert.deepEqual(job.launches,[]);
   assert.ok(await job.exists(join(job.root,'quota-wait')));
   assert.ok(await job.exists(job.result));

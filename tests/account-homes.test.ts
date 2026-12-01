@@ -56,6 +56,14 @@ test('private account homes are immutable owner-scoped physical identities',asyn
   await capacity.setEnabled(principal,project,'account',{id:syntheticAccount,enabled:false,expectedRevision:1});
   await assert.rejects(service.inspectGranted(sharedPrincipal,grant.id,authority),/ACCOUNT_HOME_GRANT_FORBIDDEN/);
   assert.equal((await db.pool.query('SELECT state FROM ac_capacity_grants WHERE id=$1',[grant.id])).rows[0].state,'reserved');
+  // A host job relaunched after a quota wait holds a running grant, from an older epoch when the gateway restarted meanwhile.
+  await capacity.setEnabled(principal,project,'account',{id:syntheticAccount,enabled:true,expectedRevision:2});
+  await db.pool.query("UPDATE ac_capacity_grants SET state='running',manager_epoch=manager_epoch-1 WHERE id=$1",[grant.id]);
+  await assert.rejects(service.inspectGranted(sharedPrincipal,grant.id,authority),/ACCOUNT_HOME_GRANT_FORBIDDEN/);
+  assert.equal((await service.inspectGranted(sharedPrincipal,grant.id,authority,['reserved','running'])).inode,original.inode);
+  // Never a grant of a newer epoch than the manager asking.
+  await db.pool.query('UPDATE ac_capacity_grants SET manager_epoch=manager_epoch+2 WHERE id=$1',[grant.id]);
+  await assert.rejects(service.inspectGranted(sharedPrincipal,grant.id,authority,['reserved','running']),/ACCOUNT_HOME_GRANT_FORBIDDEN/);
   await rename(join(root,id),join(root,'old-home'));await mkdir(join(root,id),{mode:0o700});
   await assert.rejects(service.loadMetadata(principal,project,id),/ACCOUNT_HOME_IDENTITY_MISMATCH/);
  }finally{await db.close();await database.close();await rm(area,{recursive:true,force:true});}

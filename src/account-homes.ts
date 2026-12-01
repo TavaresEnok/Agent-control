@@ -209,7 +209,8 @@ export class AccountHomes{
  /** Broker-only metadata check for an existing admitted grant. An account home
   * belongs to the account owner; its original project is provisioning history,
   * not a reason to duplicate credentials for every authorized shared project. */
- /** `states`: a host job launched again after a quota wait holds its grant as `running`. */
+ /** `states`: a host job launched again after a quota wait holds its grant as `running`, possibly from an earlier manager
+  * epoch (a gateway restart during the wait): a running grant of an older epoch is accepted, as validateReplay does. */
  async inspectGranted(principal:string,grantId:string,authority:Authority,states:readonly ('reserved'|'running')[]=['reserved']):Promise<AccountHomeMetadata>{
   Id.parse(grantId);return this.ledger.tx(async c=>{
    const context=await this.ledger.authorize(c,principal,authority.contextId);await this.ledger.fence(c,authority);
@@ -217,7 +218,8 @@ export class AccountHomes{
     JOIN ac_accounts a ON a.id=g.account_id JOIN ac_profiles p ON p.id=g.profile_id AND p.account_id=a.id
     JOIN ac_account_access x ON x.account_id=a.id AND x.project_id=g.project_id JOIN ac_account_homes h ON h.account_id=a.id
     JOIN ac_intents i ON i.id=g.intent_id AND i.context_id=g.context_id
-    WHERE g.id=$1 AND g.context_id=$2 AND g.project_id=$3 AND g.manager_epoch=$4 AND g.state=ANY($6::text[])
+    WHERE g.id=$1 AND g.context_id=$2 AND g.project_id=$3 AND g.state=ANY($6::text[])
+     AND (g.manager_epoch=$4 OR (g.state='running' AND g.manager_epoch<$4))
      AND g.resource_kind='model' AND a.enabled AND p.enabled AND p.role=g.role AND i.principal_id=$5
      AND a.mode IN ('synthetic','subscription_cli') FOR UPDATE OF g FOR SHARE OF a,p,x`,
     [grantId,authority.contextId,context.project_id,authority.epoch,principal,states])).rows[0];
