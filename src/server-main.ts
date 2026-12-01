@@ -10,7 +10,7 @@ import {Installation,readPrivateFile,loadInstallation,sessionKey,initializeInsta
 import {assertInstallationMigrations,inspectInstallationReadiness,migrationExitCode,migrationsPendingText} from './installation-readiness.ts';
 import {Refusal} from './contracts.ts';
 import {Ledger} from './ledger.ts';
-import {Projects,ProjectRuntimes,projectsToWarm} from './projects.ts';
+import {Projects,ProjectRuntimes,ProjectUnavailable,projectsToWarm,warmProjects} from './projects.ts';
 import {createProjectGateway} from './projects-api.ts';
 import {BrowserSessions} from './sessions.ts';
 import {ProjectAdmin} from './project-admin.ts';
@@ -236,6 +236,9 @@ async function main(){
     await runtime.start(execute?'execution':'administration-only');
     const control=new Control(ledger,quotaRegistry.adapters,project.id,undefined,{reviewDigest:runtime.engineering?.options.nativeVerification?nativeReviewVerifierDigest:undefined,qaDigest:runtime.engineering?.options.nativeQa?.verifierDigest,nativeExecutionEnabled:runtime.nativeExecutionReady});
     const registry=await startConfiguredManagerTransport(config,ledger,runtime,{transportOnly:prepared.report.state!=='active',semanticPlanning:personalRuntime?.semantic,managerChat:personalRuntime?.managerChat,...(config.activation==='personal'?{dataDirectory:config.dataDirectory,managerEconomy:managerEconomyOf([config.project,...config.projects].find(item=>item.id===runtime.projectId)?.economy)}:{})});
+    // A runtime finished after shutdown began would register a manager closeManagers() already passed over.
+    // The check and the registration run in the same tick, so a later close() always sees the registry.
+    if(shutdownAbort.signal.aborted){await registry?.close().catch(()=>{/* the runtime is closed below either way */});throw new ProjectUnavailable('RUNTIME_SHUTTING_DOWN');}
     configurationControls.set(project.id,control);if(registry)managerTransports.set(project.id,registry);return runtime;
    }catch(error){await runtime.close();throw error;}
   });
@@ -364,11 +367,9 @@ async function main(){
   process.once('SIGTERM',close);process.once('SIGINT',close);
   // Every project with a manager context gets its manager now, not when the panel first opens it: verification
   // rounds queue correction requests in that project's conversation. One at a time, in the background; a miss
-  // does not stop its siblings or the gateway, and nothing opens once shutdown begins.
-  void (async()=>{for(const project of projectsToWarm(config.project.id,config.projects,config.managerTransport?.contexts,activeRuntimes.limit)){
-   if(shutdownAbort.signal.aborted)return;
-   try{await activeRuntimes.get(project);}catch{if(!shutdownAbort.signal.aborted)console.error(`PROJECT_RUNTIME_WARM_FAILED ${project.id}`);}
-  }})();
+  // does not stop its siblings or the gateway, and nothing opens once shutdown begins. Each project passes the
+  // same owner, trusted-path and repository-identity checks as a panel request (Projects.authorized).
+  void warmProjects(projectsToWarm(config.project.id,config.projects,config.managerTransport?.contexts,activeRuntimes.limit),id=>projects.authorized(config.project.owner,id),project=>activeRuntimes.get(project),shutdownAbort.signal,line=>console.error(line));
  }finally{if(!serving){stopAbandonedVerifyRuns();try{await shutdownBootstrap();}finally{try{await closeManagers();}finally{try{await runtimes?.close();}finally{try{await workflowRegistration?.close();}finally{await ledger.close();}}}}}}
 }
 main().catch(error=>{

@@ -70,6 +70,23 @@ export function projectsToWarm(defaultId:string,projects:readonly {id:string;rep
  const withContext=new Set((contexts??[]).map(item=>item.projectId));
  return projects.filter(project=>project.id!==defaultId&&withContext.has(project.id)).slice(0,Math.max(0,limit-1)).map(({id,repo})=>({id,repo}));
 }
+/** Opens each project one at a time through the same authorization the panel uses. A refused or failed project
+ * is reported by id and code only and does not stop its siblings; nothing opens once the signal is aborted. */
+export async function warmProjects(projects:readonly {id:string}[],authorize:(id:string)=>Promise<{id:string;repo:string}|null>,get:(project:{id:string;repo:string})=>Promise<unknown>,signal:AbortSignal,report:(line:string)=>void){
+ for(const {id} of projects){
+  if(signal.aborted)return;
+  try{
+   const project=await authorize(id);
+   if(!project){report(`PROJECT_RUNTIME_WARM_FAILED ${id} PROJECT_FORBIDDEN`);continue;}
+   if(signal.aborted)return;
+   await get(project);
+  }catch(error){
+   if(signal.aborted)return;
+   const raw=error instanceof Refusal?error.code:error instanceof ProjectUnavailable?error.message:'';
+   report(`PROJECT_RUNTIME_WARM_FAILED ${id}${/^[A-Z][A-Z0-9_]{2,80}$/.test(raw)?' '+raw:''}`);
+  }
+ }
+}
 /** Four lifetime advisory-lock clients leave four of Ledger's eight clients available.
  * Concurrent first requests share one promise and no transaction is held during startup. */
 export class ProjectRuntimes {
