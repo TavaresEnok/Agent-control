@@ -225,7 +225,8 @@ describe('periodic autosave gate (#471)', () => {
     seam.checkArtifactSnapshots.set(unarchived.id, new Map([['check-output.txt', 'snapshot']]));
     seam.autosaveCheckpointBlockedRuns.add(unarchived.id);
     for (let index = 0; index < 301; index++) {
-      store.createRun({ title: `unarchived-${index}`, workflow: 'quick-task', task: 'new', steps: [] });
+      // Only settled runs use the retention quota.
+      store.getRun(store.createRun({ title: `unarchived-${index}`, workflow: 'quick-task', task: 'new', steps: [] }).id)!.status = 'done';
     }
     expect(store.getRun(unarchived.id)).toBeUndefined();
     expect(seam.checkArtifactSnapshots.has(unarchived.id)).toBe(false);
@@ -239,6 +240,7 @@ describe('periodic autosave gate (#471)', () => {
     seam.autosaveCheckpointBlockedRuns.add(archived.id);
     for (let index = 0; index < 501; index++) {
       const record = store.createRun({ title: `archived-${index}`, workflow: 'quick-task', task: 'old', steps: [] });
+      store.getRun(record.id)!.status = 'done';
       store.setArchived(record.id, true);
     }
     expect(store.getRun(archived.id)).toBeUndefined();

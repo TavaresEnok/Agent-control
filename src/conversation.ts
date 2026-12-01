@@ -24,7 +24,7 @@ import {bindOwnerRequest} from './personal-owner-request.ts';
 import {claudeLimitNotice} from './quota-exhaustion.ts';
 import {decideProposal,proposalStartIntentId,unstartedProposals,type ProposalDecision} from './proposal-decision.ts';
 import {CONVERSATION_CHANNEL,LocalConversationTransport,bindPersonalOwnerMessage,enqueuePersonalOwner,readPersonalOwnerText,type ConversationTransport} from './conversation-transport.ts';
-import {containFailure,failureCode,logContainedFailure} from './failure-log.ts';
+import {containFailure,failureCode,logContainedFailure,managerWideFailure} from './failure-log.ts';
 import {gitHead,personalRoundRequest,roundConversationReply} from './verification-round.ts';
 
 /** Status, method and path of a failed HTTP call; never the query, headers or body. */
@@ -446,6 +446,10 @@ export class ConversationEndpoint {
       FROM ac_intents i LEFT JOIN ac_plan_cancellations x ON x.intent_id=i.id
       WHERE i.context_id=$1 AND i.parent_intent_id IS NULL ORDER BY i.created_at`, [this.options.authority.contextId]);
     let capacityWait:Refusal|undefined;
+    // Last projected status of each run, read once per tick (the next sequence for a status without a new event).
+    const projected=new Map<string,{seq:number;status:string}>();
+    for(const row of (await this.ledger.pool.query(`SELECT DISTINCT ON (run_id) run_id,seq,status FROM ac_events WHERE context_id=$1 ORDER BY run_id,seq DESC`,[this.options.authority.contextId])).rows??[])
+      projected.set(String(row.run_id),{seq:Number(row.seq),status:String(row.status)});
     for (const intent of intents.rows) {
       if(intent.cancellation_state){
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
@@ -489,6 +493,8 @@ export class ConversationEndpoint {
         }
         continue;
       }
+      // A refusal about this intent alone holds this intent; only a manager-wide failure stops the tick.
+      try{
       let run;
       try{
         run=await this.runtime.dispatch(intent,this.options.authority);
@@ -497,8 +503,6 @@ export class ConversationEndpoint {
       }
       catch(error){
         if(workflowRuntimeParkingReason(error)){await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
-        // A plan whose settled run left the native store is not started again; the other runs go on.
-        if(error instanceof Refusal&&error.code==='RUN_RECORD_PRUNED'){this.holdProjection(intent.run_id,'pruned',error);continue;}
         if(!(error instanceof Refusal)||!['PLAN_CANCELLATION_REQUESTED','HUMAN_PAUSED','ADMISSION_CLOSED','CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED','PROVIDER_USAGE_LIMIT'].includes(error.code))throw error;
         if(['CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED'].includes(error.code))capacityWait??=error;
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
@@ -518,7 +522,11 @@ export class ConversationEndpoint {
         await this.say('step-'+stableId(run.id+'|'+step.id+'|'+step.status),'Etapa '+name.slice(0,120)+' '+label+'.').catch(containFailure('PERSONAL_STEP_MESSAGE_NOT_PUBLISHED',undefined));
        }
       }
-      const seq = Number(run.lastSeq ?? 0);
+      // A status change the native store makes without a new event (a restart parks a run as waiting) keeps its
+      // sequence: it is projected right after the last projected row, so the projection stays monotonic.
+      const last=projected.get(run.id);
+      let seq = Number(run.lastSeq ?? 0);
+      if(last&&last.seq>=seq)seq=last.status===run.status?last.seq:last.seq+1;
       await this.ledger.tx(async c => { await this.ledger.fence(c, this.options.authority, true);
         await c.query(`UPDATE ac_intents SET state=$2 WHERE id=$1 AND context_id=$3
           AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations WHERE intent_id=$1)`, [intent.id, run.status, this.options.authority.contextId]);
@@ -526,6 +534,8 @@ export class ConversationEndpoint {
       try{
         await this.ledger.event(this.options.principal, { schemaVersion: 1, eventId: stableId('run-status\0'+run.id+'\0'+seq+'\0'+run.status), contextId: intent.context_id,
           runId: run.id, planRevision: intent.plan_revision, seq, status: run.status }, this.options.authority);
+        projected.set(run.id,{seq,status:run.status});
+        if(!['queued','running','waiting'].includes(String(run.status)))this.runtime.projectedSettled?.add(run.id);
       }catch(error){
         // A conflicting projection holds only this run: the guard in ledger.event stays, and the next runs still project.
         if(!(error instanceof Refusal)||error.code!=='EVENT_SEQUENCE_CONFLICT')throw error;
@@ -535,6 +545,10 @@ export class ConversationEndpoint {
       await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
         {entityId:run.id,source:'runtime',planRevision:intent.plan_revision,seq,status,
           reason:status==='failed'?'EXECUTION_FAILED':status==='waiting'?notificationReason(run.error):['cancelled','canceled'].includes(status)?'RECONCILIATION_REQUIRED':'NONE'});
+      }catch(error){
+        if(managerWideFailure(error))throw error;
+        this.holdProjection(intent.run_id,'intent',error);continue;
+      }
     }
     if(this.options.personalConversation){
      // Cockpit titles: a plan run is named "Intent <id>" (admission checks that task text); show the owner's words.
@@ -602,8 +616,9 @@ export class ConversationEndpoint {
     if (recoveryFailure !== undefined) throw recoveryFailure;
     if (capacityWait) throw capacityWait;
   }
+  /** One stderr line per run, reason and process (a restart logs a held run again once). */
   private holdProjection(runId:string,detail:string,error:unknown){
-    const key=runId+'|'+detail;if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
+    const key=runId+'|'+detail+'|'+failureCode(error);if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
     try{console.error(JSON.stringify({event:'RUN_PROJECTION_HELD',code:failureCode(error),runId}));}catch{/* stderr failed */}
   }
   private async receivePending() {

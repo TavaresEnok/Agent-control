@@ -2526,7 +2526,8 @@ describe('RunStore — a save never drops another process’s runs', () => {
     // Live runs are pinned against retention; only a settled run can be pruned.
     store.getRun(oldest)!.status = 'done';
 
-    for (let index = 0; index < 301; index++) newRun(store, `retained-${index}`);
+    // Only settled runs use the quota: live runs never push a settled one out.
+    for (let index = 0; index < 301; index++) store.updateRun(newRun(store, `retained-${index}`), { status: 'done' });
 
     expect(store.getRun(oldest)).toBeUndefined();
     expect(deleted.filter((id) => id === oldest)).toEqual([oldest]);
@@ -2776,7 +2777,7 @@ describe('RunStore — pruning spares live runs (telemetry 73c6e796)', () => {
     store.updateRun(root.id, { status: 'review', dispatch: { rootRunId: root.id } });
     store.updateRun(parent.id, { status: 'running', dispatch: { rootRunId: root.id, parentRunId: root.id } });
     store.updateRun(stale.id, { status: 'done' });
-    for (let i = 0; i < 300; i++) create(`filler ${i}`);
+    for (let i = 0; i < 301; i++) store.updateRun(create(`filler ${i}`).id, { status: 'done' });
 
     expect(store.getRun(parent.id)).toBeDefined();
     expect(store.getRun(root.id)).toBeDefined();
@@ -2796,7 +2797,34 @@ describe('RunStore — pruning spares live runs (telemetry 73c6e796)', () => {
           status: 'done',
         });
       }
-      expect(store.listRuns().length).toBe(5);
+      // Pruning runs when a run is created, while that run is still live: the last one settles after it.
+      expect(store.listRuns().length).toBe(6);
+    } finally {
+      delete process.env.CEZ_RUNS_KEEP;
+    }
+  });
+
+  it('live runs do not use the settled quota, and an embedder can keep a settled run', () => {
+    process.env.CEZ_RUNS_KEEP = '3';
+    try {
+      const store = RunStore.open(dataDir);
+      let clock = Date.parse('2026-01-01T00:00:00.000Z');
+      const create = (title: string, status: 'done' | 'waiting') => {
+        vi.setSystemTime((clock += 1_000));
+        const run = store.createRun({ title, workflow: 'quick-task', task: 't', steps: [] });
+        store.updateRun(run.id, { status });
+        return run.id;
+      };
+      const kept = create('kept', 'done');
+      store.retainSettled = (run) => run.id === kept;
+      const live = Array.from({ length: 10 }, (_, i) => create(`live${i}`, 'waiting'));
+      const settled = Array.from({ length: 6 }, (_, i) => create(`done${i}`, 'done'));
+      const ids = new Set(store.listRuns().map((run) => run.id));
+      expect(live.every((id) => ids.has(id))).toBe(true);
+      expect(ids.has(kept)).toBe(true);
+      // Three settled runs besides the kept one when the last run was created, whatever the number of live runs,
+      // plus that last run, which settled afterwards.
+      expect(settled.filter((id) => ids.has(id))).toEqual(settled.slice(2));
     } finally {
       delete process.env.CEZ_RUNS_KEEP;
     }

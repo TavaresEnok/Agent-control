@@ -2082,6 +2082,10 @@ export class RunStore extends EventEmitter {
 
   private seqs = new Map<string, number>();
 
+  /** An embedder's veto on pruning one settled run (Agent Control keeps a plan run until its final status is
+   *  recorded outside the store). Kept runs do not use the settled quota. */
+  retainSettled?: (run: RunRecord) => boolean;
+
   private nextSeq(runId: string): number {
     const next = (this.seqs.get(runId) ?? this.rehydrateSeq(runId)) + 1;
     this.seqs.set(runId, next);
@@ -2181,7 +2185,8 @@ export class RunStore extends EventEmitter {
 
   /** A live run, and the dispatch parent/root of one, is never pruned: the run manager still
    *  writes to it, and evicting a long-lived parent while it dispatched threw `unknown run`
-   *  (telemetry 73c6e796). The cap is a soft bound — live runs count toward it but never leave. */
+   *  (telemetry 73c6e796). The cap counts settled runs only, so it grows with the live work: hundreds
+   *  of parked plans no longer squeeze the settled history down to a few runs. */
   private pruneOldRuns(): void {
     const all = this.listRuns();
     const pinned = new Set<string>();
@@ -2191,10 +2196,11 @@ export class RunStore extends EventEmitter {
       if (run.dispatch?.parentRunId) pinned.add(run.dispatch.parentRunId);
       if (run.dispatch?.rootRunId) pinned.add(run.dispatch.rootRunId);
     }
+    const settled = all.filter((r) => !pinned.has(r.id) && !this.retainSettled?.(r));
     const stalePool = [
-      ...all.filter((r) => !r.archived).slice(keepLimit('CEZ_RUNS_KEEP', DEFAULT_RUNS_KEPT)),
-      ...all.filter((r) => r.archived).slice(keepLimit('CEZ_ARCHIVED_RUNS_KEEP', DEFAULT_ARCHIVED_KEPT)),
-    ].filter((r) => !pinned.has(r.id));
+      ...settled.filter((r) => !r.archived).slice(keepLimit('CEZ_RUNS_KEEP', DEFAULT_RUNS_KEPT)),
+      ...settled.filter((r) => r.archived).slice(keepLimit('CEZ_ARCHIVED_RUNS_KEEP', DEFAULT_ARCHIVED_KEPT)),
+    ];
     for (const stale of stalePool) {
       this.forget(stale.id);
       this.deleteRunFiles(stale.id);

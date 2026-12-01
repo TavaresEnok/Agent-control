@@ -21,6 +21,7 @@ import { requireManagedRunnerBoundary } from '../upstream/cezar/packages/cezar/d
 import {childTaskEnvelope} from '../upstream/cezar/packages/cezar/dist/dispatch/engine.js';
 import type { AgentRunner, AgentSession, AgentEvent, AgentRunResult } from '../upstream/cezar/packages/cezar/dist/core/agent-runner.js';
 import { Authority, Command, digest, Refusal } from './contracts.ts';
+import {failureCode,managerWideFailure} from './failure-log.ts';
 import { claimWorktreeWriter } from './worktree-lease.ts';
 import { refuseCurrentProtectedGate } from './quality.ts';
 import { Ledger, type Intent } from './ledger.ts';
@@ -69,6 +70,10 @@ export class CezarRuntime {
   private readonly admittedWorkflows=new Map<string,unknown>();
   private readonly children = new Set<ChildProcess>();
   private readonly recovering = new Set<string>();
+  /** Plan runs whose settled status the manager tick has projected in this process. */
+  readonly projectedSettled = new Set<string>();
+  /** Plans whose recovery was refused (intent|code), logged once per process. */
+  private readonly recoveryHeld = new Set<string>();
   private readonly recoveryAt = new Map<string,number>();
   private readonly semaphore:WorkspaceSemaphore;
   private budgetRefresh:Promise<void>|undefined;
@@ -113,6 +118,9 @@ export class CezarRuntime {
       ...(isolated?{isolatedVerification:new IsolatedVerification(ledger,isolated.client),isolatedAdvice:new IsolatedAdvice(ledger,isolated.client)}:{})}):undefined;
     if(isolated&&this.engineering)isolated.bindSpecialistGuard(async(c,intent,authority,writer)=>{await this.engineering!.assertSpecialistApproved(c,intent.id,authority,writer);});
     this.store = RunStore.open(join(repo, '.ai/cezar'), { keepLive: true });
+    // A settled plan run stays in the store until the manager tick has recorded its final status (ac_events):
+    // pruning it earlier would lose that status. Child runs are not projected and follow the normal quota.
+    this.store.retainSettled=run=>!run.dispatch?.parentRunId&&/^Intent [0-9a-f-]{36}$/.test(String(run.task??''))&&!this.projectedSettled.has(run.id);
     requireManagedRunnerBoundary();
     this.manager = new RunManager(this.store, repo, { semaphore:this.semaphore,managed: {
       authorizeStart: (workflow, input, graphOwned) => {
@@ -960,10 +968,10 @@ export class CezarRuntime {
         if(!intent)return;
         const session=child.steps.find(step=>step.id==='task')?.sessionId;
         const operation=(await this.ledger.pool.query('SELECT state,native_session_id FROM ac_operations WHERE id=$1 AND intent_id=$2',[unit.operationId,intent.id])).rows[0];
-        if(!session||!operation)throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');
-        if(operation.native_session_id!==session){
-          // An unstarted native operation has no native session yet. Only the
-          // subsequent fenced preparation can establish that no job or launch
+        if(!operation)throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');
+        if(!session||operation.native_session_id!==session){
+          // An unstarted native operation has no native session yet, and its child step none either (it never
+          // left the admission wait). Only the subsequent fenced preparation can establish that no job or launch
           // exists and adopt it; every other mismatch remains an error.
           if(!native||unit.kind!=='task'||operation.state!=='registered'||operation.native_session_id!==null||
              (await this.ledger.pool.query('SELECT 1 FROM ac_native_execution_jobs WHERE id=$1',[unit.operationId])).rowCount)
@@ -1052,7 +1060,10 @@ export class CezarRuntime {
           await this.invocation.run({intent,authority},()=>this.manager.resumeConfirmedNode(intent.run_id));
         }catch(error){
           if(workflowRuntimeParkingReason(error)||error instanceof Refusal&&['HUMAN_PAUSED','ADMISSION_CLOSED'].includes(error.code))continue;
-          throw error;
+          if(managerWideFailure(error))throw error;
+          // One plan that cannot be recovered stays parked; the plans after it are still recovered.
+          const key=intent.id+'|'+failureCode(error);
+          if(!this.recoveryHeld.has(key)){this.recoveryHeld.add(key);console.error(JSON.stringify({event:'MANAGED_RECOVERY_HELD',code:failureCode(error),intentId:intent.id}));}
         }
       }
     }finally{this.recovering.delete(authority.contextId);}
