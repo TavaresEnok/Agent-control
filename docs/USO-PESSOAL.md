@@ -52,7 +52,7 @@ Antes de reescrever `installation.json`, o comando confere se `nativeBootstrap` 
 
 O comando recusa um caminho que não é Git ou não tem branch, um repositório que já está nesta instalação, um caminho dentro do diretório de dados e um repositório que pertence a outra instalação. Antes de qualquer gravação, também confere as permissões com `projectRepositoryIdentity` e recusa com `PROJECT_REPOSITORY_PERMISSIONS` se o repositório ou o `.git` tiver escrita para grupo ou outros ou não pertencer ao usuário do serviço (`chmod go-w <repo> <repo>/.git`).
 
-No fim ele pede o reinício do gateway que já está no ar. O nome do serviço é o diretório da instalação (o `basename` de `dataDirectory`), o mesmo critério de `personal:services`:
+No fim ele pede o reinício do gateway que já está no ar. Depois do reinício, o gerente de cada projeto com conversa sobe junto com o gateway (até o limite de quatro projetos abertos), sem esperar alguém abrir o projeto no painel, e consome os pedidos de correção que as rodadas deixam na conversa. O nome do serviço é o diretório da instalação (o `basename` de `dataDirectory`), o mesmo critério de `personal:services`:
 
 ```bash
 systemctl --user restart agent-control-gateway-<nome>

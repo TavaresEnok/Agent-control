@@ -10,7 +10,7 @@ import {Installation,readPrivateFile,loadInstallation,sessionKey,initializeInsta
 import {assertInstallationMigrations,inspectInstallationReadiness,migrationExitCode,migrationsPendingText} from './installation-readiness.ts';
 import {Refusal} from './contracts.ts';
 import {Ledger} from './ledger.ts';
-import {Projects,ProjectRuntimes} from './projects.ts';
+import {Projects,ProjectRuntimes,projectsToWarm} from './projects.ts';
 import {createProjectGateway} from './projects-api.ts';
 import {BrowserSessions} from './sessions.ts';
 import {ProjectAdmin} from './project-admin.ts';
@@ -362,6 +362,13 @@ async function main(){
   const close=()=>{if(closing)return;closing=true;shutdownAbort.abort();stopAbandonedVerifyRuns();server.close();void (async()=>{let failed=false;try{await closeManagers();}catch{failed=true;}try{await activeRuntimes.close();}catch{failed=true;}try{await shutdownBootstrap();}catch{failed=true;}try{await workflowRegistration?.close();}catch{failed=true;}finally{try{await ledger.close();}catch{failed=true;}}if(failed)console.error('INSTALLATION_SHUTDOWN_FAILED');process.exit(failed?1:0);})();};
   stopGateway=close;
   process.once('SIGTERM',close);process.once('SIGINT',close);
+  // Every project with a manager context gets its manager now, not when the panel first opens it: verification
+  // rounds queue correction requests in that project's conversation. One at a time, in the background; a miss
+  // does not stop its siblings or the gateway, and nothing opens once shutdown begins.
+  void (async()=>{for(const project of projectsToWarm(config.project.id,config.projects,config.managerTransport?.contexts,activeRuntimes.limit)){
+   if(shutdownAbort.signal.aborted)return;
+   try{await activeRuntimes.get(project);}catch{if(!shutdownAbort.signal.aborted)console.error(`PROJECT_RUNTIME_WARM_FAILED ${project.id}`);}
+  }})();
  }finally{if(!serving){stopAbandonedVerifyRuns();try{await shutdownBootstrap();}finally{try{await closeManagers();}finally{try{await runtimes?.close();}finally{try{await workflowRegistration?.close();}finally{await ledger.close();}}}}}}
 }
 main().catch(error=>{

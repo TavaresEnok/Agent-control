@@ -64,6 +64,12 @@ export class Projects {
  }
 }
 export class ProjectUnavailable extends Error {}
+/** Projects whose manager conversation must start with the gateway: every listed project other than the
+ * already-warmed default one that has a configured manager context, within the runtime limit. */
+export function projectsToWarm(defaultId:string,projects:readonly {id:string;repo:string}[],contexts:readonly {projectId:string}[]|undefined,limit:number):{id:string;repo:string}[]{
+ const withContext=new Set((contexts??[]).map(item=>item.projectId));
+ return projects.filter(project=>project.id!==defaultId&&withContext.has(project.id)).slice(0,Math.max(0,limit-1)).map(({id,repo})=>({id,repo}));
+}
 /** Four lifetime advisory-lock clients leave four of Ledger's eight clients available.
  * Concurrent first requests share one promise and no transaction is held during startup. */
 export class ProjectRuntimes {
