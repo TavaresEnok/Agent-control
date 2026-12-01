@@ -10,7 +10,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 - **Examinador dos módulos:** sempre pelo caminho do produto; a rodada é comandada pelo gerente do produto (`personal:rodada`), com a equipe de `examTeam` (`src/exam-team.ts`).
   - Módulos 1 (segurança), 5 (banco) e 9 (LGPD e licenças): Sonnet 5.5 `medium` no ajust (`@claude`).
   - Módulos 2, 3, 4, 6, 7 e 8: Codex Sol 6.2 (`gpt-6.2-sol`) `medium`.
-  - Confirmação pela outra conta, em sessão nova: Codex onde o ajust examina, Sonnet 5.5 `medium` no ajust onde o Codex examina. Achado alto ainda ganha a segunda opinião do Opus 5.5 `medium`, em outra sessão.
+  - Confirmação pela outra conta, em sessão nova: Codex onde o ajust examina, Sonnet 5.5 `medium` no ajust onde o Codex examina. Achado alto ainda ganha a segunda opinião do Opus 5.5 `medium`, em outra sessão. Sem cota em nenhuma outra conta, a conta que examinou confirma em sessão nova, com outro perfil, em vez de esperar.
   - Design (módulo 10): Opus 5.5 `medium` na Max (`@reserva`), para criar, examinar e revisar.
   - Um trabalhador por módulo. Reserva na ordem: a própria conta; nos módulos do Codex, depois o ajust (`@claude`, Sonnet 5.5 `medium`); por último a Max. O Gemini fica fora dos exames. O ajust não fica parado com cota sobrando.
 
