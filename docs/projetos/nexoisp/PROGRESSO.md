@@ -20,3 +20,5 @@ Projeto reaberto no AC em 29/11/2026, a partir do ramo `teste/ondas-1-4` (commit
 - 29/11 18:37 UTC: o banco parou depois de 3 `EXECUTION_NATIVE_FAILED` seguidas na Max (`85790410`), que era a reserva do ajust esgotado. A causa não é cota, e o worker não registrou detalhes.
 - COTA 30/11 ~16:56 UTC: o ajust (`de7d4c47`) chegou ao limite durante o módulo 1. O exame seguiu na Max (`85790410`) e continuou do diário. O ajust é tentado de novo a cada 15 minutos.
 - COTA 01/12 ~15:13 UTC: o Codex (`4edff80b`) esgotou durante as correções da rodada `6fbf7b37`. Os programadores passam para a reserva do combo (ajust, Gemini e por último a Max).
+- COTA 01/12 ~15:22 UTC: Max e ajust chegaram ao limite nas correções e voltaram às 17:10 UTC. O Codex só volta em 06/12 às 04:05 UTC; a marca de esgotada dele foi estendida até essa hora. O Gemini pede login de novo (`auth_required`).
+- 01/12 15:31–17:26 UTC: as correções pararam. Os pedidos ficaram na fila de capacidade e a fila não foi acordada quando a cota voltou. O gateway foi reiniciado às 17:26 e o trabalho voltou. 27 correções falharam por cota em vez de esperar.
