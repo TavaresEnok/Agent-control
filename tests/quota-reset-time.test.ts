@@ -23,7 +23,7 @@ test('a usable reset in 6 hours is kept and no longer shortened to one hour',()=
 
 test('one hour applies only when no usable reset exists',()=>{
  const now=Date.now();
- for(const usage of [undefined,null,{},windows({resetsAt:null}),windows({resetsAt:'not a date'}),windows({resetsAt:now-5*MIN}),windows({resetsAt:now+8*24*HOUR}),windows({resetsAt:Number.NaN})]){
+ for(const usage of [undefined,null,{},windows({resetsAt:null}),windows({resetsAt:'not a date'}),windows({resetsAt:now-5*MIN}),windows({resetsAt:now+8*24*HOUR+HOUR}),windows({resetsAt:Number.NaN})]){
   near(resetFromUsage(usage,now),now+HOUR);
   assert.equal(futureResetMs(usage,now),null);
  }

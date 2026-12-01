@@ -310,6 +310,7 @@
   "quality-gate-integrity.test.ts",
   "quality-gate-paths.test.ts",
   "quota-reset-time.test.ts",
+  "quota-limit-host-wait.test.ts",
   "r2-graph-cancellations.test.ts",
   "r2-qa-revocation-race.test.ts",
   "r3-diagnostics.test.ts",

@@ -12,10 +12,11 @@ import {Refusal} from './contracts.ts';
 import {GitArtifacts} from './git.ts';
 import {pinRetainedArtifact} from './native-work-retention.ts';
 import {addSimpleWorktree,removeSimpleWorktree,sharedSimpleWorktree,trustedWorktreeGit,type TrustedWorktree} from './simple-worktree.ts';
-import {claudeLimitFromText} from './quota-exhaustion.ts';
+import {claudeLimitFromText,codexLimitFromText} from './quota-exhaustion.ts';
+import {usageWindowsObservationSchema} from '../upstream/cezar/packages/contract/src/usage-windows.ts';
 import {providerFailureCode} from './exam-login.ts';
 import {CLAUDE_NO_AUTO_MEMORY_ENV} from './claude-hardening.ts';
-import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs,geminiLandlockOptions,readGeminiOutput} from './gemini-cli.ts';
+import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs,geminiErrorTexts,geminiLandlockOptions,readGeminiOutput} from './gemini-cli.ts';
 import {basename} from 'node:path';
 import {redactText,redactUnknownSecrets} from './verify-redact.ts';
 
@@ -79,7 +80,11 @@ export function cliErrorText(provider:HostJob['provider'],out:string){
 export function failureTail(texts:readonly string[]){
  return texts.join('\n').split('\n').map(line=>line.trim()).filter(Boolean).slice(-6).map(line=>line.slice(0,300)).join('\n');
 }
-const cliFailure=(code:string,texts:readonly string[])=>Object.assign(new Refusal(code),{diagnostic:failureTail(texts)});
+const cliFailure=(code:string,texts:readonly string[],usageWindows:unknown=null)=>Object.assign(new Refusal(code),{diagnostic:failureTail(texts),usageWindows});
+/** The CLI's own limit text, read with the parser of its provider: the reset it states travels with the failure. */
+function cliLimit(provider:HostJob['provider'],texts:readonly string[]){
+ return provider==='codex'?codexLimitFromText(texts)??claudeLimitFromText(texts):claudeLimitFromText(texts);
+}
 
 async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  const {input,provider,home}=job;
@@ -100,10 +105,10 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
   const child=execFile(confined?'/usr/bin/python3':command,confined?['-I','-S',wrapper,...landlock,command,...args]:args,{cwd,env,timeout:input.timeoutMs,killSignal:'SIGKILL',maxBuffer:4*1024*1024},(error,out,err)=>{
    // agy reports its own failures in the JSON reply on stdout; it is read below.
    if(provider==='gemini'){geminiReply={out,err,code:error?(typeof error.code==='number'?error.code:1):0};done(out);return;}
-   if(error){const reply=cliErrorText(provider,out),limit=claudeLimitFromText([err,reply]);
+   if(error){const reply=cliErrorText(provider,out),limit=cliLimit(provider,[err,reply]);
     // Killed by execFile's own timeout: the call ran out of time, not the infrastructure.
     const timedOut=error.killed===true&&error.signal==='SIGKILL';
-    fail(cliFailure(limit?.failureCode??providerFailureCode(err)??(timedOut?'EXECUTION_TIMEOUT':'EXECUTION_NATIVE_FAILED'),[err,reply]));}
+    fail(cliFailure(limit?.failureCode??providerFailureCode(err)??(timedOut?'EXECUTION_TIMEOUT':'EXECUTION_NATIVE_FAILED'),[err,reply],limit?.usageWindows));}
    else done(out);
   });
   child.stdin?.on('error',()=>{});child.stdin?.end(provider==='grok'||provider==='gemini'?'':task);
@@ -113,11 +118,14 @@ async function runCli(job:HostJob,cwd:string,task:string,scratch:string){
  if(provider==='gemini'){
   const reply=geminiReply!;
   await assertGeminiPinned(job.dataDirectory,basename(home),home);
-  const read=readGeminiOutput(reply.out,reply.err,reply.code,Boolean(input.outputSchema)&&!writer);
+  let read:ReturnType<typeof readGeminiOutput>;
+  // agy's own error text (never the answer) goes to the log, where the supervisor reads a stated reset.
+  try{read=readGeminiOutput(reply.out,reply.err,reply.code,Boolean(input.outputSchema)&&!writer);}
+  catch(error){if(error instanceof Refusal&&error.code==='PROVIDER_USAGE_LIMIT')throw cliFailure(error.code,geminiErrorTexts(reply.out,reply.err));throw error;}
   output=read.output;tokens=read.tokensUsed;usageCounters=read.counters;
  }else if(provider==='claude'){
   const reply=JSON.parse(output);
-  if(reply.is_error)throw cliFailure(claudeLimitFromText([String(reply.result)])?.failureCode??'EXECUTION_NATIVE_FAILED',[String(reply.result)]);
+  if(reply.is_error){const limit=claudeLimitFromText([String(reply.result)]);throw cliFailure(limit?.failureCode??'EXECUTION_NATIVE_FAILED',[String(reply.result)],limit?.usageWindows);}
   output=reply.structured_output===undefined?String(reply.result??''):JSON.stringify(reply.structured_output);
   const u=reply.usage;
   if(u){usageCounters={input:u.input_tokens??null,output:u.output_tokens??null,cache:(u.cache_creation_input_tokens??0)+(u.cache_read_input_tokens??0),reasoning:null};
@@ -184,6 +192,8 @@ export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
   result=Result.parse({...result,...response,output:redactSecrets(response.output,secrets),exitCode:0,failureCode:null});
  }catch(error){
   result.failureCode=error instanceof Refusal?error.code:'EXECUTION_NATIVE_FAILED';
+  const windows=usageWindowsObservationSchema.safeParse((error as {usageWindows?:unknown}).usageWindows);
+  if(windows.success)result.usageWindows=windows.data;
   // A short, masked tail of the provider's own error, so the next PROVIDER_USAGE_LIMIT or failure can be explained.
   const raw=(error as {diagnostic?:unknown}).diagnostic;
   if(typeof raw==='string'&&raw)diagnostic=redactUnknownSecrets(redactSecrets(redactText(failureTail([raw]),secrets),secrets)).slice(0,2000);

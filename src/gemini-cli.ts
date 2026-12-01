@@ -78,6 +78,13 @@ export function geminiFailureCode(error:string|null|undefined,stderr=''):'PROVID
  return texts.some(text=>AUTH.test(text))?'PROVIDER_AUTH_FAILED':null;
 }
 
+/** agy's error text for the failure log: the reply's `error` field and agy's own stderr lines, never the model's answer. */
+export function geminiErrorTexts(stdout:string,stderr:string){
+ let value:unknown;try{value=JSON.parse(stdout.trim());}catch{value=undefined;}
+ const reply=Reply.safeParse(value),error=reply.success?reply.data.error:undefined;
+ return [...(typeof error==='string'?[error]:[]),...geminiStderrLines(stderr)];
+}
+
 export type GeminiResult={output:string;tokensUsed:number|null;counters:UsageCountersValue|null;nativeSessionId:string|null};
 /** Reads the reply. Only `status: SUCCESS` without `finished_reason` (agy sets it for a timeout, an interrupt or an error) is a
  * finished turn. An evaluator's verdict is `structured_output`, or the one JSON object in `response`. */

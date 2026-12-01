@@ -10,6 +10,10 @@ import {ManagedRecipe} from './managed-plan.ts';
 import {DesignPurpose} from './design-types.ts';
 import {Effort} from './effort.ts';
 
+/** A capacity wait not asked about again for this long was abandoned by its requester (every live one polls within seconds):
+ * it is skipped as queue head, so it cannot hold live requests in CAPACITY_QUEUED. */
+export const CAPACITY_WAIT_ABANDONED_SECONDS = 120;
+const WAIT_ABANDONED = `interval '${CAPACITY_WAIT_ABANDONED_SECONDS} seconds'`;
 export const Role = z.enum(['manager', 'programmer', 'reviewer', 'qa', 'specialist', 'judge']);
 export type Role = z.infer<typeof Role>;
 export const AccountInput = z.object({ id: Id, provider: z.string().min(1).max(80), label: z.string().min(1).max(100),
@@ -362,7 +366,7 @@ export class Capacity {
       const chain = programmerChain(policy, request.role, storedChain, request.taskLevel);
       const priority=request.role==='manager'?100:evaluations.includes(request.role)?50:0;
       const wait=await c.query(`INSERT INTO ac_capacity_waits(attempt_id,context_id,intent_id,role,request_digest,manager_epoch,priority)
-        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(attempt_id) DO UPDATE SET manager_epoch=excluded.manager_epoch
+        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(attempt_id) DO UPDATE SET manager_epoch=excluded.manager_epoch,polled_at=clock_timestamp()
         WHERE ac_capacity_waits.resource_kind='model' AND ac_capacity_waits.request_digest=excluded.request_digest RETURNING attempt_id`,
         [request.attemptId,request.contextId,request.intentId,request.role,hash,authority.epoch,priority]);
       if(!wait.rowCount)throw new Refusal('ATTEMPT_PAYLOAD_CONFLICT');
@@ -529,7 +533,7 @@ export class Capacity {
           AND (oa.exhausted_until IS NULL OR oa.exhausted_until<=clock_timestamp())
           AND ((w.role='programmer' AND op.role='programmer') OR (w.role<>'programmer' AND op.role IN ('reviewer','qa','specialist','judge')))
           AND oa.eligibility='documented_supported' AND ac_profile_quota_status(oa.id,op.model)='available') AS available) alternative
-        WHERE w.resource_kind='model'  AND p.account_id=$1 AND p.enabled AND a.enabled AND (a.mode='synthetic' OR ac_activation_personal())
+        WHERE w.resource_kind='model'  AND w.polled_at>clock_timestamp()-${WAIT_ABANDONED} AND p.account_id=$1 AND p.enabled AND a.enabled AND (a.mode='synthetic' OR ac_activation_personal())
         AND (a.exhausted_until IS NULL OR a.exhausted_until<=clock_timestamp())
         AND a.eligibility='documented_supported' AND ac_profile_quota_status(a.id,p.model)='available'
         AND EXISTS(SELECT 1 FROM ac_account_access access WHERE access.account_id=a.id AND access.project_id=x.project_id)
@@ -627,7 +631,7 @@ export class Capacity {
       if(!stored)throw new Refusal('CAPACITY_POLICY_REQUIRED');
       const policy=CapacityPolicy.parse(stored.snapshot);if(digest(stored.snapshot)!==stored.digest)throw new Refusal('POLICY_DIGEST_MISMATCH');
       const waiting=await c.query(`INSERT INTO ac_capacity_waits(attempt_id,context_id,intent_id,role,request_digest,manager_epoch,priority,resource_kind)
-        VALUES($1,$2,$3,'programmer',$4,$5,0,'local_compositor') ON CONFLICT(attempt_id) DO UPDATE SET manager_epoch=excluded.manager_epoch
+        VALUES($1,$2,$3,'programmer',$4,$5,0,'local_compositor') ON CONFLICT(attempt_id) DO UPDATE SET manager_epoch=excluded.manager_epoch,polled_at=clock_timestamp()
         WHERE ac_capacity_waits.resource_kind='local_compositor' AND ac_capacity_waits.request_digest=excluded.request_digest RETURNING attempt_id`,
         [request.attemptId,request.contextId,request.intentId,hash,authority.epoch]);
       if(!waiting.rowCount)throw new Refusal('ATTEMPT_PAYLOAD_CONFLICT');
@@ -640,7 +644,7 @@ export class Capacity {
         JOIN ac_managers m ON m.context_id=x.id JOIN ac_intents i ON i.id=w.intent_id
         JOIN ac_operations o ON o.id=i.operation_id AND o.intent_id=i.id AND o.execution_attempt_id=w.attempt_id
         JOIN ac_policy_revisions r ON r.project_id=x.project_id AND r.revision=x.capacity_policy_revision
-        WHERE w.resource_kind='local_compositor' AND w.role='programmer' AND NOT x.paused AND NOT x.archived
+        WHERE w.resource_kind='local_compositor' AND w.polled_at>clock_timestamp()-${WAIT_ABANDONED} AND w.role='programmer' AND NOT x.paused AND NOT x.archived
         AND i.context_id=w.context_id AND o.state='registered' AND o.manager_epoch=m.epoch
         AND i.state NOT IN ('done','review','failed','canceled','cancelled') AND m.epoch=w.manager_epoch AND m.lease_until>clock_timestamp()
         AND (SELECT count(*) FROM ac_capacity_grants g WHERE g.context_id=w.context_id AND g.role='programmer' AND g.state<>'released') <

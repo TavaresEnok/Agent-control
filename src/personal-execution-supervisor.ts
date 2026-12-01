@@ -16,6 +16,7 @@ import {assertModelAllowed} from './model-policy.ts';
 import {requireProjectEnvironmentLaunch} from './project-environments.ts';
 import {removeSimpleWorktree,releaseIdleSharedWorktrees} from './simple-worktree.ts';
 import {Usage} from './usage.ts';
+import {futureResetMs,isProviderLimit,limitResetFromText,providerLimitDisposition,resetFromUsage} from './quota-exhaustion.ts';
 
 const exec=promisify(execFile);
 export const hostLaunchDigest=digest('personal-host-systemd-v1');
@@ -58,14 +59,52 @@ export const GEMINI_ACCOUNT_BLOCKING=new Set(['PROVIDER_AUTH_FAILED','GEMINI_ACC
 /** A Gemini host job that hit its limit marks the account exhausted until the reset; one refused for its login, binary or
  * configuration marks it `auth_required` for a day (the quota renewal leaves that alone), so the reserve chain moves on until
  * the owner runs gemini-repin (or the mark expires). */
-export async function noteGeminiHostFailure(c:{query:(sql:string,values:unknown[])=>Promise<unknown>},accountId:string,failureCode:string|null){
- if(failureCode==='PROVIDER_USAGE_LIMIT')await c.query("UPDATE ac_accounts SET exhausted_until=clock_timestamp()+interval '1 hour' WHERE id=$1 AND (exhausted_until IS NULL OR exhausted_until<clock_timestamp()+interval '1 hour')",[accountId]);
+export async function noteGeminiHostFailure(c:{query:(sql:string,values:unknown[])=>Promise<unknown>},accountId:string,failureCode:string|null,usage?:unknown){
+ // The reset the provider stated, else one hour (resetFromUsage).
+ if(failureCode==='PROVIDER_USAGE_LIMIT'){const until=resetFromUsage(usage).toISOString();
+  await c.query('UPDATE ac_accounts SET exhausted_until=$2 WHERE id=$1 AND (exhausted_until IS NULL OR exhausted_until<$2)',[accountId,until]);}
  else if(failureCode&&GEMINI_ACCOUNT_BLOCKING.has(failureCode))await c.query(`INSERT INTO ac_quota_observations(account_id,status,source,observed_at,expires_at)
   VALUES($1,'auth_required','personal://gemini-host',clock_timestamp(),clock_timestamp()+interval '24 hours')
   ON CONFLICT(account_id) DO UPDATE SET status=excluded.status,source=excluded.source,observed_at=excluded.observed_at,expires_at=excluded.expires_at`,[accountId]);
 }
 
+/** Masked CLI error tail the worker kept after the status line of worker-terminal.log (never the model's answer). */
+export function workerLogDiagnostic(log:string){return log.split('\n').slice(1).join('\n');}
+/** Usage observation for a limit: the worker's own, else the reset stated in the CLI error tail; null keeps the one-hour fallback. */
+export function hostLimitUsage(usageWindows:unknown,log:string,now=Date.now()){
+ if(futureResetMs(usageWindows,now)!==null)return usageWindows;
+ const resetsAt=limitResetFromText([workerLogDiagnostic(log)],now);
+ return resetsAt===null?null:{windows:[{id:'terminal-limit',status:'blocked',usedPercent:100,resetsAt}]};
+}
+/** Present while a host job waits for its account's quota; removed when the job is launched again or sealed. */
+const QUOTA_WAIT='quota-wait',QUOTA_RESULT='result.quota-limit';
+const ignoreMissing=(error:NodeJS.ErrnoException)=>{if(error.code!=='ENOENT')throw error;};
+
 export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
+ /** Starts the worker of a prepared job directory, under systemd when `systemd`, else as a detached child. */
+ private async launchWorker(root:string,input:z.infer<typeof NativeExecutionRequest>,systemd:boolean){
+  const args=['--import',import.meta.resolve('tsx'),worker,join(root,'host-job.json')];
+  if(!systemd)await launchDirect(root,args);
+  else await exec('systemd-run',['--user','--quiet','--collect','--unit',unit(input.jobId),'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=5',
+   '--property=RuntimeMaxSec='+Math.ceil(input.timeoutMs/1000+60),'--property=UMask=0077','--property=StandardOutput=null','--property=StandardError=null',
+   '--setenv=PATH='+process.env.PATH,'--working-directory='+process.cwd(),'--',process.execPath,...args],{timeout:30000});
+ }
+ /** A limit ends the run before any paid work is kept, and the worker always opens a new CLI session: the same job runs again
+  * on the same grant once the quota is back. The limited result stays aside until the new worker has started. */
+ private async relaunchAfterLimit(row:{launch_digest:string},input:z.infer<typeof NativeExecutionRequest>,contextId:string){
+  const p=this.paths(input.jobId),result=join(p.output,'execution-result.json'),kept=join(p.output,QUOTA_RESULT);
+  if(await lstat(p.work).catch(ignoreMissing)){
+   const ctx=(await this.ledger.pool.query('SELECT project_id FROM ac_contexts WHERE id=$1',[contextId])).rows[0];
+   await removeSimpleWorktree(await this.jobRepository(this.ledger.pool,ctx.project_id),p.work);
+  }
+  await rm(join(p.root,'cli-tmp'),{recursive:true,force:true});
+  await rm(join(p.root,'worker.pid'),{force:true});
+  await rename(result,kept);
+  try{await this.launchWorker(p.root,input,row.launch_digest===hostLaunchDigest);}
+  catch(error){await rename(kept,result);throw error;}
+  await rm(kept,{force:true});
+  await rm(join(p.root,QUOTA_WAIT),{force:true});
+ }
  private async hostRow(id:string){
   return (await this.ledger.pool.query('SELECT * FROM ac_native_execution_jobs WHERE id=$1 AND launch_digest=ANY($2::text[])',[id,hostLaunchDigests])).rows[0];
  }
@@ -125,11 +164,7 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
    }catch(error){if(!await this.hostRow(input.jobId))await rm(p.root,{recursive:true,force:true});throw error;}
    try{
     signal?.throwIfAborted();
-    const args=['--import',import.meta.resolve('tsx'),worker,join(p.root,'host-job.json')];
-    if(!systemd)await launchDirect(p.root,args);
-    else await exec('systemd-run',['--user','--quiet','--collect','--unit',unit(input.jobId),'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=5',
-     '--property=RuntimeMaxSec='+Math.ceil(input.timeoutMs/1000+60),'--property=UMask=0077','--property=StandardOutput=null','--property=StandardError=null',
-     '--setenv=PATH='+process.env.PATH,'--working-directory='+process.cwd(),'--',process.execPath,...args],{timeout:30000});
+    await this.launchWorker(p.root,input,systemd);
    }catch{return false;} // Reconcile a failure or lost acknowledgement under the same grant lock.
    await this.ledger.tx(async c=>{
     await this.scope(c,principal,authority,input,true);
@@ -148,12 +183,31 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
   const job=await this.hostRow(input.jobId);
   if(!job||['completed','failed'].includes(job.state))return super.reconcile(principal,authority,input);
   await this.validateReplay(principal,authority,input,job);
+  const p=this.paths(input.jobId);
+  // Waiting for the quota: no worker runs, so neither systemd nor the result needs a look until the account is back.
+  if(await lstat(join(p.root,QUOTA_WAIT)).catch(ignoreMissing)&&!await lstat(join(p.root,'stop-requested')).catch(ignoreMissing)&&
+   (await this.ledger.pool.query('SELECT 1 FROM ac_accounts WHERE id=$1 AND exhausted_until>clock_timestamp()',[job.account_id])).rowCount)return {state:'running'};
   await withGrantLaunchLock(this.ledger,input.grantId,async()=>{
    const row=await this.hostRow(input.jobId);
    if(['completed','failed'].includes(row.state)||await this.activeHostJob(row))return;
-   const p=this.paths(input.jobId);
+   const resultPath=join(p.output,'execution-result.json');
+   // A relaunch interrupted between setting the limited result aside and starting the worker gets it back.
+   if(!await lstat(resultPath).catch(ignoreMissing))await rename(join(p.output,QUOTA_RESULT),resultPath).catch(ignoreMissing);
    const result=await this.readResult(input,1);
-   if(await lstat(join(p.root,'stop-requested')).catch((e:NodeJS.ErrnoException)=>{if(e.code!=='ENOENT')throw e;})){
+   const stopRequested=Boolean(await lstat(join(p.root,'stop-requested')).catch(ignoreMissing));
+   // Paid work is never lost to a quota: a limited job waits for the account's reset (the one the provider stated, else one
+   // hour) and then runs again on the same grant, instead of failing the stage and spending a replan. Module exams keep
+   // their own seat switch.
+   if(!stopRequested&&!input.moduleExam&&result.jobId===input.jobId&&isProviderLimit(result.failureCode)){
+    const log=await readFile(join(p.root,'worker-terminal.log'),'utf8').catch(()=>'');
+    const finished=(await lstat(resultPath)).mtimeMs;
+    const disposition=await providerLimitDisposition(this.ledger,row.account_id,result.failureCode,hostLimitUsage(result.usageWindows,log,finished),Date.now(),finished);
+    if(disposition==='wait'){await writeFile(join(p.root,QUOTA_WAIT),'wait\n',{mode:0o600});return;}
+    if(disposition==='resume'){await this.relaunchAfterLimit(row,input,authority.contextId);return;}
+   }
+   await rm(join(p.root,QUOTA_WAIT),{force:true});
+   await rm(join(p.output,QUOTA_RESULT),{force:true});
+   if(stopRequested){
     result.exitCode=1;result.failureCode='EXECUTION_NATIVE_STOPPED';result.output='';
     const pending=join(p.output,'result.stopped');
     await writeFile(pending,JSON.stringify(result),{mode:0o600});
@@ -206,8 +260,12 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
   if(!row)return super.stop(principal,authority,input);
   await this.validateReplay(principal,authority,input,row);
   await withGrantLaunchLock(this.ledger,input.grantId,async()=>{
-   if(!['completed','failed'].includes(row.state)&&await this.activeHostJob(row)){
-    await writeFile(join(this.paths(input.jobId).root,'stop-requested'),'stop\n',{mode:0o600});
+   const root=this.paths(input.jobId).root;
+   // A job waiting for its quota has no worker: the stop request alone makes the next reconcile seal it as stopped.
+   if(['completed','failed'].includes(row.state))return;
+   const active=await this.activeHostJob(row);
+   if(active||await lstat(join(root,QUOTA_WAIT)).catch(ignoreMissing))await writeFile(join(root,'stop-requested'),'stop\n',{mode:0o600});
+   if(active){
     if(row.launch_digest===directLaunchDigest){
      const pid=await directWorkerPid(this.paths(input.jobId).root);
      if(pid)try{process.kill(-pid,'SIGKILL');}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}
