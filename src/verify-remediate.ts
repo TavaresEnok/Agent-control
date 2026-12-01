@@ -27,7 +27,7 @@ export class VerifyRecheckRefusal extends Refusal {
   }
 }
 
-const AchadoId = z.string().regex(/^ACH-\d{3}$/);
+const AchadoId = z.string().regex(/^ACH-\d{3,4}$/);
 const Uuid = z.uuid();
 const RecheckVerdict = z.object({
   kind: z.literal('confirmacao'),

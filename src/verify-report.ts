@@ -8,7 +8,7 @@ import {Achado, CoverageRow, ReportSummary, ToolResult, type PartialStop} from '
 
 const REPORT_DIRECTORY = /^\d{8}-\d{6}(?:-[a-f0-9]{8})?-seguranca$/;
 const NEW_REPORT_DIRECTORY = /^\d{8}-\d{6}-[a-f0-9]{8}-seguranca$/;
-const ACHADO_FILE = /^ACH-\d{3}\.md$/;
+const ACHADO_FILE = /^ACH-\d{3,4}\.md$/;
 
 /** Markdown is masked first, so a quoted snippet does not discard the exam; a secret left after the mask still refuses. */
 function guard(text: string): string {
@@ -621,7 +621,7 @@ export async function removeSecurityReport(dataDirectory: string, projectId: str
 
 export async function readAchadoMarkdown(dataDirectory: string, projectId: string, runId: string, achadoId: string): Promise<string> {
   assertSafeSegment(achadoId);
-  if (!/^ACH-\d{3}$/.test(achadoId)) throw new Refusal('VERIFY_ACHADO_NOT_FOUND', 404);
+  if (!/^ACH-\d{3,4}$/.test(achadoId)) throw new Refusal('VERIFY_ACHADO_NOT_FOUND', 404);
   const report = await findReport(dataDirectory, projectId, runId);
   return readTextInside(report.directory, join(report.directory, 'achados', `${achadoId}.md`), 'VERIFY_ACHADO_NOT_FOUND');
 }

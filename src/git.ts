@@ -30,7 +30,7 @@ export class GitArtifacts{
   const value=Identity.parse(await this.invoke({action:'identity-at',sourceRepo:path,candidate:commit,base}));
   if(value.commit!==commit||value.base!==base)throw new Refusal('MANAGED_SOURCE_MISMATCH');return value;
  }
- private async invoke(value:Record<string,unknown>){
+ private async invoke(value:Record<string,unknown>,timeoutMs=10000){
   const repo=await realpath(this.repository);
   const payload=JSON.stringify({...value,repo});
   const result=await new Promise<string>((resolve,reject)=>{
@@ -38,7 +38,7 @@ export class GitArtifacts{
     env:{PATH:'/usr/bin:/bin',HOME:'/nonexistent',LANG:'C.UTF-8'},stdio:['pipe','pipe','pipe'],detached:true});
    let output='',failure:string|undefined;
    const terminate=(reason:string)=>{failure??=reason;try{if(child.pid)process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}};
-   const timeout=setTimeout(()=>terminate('GIT_HELPER_TIMEOUT'),10000);
+   const timeout=setTimeout(()=>terminate('GIT_HELPER_TIMEOUT'),timeoutMs);
    child.stdout.on('data',chunk=>{output+=String(chunk);if(output.length>262144)terminate('GIT_HELPER_OUTPUT_LIMIT');});
    child.stderr.resume();
    child.once('error',()=>{clearTimeout(timeout);reject(new Refusal('GIT_HELPER_UNAVAILABLE'));});
@@ -150,5 +150,18 @@ export class GitArtifacts{
   if(applied.commit!==candidate||applied.base!==base||applied.operationId!==operationId||applied.targetRef!==targetRef)
    throw new Refusal('GIT_CAS_RECEIPT_MISMATCH');
   return applied;
+ }
+ /** Replays base..candidate onto the current tip of targetRef in an isolated safe checkout. Never mutates targetRef. */
+ async rebase(candidate:string,base:string,targetRef:string,writePaths:readonly string[]=[]){
+  GitId.parse(candidate);GitId.parse(base);
+  z.string().regex(/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9/_-]*$/).parse(targetRef);
+  z.array(z.string().min(1)).max(64).parse(writePaths);
+  const result=await this.invoke({action:'rebase',candidate,base,targetRef,writePaths:[...writePaths]},30000);
+  return z.discriminatedUnion('status',[
+   Identity.extend({status:z.literal('rebased')}).strict(),
+   Identity.extend({status:z.literal('unchanged')}).strict(),
+   z.object({status:z.literal('conflict'),base:GitId}).strict(),
+   z.object({status:z.literal('empty'),base:GitId}).strict(),
+  ]).parse(result);
  }
 }

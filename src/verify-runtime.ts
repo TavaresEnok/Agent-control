@@ -547,7 +547,7 @@ async function examine(
   const plans: (ConfirmPlan | {finding: OpenFinding; unreviewed: true})[] = [];
   let plannedCalls = 0;
   for (const finding of open) {
-    if (plans.length >= 999) throw new Refusal('VERIFY_FINDING_LIMIT');
+    if (plans.length >= 9999) throw new Refusal('VERIFY_FINDING_LIMIT');
     const high = Boolean(staticPolicy && finding.examinerProvider !== null && finding.severity === 'alta');
     const key = journal ? confirmationKey(finding, await shaOf(finding.file)) : null;
     const saved = key ? journal!.confirms.get(key) : undefined;

@@ -42,13 +42,16 @@ const UserRequest = z.object({ text: z.string().min(1).max(100000), localId: z.s
 
 export class ConversationEndpoint {
   readonly notifications:Notifications;
-  private timer: ReturnType<typeof setInterval> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
   private leaseTimer?:ReturnType<typeof setInterval>;
   private busy = false;
+  private tickIdleDelay = 300;
+  private lastTickActive = true;
+  private lastPersonalSweepAt = 0;
   private readonly lifecycle = new AbortController();
   private readonly conversation: ConversationTransport;
   private lastPendingAt = 0;
-  private readonly announced=new Map<string,string>();
+  private announced=new Map<string,string>();
   /** Team message ids already in the conversation, read once per process (src/personal-team-feed.ts). */
   private readonly teamFeed:{announced:Map<string,string>;published?:Set<string>}={announced:this.announced};
   private teamModelsAt=0;
@@ -56,6 +59,8 @@ export class ConversationEndpoint {
   private readonly replanned=new Set<string>();
   /** Runs whose status projection was refused (run|seq|status), logged once per process. */
   private readonly projectionHeld=new Set<string>();
+  /** Intents currently held or parked by runtime routing; excluded from serializePlans busy checks so they cannot starve other plans. */
+  private heldIntents=new Set<string>();
   private pendingFailure: unknown;
   lastError: string | undefined;
   recoveredCheckpoint: Checkpoint | null = null;
@@ -105,7 +110,16 @@ export class ConversationEndpoint {
     // Personal mode: one long model call or a busy startup must not cost the 15 s manager lease.
     // The tick still renews it; this timer only covers the stretches in between.
     if(this.options.personalConversation){let renewing=false;this.leaseTimer=setInterval(()=>{if(renewing||this.lifecycle.signal.aborted)return;renewing=true;void this.ledger.heartbeat(this.options.authority).catch(()=>{/* a lost lease surfaces as STALE_MANAGER on the next fenced tick */}).finally(()=>{renewing=false;});},4000);this.leaseTimer.unref?.();}
-    this.timer = setInterval(() => { if (this.busy) return; this.busy = true;
+    this.tickIdleDelay=300;
+    this.scheduleTick(300);
+  }
+  private scheduleTick(delayMs:number){
+    if(this.lifecycle.signal.aborted)return;
+    if(this.timer)clearTimeout(this.timer);
+    this.timer=setTimeout(()=>{
+      this.timer=undefined;
+      if(this.busy||this.lifecycle.signal.aborted)return;
+      this.busy=true;
       void this.tick().then(async() => {
         // A held intent has its own blocker (per run); it does not keep the manager-wide one from being cleared.
         if(this.lastError)await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
@@ -131,7 +145,19 @@ export class ConversationEndpoint {
             await this.flushNotifications();
           }catch(error){logContainedFailure('MANAGER_BLOCKED_NOTICE_DEFERRED',error);}
         }
-      }).finally(() => { this.busy = false; }); }, 300);
+      }).finally(() => {
+        this.busy = false;
+        const active=this.lastTickActive||(Boolean(this.lastError)&&this.lastError!=='HUMAN_PAUSED')||Boolean(this.runtime.hasActiveExecutionPlan?.());
+        this.tickIdleDelay=active?300:Math.min(2000,Math.round((this.tickIdleDelay||300)*1.6));
+        this.scheduleTick(this.tickIdleDelay);
+      });
+    },delayMs);
+  }
+  private wakeTick(){
+    this.lastPendingAt=0;
+    if(!this.timer||this.busy||this.lifecycle.signal.aborted)return;
+    this.tickIdleDelay=300;
+    this.scheduleTick(50);
   }
   private async applyComboReply(name:string){
    const directory=this.options.dataDirectory;
@@ -156,8 +182,9 @@ export class ConversationEndpoint {
      if(word==='team'){await this.say('team-status-'+q.localId,this.options.teamFeedRoot?await teamStatus(this.ledger.pool,this.options.authority.contextId,{executionHost:this.options.teamFeedRoot,repo:this.runtime.repo}):'O painel da equipe não está configurado nesta instalação.');return {handled:true,result:{ok:true}};}
      if(word==='stop'){await this.stopLatest();return {handled:true,result:{ok:true,canceled:true}};}
      if(word==='approve'||word==='discard'){await this.resolveLatestProposal(word==='approve');return {handled:true,result:{ok:true}};}
-     if(!q.localId.startsWith('replan-')){
+     if(!/^(?:replan-|verify-fix-|module-|rodada-)/.test(q.localId)){
       // The manager model decides; keywords are only a fallback when no manager account answers.
+      // Automated product work orders (replan, security/module/round fixes) bypass chat classification.
       // The manager also knows its own team, so "who is the reviewer?" gets the real answer.
       const team=this.options.teamFeedRoot?await teamStatus(this.ledger.pool,this.options.authority.contextId,{executionHost:this.options.teamFeedRoot,repo:this.runtime.repo}).catch(containFailure('MANAGER_TEAM_CONTEXT_UNAVAILABLE','')):'';
       // The decision is a model call that can outlast the 15 s manager lease, above all at high effort: keep the lease alive meanwhile.
@@ -212,6 +239,7 @@ export class ConversationEndpoint {
     const intent = await this.ledger.accept(this.options.principal, command, this.options.authority, CONVERSATION_CHANNEL,async c=>{
       await bindPersonalOwnerMessage(c,this.options.authority.contextId,q.localId,q.text);
     });
+    this.wakeTick();
     return { handled: true, result: { ok: true, providerAcceptancePending: true, intentId: intent.id } };
   }
   private async flushNotifications(){
@@ -434,15 +462,22 @@ export class ConversationEndpoint {
     await this.validateLink();
     await this.ledger.heartbeat(this.options.authority);
     if(this.options.transportOnly)return;
+    this.announced??=new Map<string,string>();
+    this.heldIntents??=new Set<string>();
+    let tickActive=false;
+    this.lastTickActive=false;
+    const contextPaused=Boolean((await this.ledger.pool.query('SELECT paused FROM ac_contexts WHERE id=$1',[this.options.authority.contextId])).rows[0]?.paused);
     let recoveryFailure:unknown;
     try{await this.runtime.reconcileCancellations(this.options.authority,this.options.principal);}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure=error;}
-    try{for(const held of await this.runtime.recoverManaged(this.options.authority)??[])await this.holdIntent(held.intent,'recovery',held.error);}
-    catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}
+    if(!contextPaused){
+      try{for(const held of await this.runtime.recoverManaged(this.options.authority)??[])await this.holdIntent(held.intent,'recovery',held.error);}
+      catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}
+    }
     await this.runtime.releaseOrphanSettled?.().catch(containFailure('ORPHAN_RUN_RELEASE_FAILED',undefined));
-    if(this.options.personalConversation){try{await this.recoverProposalStarts();}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}}
+    if(this.options.personalConversation&&!contextPaused){try{await this.recoverProposalStarts();}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}}
     if (Date.now() - this.lastPendingAt >= 1000) {
       this.lastPendingAt = Date.now();
-      try { await this.receivePending(); this.pendingFailure = undefined; }
+      try { if(await this.receivePending())tickActive=true; this.pendingFailure = undefined; }
       catch (error) { this.pendingFailure = error; }
     }
     const intents = await this.ledger.pool.query<import('./ledger.ts').Intent&{cancellation_state:string|null}>(`SELECT i.*,x.state cancellation_state
@@ -456,23 +491,62 @@ export class ConversationEndpoint {
     if(tickRuns.length)for(const row of (await this.ledger.pool.query(`SELECT DISTINCT ON (run_id) run_id,seq,status FROM ac_events
       WHERE context_id=$1 AND run_id=ANY($2::uuid[]) ORDER BY run_id,seq DESC`,[this.options.authority.contextId,tickRuns])).rows??[])
       projected.set(String(row.run_id),{seq:Number(row.seq),status:String(row.status)});
+    const terminalStates=new Set(['done','failed','canceled','cancelled']);
+    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||intents.rows.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state))):false;
     for (const intent of intents.rows) {
       if(intent.cancellation_state){
         // A confirmed cancellation is the plan's final state: its run no longer needs to wait for a projection.
-        if(intent.cancellation_state==='confirmed')this.runtime.projectedSettled?.add(intent.run_id);
+        if(intent.cancellation_state==='confirmed'){
+          this.runtime.projectedSettled?.add(intent.run_id);
+          if(this.announced.get('cancel-confirmed|'+intent.id)==='1')continue;
+        }
+        tickActive=true;
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
           {entityId:intent.run_id,source:'cancellation',planRevision:intent.plan_revision,seq:0,
             status:intent.cancellation_state==='confirmed'?'cancel_confirmed':'cancel_requested',reason:intent.cancellation_state==='confirmed'?'NONE':'PLAN_CANCELLATION_REQUESTED'});
+        if(intent.cancellation_state==='confirmed')this.announced.set('cancel-confirmed|'+intent.id,'1');
         continue;
+      }
+      const terminal=['done','failed','canceled','cancelled'].includes(intent.state);
+      if(terminal&&(intent.command.payload.workflow==='semantic-proposal-v1'||projected.get(intent.run_id)?.status===intent.state)){
+        this.runtime.projectedSettled?.add(intent.run_id);
+        continue;
+      }
+      if(intent.command.payload.workflow==='design-readonly-v1'||intent.command.payload.workflow==='security-verify-readonly-v1')continue;
+      if(contextPaused){
+        if(intent.command.payload.workflow==='semantic-proposal-v1'){
+          const inFlight=(await this.ledger.pool.query("SELECT 1 FROM ac_semantic_planning_calls WHERE intent_id=$1 AND state IN ('uncertain','running','ready') LIMIT 1",[intent.id])).rowCount;
+          if(!inFlight){
+            if(this.announced.get('paused-wait|'+intent.id)!=='1'){
+              await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+                {entityId:intent.id,source:'manager',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'HUMAN_PAUSED'});
+              this.announced.set('paused-wait|'+intent.id,'1');
+            }
+            capacityWait??=new Refusal('HUMAN_PAUSED');
+            continue;
+          }
+        }else{
+          const existingRun=this.runtime.store?.getRun?.(intent.run_id);
+          if(!existingRun){
+            if(this.announced.get('paused-wait|'+intent.id)!=='1'){
+              await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+                {entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'HUMAN_PAUSED'});
+              this.announced.set('paused-wait|'+intent.id,'1');
+            }
+            continue;
+          }
+          if(intent.state===existingRun.status&&projected.get(existingRun.id)?.status===existingRun.status)continue;
+        }
       }
       // A retained build can be absent while unrelated new admissions remain
       // runnable. Route checks precede planning as well as graph dispatch.
       try{await this.ledger.tx(async c=>{await this.ledger.fence(c,this.options.authority,true);await this.ledger.assertRuntimeRoute(c,intent.id);});}
       catch(error){if(!workflowRuntimeParkingReason(error))throw error;
+        this.heldIntents.add(intent.id);
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RUNTIME_UNAVAILABLE'});continue;}
-      if(intent.command.payload.workflow==='design-readonly-v1'||intent.command.payload.workflow==='security-verify-readonly-v1')continue;
       if(intent.command.payload.workflow==='semantic-proposal-v1'){
-        if(!['done','failed','canceled','cancelled'].includes(intent.state))try{await this.processSemanticProposal(intent);}catch(error){
+        if(this.runtime.serializePlans&&serializedExecutionBusy)continue;
+        if(!terminal)try{tickActive=true;await this.processSemanticProposal(intent);if(this.runtime.serializePlans)serializedExecutionBusy=true;}catch(error){
           if(workflowRuntimeParkingReason(error)){await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.id,source:'manager',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
           if(error instanceof Refusal&&['CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED','HUMAN_PAUSED','ADMISSION_CLOSED','PROVIDER_USAGE_LIMIT'].includes(error.code)){capacityWait??=error;continue;}
           if(error instanceof Refusal&&['PLANNING_EXECUTOR_FAILED','PLANNING_OUTPUT_REJECTED','NATIVE_IMAGE_MISSING','DOCKER_CREATE_REFUSED','PLAN_DELICATE_TIER_REQUIRED','PLAN_FRONTEND_REQUIRES_DELICATE'].includes(error.code)){
@@ -503,16 +577,22 @@ export class ConversationEndpoint {
       }
       // A refusal about this intent alone holds this intent; only a manager-wide failure stops the tick.
       try{
+      if(this.runtime.serializePlans&&!this.runtime.store?.getRun?.(intent.run_id)&&this.runtime.hasActiveExecutionPlan?.(intent.run_id))continue;
       let run;
       try{
         run=await this.runtime.dispatch(intent,this.options.authority);
-        await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
-          {entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'recovered'});
+        this.heldIntents.delete(intent.id);
+        if(this.announced.get('admission-ok|'+intent.run_id)!=='1'){
+          await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+            {entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'recovered'});
+          this.announced.set('admission-ok|'+intent.run_id,'1');
+        }
       }
       catch(error){
-        if(workflowRuntimeParkingReason(error)){await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
+        if(workflowRuntimeParkingReason(error)){this.heldIntents.add(intent.id);await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
         if(!(error instanceof Refusal)||!['PLAN_CANCELLATION_REQUESTED','HUMAN_PAUSED','ADMISSION_CLOSED','CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED','PROVIDER_USAGE_LIMIT'].includes(error.code))throw error;
         if(['CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED'].includes(error.code))capacityWait??=error;
+        this.announced.delete('admission-ok|'+intent.run_id);
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
           {entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:notificationReason(error)});
         // Admission or capacity may block this intent; status projection and
@@ -525,7 +605,7 @@ export class ConversationEndpoint {
        const labels:Record<string,string>={running:'em andamento',done:'concluída',failed:'falhou'};
        for(const step of ((run as {steps?:{id:string;name:string;status:string;kind?:string}[]}).steps??[])){
         const label=labels[step.status];if(!label||this.announced.get(run.id+'|'+step.id)===label)continue;
-        this.announced.set(run.id+'|'+step.id,label);
+        this.announced.set(run.id+'|'+step.id,label);tickActive=true;
         const name=step.kind==='check'?step.name+': programação':step.name;
         await this.say('step-'+stableId(run.id+'|'+step.id+'|'+step.status),'Etapa '+name.slice(0,120)+' '+label+'.').catch(containFailure('PERSONAL_STEP_MESSAGE_NOT_PUBLISHED',undefined));
        }
@@ -535,30 +615,44 @@ export class ConversationEndpoint {
       const last=projected.get(run.id);
       let seq = Number(run.lastSeq ?? 0);
       if(last&&last.seq>=seq)seq=last.status===run.status?last.seq:last.seq+1;
-      await this.ledger.tx(async c => { await this.ledger.fence(c, this.options.authority, true);
-        await c.query(`UPDATE ac_intents SET state=$2 WHERE id=$1 AND context_id=$3
-          AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations WHERE intent_id=$1)`, [intent.id, run.status, this.options.authority.contextId]);
-        await this.ledger.refreshPending(c,this.options.authority.contextId); });
-      try{
-        await this.ledger.event(this.options.principal, { schemaVersion: 1, eventId: stableId('run-status\0'+run.id+'\0'+seq+'\0'+run.status), contextId: intent.context_id,
-          runId: run.id, planRevision: intent.plan_revision, seq, status: run.status }, this.options.authority);
-        projected.set(run.id,{seq,status:run.status});
+      const unchanged=intent.state===run.status&&last?.status===run.status&&last?.seq===seq;
+      if(!unchanged){
+        tickActive=true;
+        await this.ledger.tx(async c => { await this.ledger.fence(c, this.options.authority, true);
+          await c.query(`UPDATE ac_intents SET state=$2 WHERE id=$1 AND context_id=$3
+            AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations WHERE intent_id=$1)`, [intent.id, run.status, this.options.authority.contextId]);
+          await this.ledger.refreshPending(c,this.options.authority.contextId); });
+        try{
+          await this.ledger.event(this.options.principal, { schemaVersion: 1, eventId: stableId('run-status\0'+run.id+'\0'+seq+'\0'+run.status), contextId: intent.context_id,
+            runId: run.id, planRevision: intent.plan_revision, seq, status: run.status }, this.options.authority);
+          projected.set(run.id,{seq,status:run.status});
+          if(!['queued','running','waiting'].includes(String(run.status)))this.runtime.projectedSettled?.add(run.id);
+        }catch(error){
+          // A conflicting projection holds only this run: the guard in ledger.event stays, and the next runs still project.
+          if(!(error instanceof Refusal)||error.code!=='EVENT_SEQUENCE_CONFLICT')throw error;
+          await this.holdIntent(intent,seq+'|'+run.status,error);continue;
+        }
+      }else{
         if(!['queued','running','waiting'].includes(String(run.status)))this.runtime.projectedSettled?.add(run.id);
-      }catch(error){
-        // A conflicting projection holds only this run: the guard in ledger.event stays, and the next runs still project.
-        if(!(error instanceof Refusal)||error.code!=='EVENT_SEQUENCE_CONFLICT')throw error;
-        await this.holdIntent(intent,seq+'|'+run.status,error);continue;
+        else if(run.status==='running'||run.status==='queued')tickActive=true;
       }
       const status=notificationStatus(run.status);
-      await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
-        {entityId:run.id,source:'runtime',planRevision:intent.plan_revision,seq,status,
-          reason:status==='failed'?'EXECUTION_FAILED':status==='waiting'?notificationReason(run.error):['cancelled','canceled'].includes(status)?'RECONCILIATION_REQUIRED':'NONE'});
+      const reason=status==='failed'?'EXECUTION_FAILED':status==='waiting'?notificationReason(run.error):['cancelled','canceled'].includes(status)?'RECONCILIATION_REQUIRED':'NONE';
+      const obsKey='runtime-obs|'+run.id,obsVal=`${seq}|${status}|${reason}`;
+      if(!unchanged||this.announced.get(obsKey)!==obsVal){
+        await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+          {entityId:run.id,source:'runtime',planRevision:intent.plan_revision,seq,status,reason});
+        this.announced.set(obsKey,obsVal);
+      }
       }catch(error){
         if(managerWideFailure(error))throw error;
         await this.holdIntent(intent,'intent',error);continue;
       }
     }
-    if(this.options.personalConversation){
+    const now=Date.now();
+    const runPersonalSweep=this.options.personalConversation&&(tickActive||!(this.lastPersonalSweepAt??0)||now-(this.lastPersonalSweepAt??0)>=5000);
+    if(runPersonalSweep){
+     this.lastPersonalSweepAt=now;
      // Cockpit titles: a plan run is named "Intent <id>" (admission checks that task text); show the owner's words.
      for(const run of this.runtime.store.listRuns()){
       const match=/^Intent ([0-9a-f-]{36})$/.exec(String(run.title??''));
@@ -569,21 +663,17 @@ export class ConversationEndpoint {
       const line=String(text??'').trim().split('\n')[0]!.trim();
       if(line){this.runtime.store.updateRun(run.id,{title:line.length>90?line.slice(0,90).trimEnd()+'…':line});this.runtime.store.flush({throwOnError:false});}
      }
-    }
-    if(this.options.personalConversation&&this.options.teamFeedRoot){
-     // Once per process, retried at most once a minute; the profile list rarely changes.
-     if(this.teamModelsAt>=0&&Date.now()-this.teamModelsAt>60000){this.teamModelsAt=Date.now();await this.conversation.publishTeamModels().then(()=>{this.teamModelsAt=-1;},error=>{console.error(JSON.stringify({event:"TEAM_MODELS_NOT_PUBLISHED",error:String(error?.code??error?.message??error)}));});}
-     // Each role's own report: who ran it (provider, model, effort), what it said, changed or found.
-     // A restart resumes from the messages already written, so it neither repeats one nor conflicts with its stored text.
-     await announceTeamJobs(this.ledger.pool,this.options.authority.contextId,this.teamFeed,{executionHost:this.options.teamFeedRoot,pool:this.ledger.pool},(id,text)=>this.say(id,text));
-    }
-    if(this.options.personalConversation){
+     if(this.options.teamFeedRoot){
+      // Once per process, retried at most once a minute; the profile list rarely changes.
+      if(this.teamModelsAt>=0&&now-this.teamModelsAt>60000){this.teamModelsAt=now;await this.conversation.publishTeamModels().then(()=>{this.teamModelsAt=-1;},error=>{console.error(JSON.stringify({event:"TEAM_MODELS_NOT_PUBLISHED",error:String(error?.code??error?.message??error)}));});}
+      // Each role's own report: who ran it (provider, model, effort), what it said, changed or found.
+      // A restart resumes from the messages already written, so it neither repeats one nor conflicts with its stored text.
+      await announceTeamJobs(this.ledger.pool,this.options.authority.contextId,this.teamFeed,{executionHost:this.options.teamFeedRoot,pool:this.ledger.pool},(id,text)=>this.say(id,text));
+     }
      for(const notice of await remotePushNotices(this.runtime.projectId)){
       await this.say('remote-push-'+notice.id+'-'+notice.told,notice.text);
       await markRemotePushNotice(notice.id,notice.told);
      }
-    }
-    if(this.options.personalConversation){
      const children=(await this.ledger.pool.query('SELECT id,state,parent_intent_id,parent_unit_id FROM ac_intents WHERE context_id=$1 AND parent_intent_id IS NOT NULL',[this.options.authority.contextId])).rows;
      for(const child of children){
       const label=personalProgressLabel(String(child.state));
@@ -610,15 +700,18 @@ export class ConversationEndpoint {
       await this.say('plan-failed-'+id,'O plano falhou. Pedi ao gerente um plano corrigido.');
       await this.replan(id,'do plano').catch(async()=>{await this.say('replan-failed-'+id,'Não consegui pedir o replanejamento. Envie o pedido de novo com a correção.');});
      }
-    }
-    const claudeLimit=await this.claudeLimitAnnouncement();if(claudeLimit)await this.say(claudeLimit.localId,claudeLimit.text).catch(containFailure('CLAUDE_LIMIT_NOTICE_NOT_PUBLISHED',undefined));
-    if(this.options.personalConversation){
+     const claudeLimit=await this.claudeLimitAnnouncement();
+     if(claudeLimit&&this.announced.get('claude-limit')!==claudeLimit.localId){
+      await this.say(claudeLimit.localId,claudeLimit.text).catch(containFailure('CLAUDE_LIMIT_NOTICE_NOT_PUBLISHED',undefined));
+      this.announced.set('claude-limit',claudeLimit.localId);
+     }
      for(const notice of await reserveAssumptionNotices(this.ledger.pool,this.options.authority.contextId).catch(containFailure('RESERVE_NOTICES_UNAVAILABLE',[]))){
       if(this.announced.get(notice.localId)==='said')continue;
       await this.say(notice.localId,notice.text).catch(containFailure('RESERVE_NOTICE_NOT_PUBLISHED',undefined));
       this.announced.set(notice.localId,'said');
      }
     }
+    this.lastTickActive=tickActive;
     await this.flushNotifications();
     if (this.pendingFailure !== undefined) throw this.pendingFailure;
     if (recoveryFailure !== undefined) throw recoveryFailure;
@@ -627,6 +720,8 @@ export class ConversationEndpoint {
   /** An intent refused for itself alone is held and the tick goes on. Once per intent, reason and process (a restart
    * reports a held intent again once): one stderr line, a blocker for the owner and an `intent.held` audit row. */
   private async holdIntent(intent:{id:string;run_id:string;plan_revision:number},detail:string,error:unknown){
+    this.heldIntents??=new Set<string>();
+    this.heldIntents.add(intent.id);
     const code=failureCode(error),key=intent.id+'|'+detail+'|'+code;if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
     try{console.error(JSON.stringify({event:'INTENT_HELD',code,intentId:intent.id,runId:intent.run_id}));}catch{/* stderr failed */}
     await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
@@ -635,9 +730,9 @@ export class ConversationEndpoint {
     await this.ledger.pool.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'intent.held',$2)",[this.options.authority.contextId,{intentId:intent.id,code}])
       .catch(containFailure('INTENT_HELD_AUDIT_NOT_RECORDED',undefined));
   }
-  private async receivePending() {
+  private async receivePending(): Promise<boolean> {
     const claimed=await this.conversation.claimOwnerMessage();
-    if(!claimed)return;
+    if(!claimed)return false;
     try{await this.accept({text:claimed.text,localId:claimed.localId,meta:claimed.meta??{}});}
     catch(error){
      // Personal mode: a definite product refusal is said and closed, so the message does not stay claimed forever.
@@ -646,9 +741,10 @@ export class ConversationEndpoint {
      if(!this.options.personalConversation||!(error instanceof Refusal)||transient.includes(error.code))throw error;
      await this.say('refused-'+claimed.localId,'Não consegui aceitar esta mensagem ('+error.code+'). Corrija a causa e envie de novo.');
      await this.conversation.settleOwnerMessage(claimed.localId,'refused');
-     return;
+     return true;
     }
     await this.conversation.settleOwnerMessage(claimed.localId,'accepted');
+    return true;
   }
   connectionState(): 'connected'|'disconnected' {return this.conversation.connectionState();}
   /** Same key and history read as the bridge. The caller already checked the project owner. */
@@ -662,6 +758,7 @@ export class ConversationEndpoint {
     if (this.lifecycle.signal.aborted) throw new Refusal('MANAGER_STOPPED');
     await this.validateLink();
     await enqueuePersonalOwner(this.ledger.pool,this.options.authority.contextId,localId,text);
+    this.wakeTick();
   }
-  close() { this.nativeSourceCleanup?.();this.nativeSourceCleanup=undefined;this.lifecycle.abort();if (this.timer) clearInterval(this.timer);if(this.leaseTimer)clearInterval(this.leaseTimer);this.recoveredCheckpoint=null;this.conversation.close(); }
+  close() { this.nativeSourceCleanup?.();this.nativeSourceCleanup=undefined;this.lifecycle.abort();if (this.timer) clearTimeout(this.timer);if(this.leaseTimer)clearInterval(this.leaseTimer);this.recoveredCheckpoint=null;this.conversation.close(); }
 }

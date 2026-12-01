@@ -358,7 +358,7 @@ export async function runDesignModule(input: DesignModuleInput): Promise<DesignM
   }
   if (input.approveBaseline === true) await approveDesignBaseline({dataDirectory: input.dataDirectory, projectId: input.projectId, captures: captured.files.filter(file => !file.fileName.startsWith('diff-'))});
   const achados = assembleAchados(findings, examined.confirmations);
-  if (achados.length > 999) throw new Refusal('DESIGN_FINDING_LIMIT');
+  if (achados.length > 9999) throw new Refusal('DESIGN_FINDING_LIMIT');
   const coverageRows = screenRows(routes, captured.records);
   const mapMarkdown = [
     '# Mapa',

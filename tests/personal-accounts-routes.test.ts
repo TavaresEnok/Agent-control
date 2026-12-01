@@ -50,6 +50,38 @@ test('the owner sees each account and ends a quota pause; nobody else does',asyn
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
+test('personal accounts, combos and add-account respect runtime.projectId in multi-project mode and accept gemini instead of grok',async()=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'ac-multi-project-route-')));
+ const primaryProject='00000000-0000-4000-8000-000000000001';
+ const secondaryProject='00000000-0000-4000-8000-000000000002';
+ const queriedProjects:unknown[]=[];
+ const addedProviders:string[]=[];
+ try{
+  const ledger={pool:{query:async(sql:string,params?:unknown[])=>{
+   if(sql.includes('FROM ac_accounts a JOIN ac_account_access')){queriedProjects.push(params?.[0]);return {rowCount:0,rows:[]};}
+   if(sql.includes('FROM ac_contexts x JOIN ac_policy_revisions')){queriedProjects.push(params?.[0]);return {rowCount:0,rows:[]};}
+   return {rowCount:1,rows:[]};
+  }}} as unknown as Ledger;
+  const app=createApi(ledger,{projectId:secondaryProject,nativeExecutionReady:false} as CezarRuntime,async request=>request.headers.get('authorization')==='Bearer owner'?'owner':null,()=>undefined,{
+   configurationControl:{ledger} as Control,
+   personalAccounts:{
+    add:async(_p,input)=>{addedProviders.push(input.provider);return {accountId:claude,provider:input.provider,label:input.label,state:'active'};},
+    status:async()=>null,
+    readConversation:async()=>({messages:[],next:null}),
+    sendMessage:async()=>{},
+   },
+   personalPanel:{roots:[],projectRepos:[],installationPath:join(root,'installation.json'),dataDirectory:root,projectId:primaryProject,scheduleRestart(){}},
+  });
+  const headers={authorization:'Bearer owner','content-type':'application/json'};
+  assert.equal((await app.request('/api/v1/ac/personal/accounts',{headers})).status,200);
+  assert.equal((await app.request('/api/v1/ac/personal/combos',{headers})).status,200);
+  assert.deepEqual(queriedProjects,[secondaryProject,secondaryProject]);
+  assert.equal((await app.request('/api/v1/ac/personal/accounts',{method:'POST',headers,body:JSON.stringify({provider:'gemini',label:'Gemini'})})).status,200);
+  assert.equal((await app.request('/api/v1/ac/personal/accounts',{method:'POST',headers,body:JSON.stringify({provider:'grok',label:'Grok'})})).status,400);
+  assert.deepEqual(addedProviders,['gemini']);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
 test('provider login gives each CLI its own home and clears temporary pairing data on exit or expiry',async t=>{
  const {providerLogin,startDeviceLogin}=await import('../src/account-add.ts');
  const {randomUUID}=await import('node:crypto');

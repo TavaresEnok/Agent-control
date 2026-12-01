@@ -29,7 +29,9 @@ const nodeSchema=z.enum(['qa','review','judge','integrate']);
 function artifactId(intentId:string,commit:string){const h=digest({domain:'artifact-v1',intentId,commit});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
 /** A reviewer that finishes without a usable verdict is asked again: first the same reviewer, then another account. Each retry has its own stage, so a restart replays the chain. */
 const MAX_VERDICT_RETRIES=2;
+const MAX_INTEGRATION_REBASES=3;
 function verdictRetrySession(parent:string,attempt:number){const h=digest({domain:'review-verdict-retry-v1',parent,attempt});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
+function rebaseStageSession(parent:string,attempt:number,node:'qa'|'review'|'judge'){const h=digest({domain:'integration-rebase-stage-v1',parent,attempt,node});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
 function reviewSession(parent:string,index:number){const h=digest({domain:'review-session-v1',parent,index});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
 function stop(child:ChildProcess|undefined){if(!child||child.exitCode!==null||child.signalCode!==null)return;try{if(child.pid)process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}}
 type CorrectionClient=Parameters<Quality['assertCorrectionFailures']>[0];
@@ -423,7 +425,9 @@ export class EngineeringStages{
     }
     if(node==='integrate'){
      const applied=(await c.query(`SELECT x.receipt FROM ac_integration_intents x JOIN ac_artifacts a ON a.id=x.artifact_id
-      WHERE a.intent_id=$1 AND x.target_ref=$2 AND x.state IN ('integrated','rejected')`,[intent.id,bound.target_ref])).rows[0];
+      LEFT JOIN ac_artifact_rebases r ON r.artifact_id=a.id
+      WHERE a.intent_id=$1 AND x.target_ref=$2 AND x.state IN ('integrated','rejected')
+      ORDER BY (x.state='integrated') DESC, COALESCE(r.attempt,0) DESC LIMIT 1`,[intent.id,bound.target_ref])).rows[0];
      if(!applied||!stage.receipt?.integration||digest(applied.receipt)!==digest(stage.receipt.integration))return null;
     }else if(stage.grant_state!=='released'||!stage.physical_receipt||
       (stage.job_state!==null&&!['completed','failed'].includes(stage.job_state))||
@@ -503,7 +507,7 @@ export class EngineeringStages{
   for(const stage of saved.completed)await this.options.quality.record(saved.principal,stage.receipt.verification,stage.receipt.signature,authority);
   return true;
  }
- start(intent:Intent,authority:Authority,nodeId:string,spec:AgentRunSpec,onEvent?:((event:AgentEvent)=>void),internalReview=false,qualityVerdict=false,verdictRetry=0,verdictChain:readonly string[]=[]):AgentSession{
+ start(intent:Intent,authority:Authority,nodeId:string,spec:AgentRunSpec,onEvent?:((event:AgentEvent)=>void),internalReview=false,qualityVerdict=false,verdictRetry=0,verdictChain:readonly string[]=[],overrideArtifact?:ArtifactRow):AgentSession{
   const node=nodeSchema.parse(nodeId),sessionId=z.uuid().parse(spec.sessionId);
   const notify=onEvent;
   if(qualityVerdict)onEvent=event=>{if(event.type!=='done')notify?.(event);};
@@ -514,7 +518,7 @@ export class EngineeringStages{
    if(verdictRetry>=MAX_VERDICT_RETRIES)throw new Refusal('NATIVE_VERIFICATION_VERDICT_INVALID');
    onEvent?.({type:'text',text:`Stage ${node} had no usable verdict. Retry ${verdictRetry+1} of ${MAX_VERDICT_RETRIES}.`});
    // The retry returns its raw result; this session's own quality wrapper reports the verdict once.
-   const retry=this.start(intent,authority,node,{...spec,sessionId:verdictRetrySession(sessionId,verdictRetry+1)},onEvent,node==='review'?true:internalReview,false,verdictRetry+1,[...verdictChain,sessionId]);
+   const retry=this.start(intent,authority,node,{...spec,sessionId:verdictRetrySession(sessionId,verdictRetry+1)},onEvent,node==='review'?true:internalReview,false,verdictRetry+1,[...verdictChain,sessionId],overrideArtifact);
    nested.add(retry);
    try{return await retry.result;}finally{nested.delete(retry);}
   };
@@ -549,7 +553,7 @@ export class EngineeringStages{
        let announced=false,reviewerWaits=0;
        for(;;){
         if(canceled||!this.running)throw new Refusal('STAGE_CANCELED');
-        const reviewer=this.start(intent,authority,'review',{...spec,sessionId:reviewSession(sessionId,index)},undefined,true);
+        const reviewer=this.start(intent,authority,'review',{...spec,sessionId:reviewSession(sessionId,index)},undefined,true,false,0,[],overrideArtifact);
         nested.add(reviewer);
         try{await reviewer.result;onEvent?.({type:'text',text:`Synthetic reviewer ${index+1}/${policy.requiredReviews} completed.`});break;}
         catch(error){
@@ -580,7 +584,7 @@ export class EngineeringStages{
    if(Number(stage.manager_epoch)>authority.epoch||(stage.state!=='completed'&&Number(stage.manager_epoch)!==authority.epoch))throw new Refusal('STAGE_RECONCILIATION_REQUIRED');
    if(stage.state==='completed'){
     if(node==='integrate'){
-     if(stage.receipt?.integration?.status!=='integrated')throw new Refusal('INTEGRATION_REJECTED');
+     if(stage.receipt?.integration?.status!=='integrated')throw new Refusal(typeof stage.receipt?.rebaseFailureCode==='string'?stage.receipt.rebaseFailureCode:'INTEGRATION_REJECTED');
     }else{
      const waiver=node==='qa'?qaWaiverStageReceipt(stage.receipt):null;
      if(waiver){
@@ -628,11 +632,11 @@ export class EngineeringStages{
      if(imported.tree!==source.tree)throw new Refusal('MANAGED_SOURCE_MISMATCH');
     });
    }
-   const artifact=await this.options.quality.register(principal,{id:artifactId(intent.id,source.commit),contextId:intent.context_id,intentId:intent.id,
+   const artifact=overrideArtifact??await this.options.quality.register(principal,{id:artifactId(intent.id,source.commit),contextId:intent.context_id,intentId:intent.id,
     implementationGrantId:implementation.grant_id,implementationSessionId:implementation.native_session_id,policyRevision:contract.quality_revision,
     commit:source.commit,tree:source.tree,base:source.base,risk},authority);
    if(canceled||!this.running)throw new Refusal('STAGE_CANCELED');
-   if(node==='qa'){
+   if(node==='qa'&&!overrideArtifact){
     const settled=await this.ledger.tx(c=>settleExplicitQaWaiver(c,{contextId:authority.contextId,artifactId:artifact.id,taskId,correctionRevision}));
     if(settled.disposition==='blocked')throw new Refusal('VERIFICATION_NOT_PASSED');
     if(settled.disposition==='not_required'){
@@ -648,24 +652,70 @@ export class EngineeringStages{
    if(nativeStage&&node==='qa'&&!this.options.nativeQa)throw new Refusal('NATIVE_QA_EXECUTOR_REQUIRED');
    if(node==='judge')await this.ledger.tx(c=>this.options.quality.assertReady(c,artifact.id,authority,{ignoreJudge:true}));
    if(node==='integrate'){
-    const prepare=()=>this.options.quality.prepareIntegration(principal,artifact.id,authority,contract.target_ref);
-    let integration:Awaited<ReturnType<typeof prepare>>,announced=false,integrationWaits=0;
-    for(;;){
-     if(canceled||!this.running)throw new Refusal('STAGE_CANCELED');
-     try{integration=await prepare();admissionWait(null);break;}
-     catch(error){
-      if(!(error instanceof Refusal)||!['INTEGRATION_APPROVAL_REQUIRED','HUMAN_PAUSED','ADMISSION_CLOSED'].includes(error.code))throw error;
-      admissionWait(error.code);
-      if(!announced){onEvent?.({type:'text',text:'Integration is waiting for an authorized approval or admission. No Git effect started.'});announced=true;}
-      await new Promise(resolve=>setTimeout(resolve,backoffMs(integrationWaits++,1000,5000)));
+    const declaredWritePaths=async():Promise<string[]>=>{
+     if(managed?.unit.writePaths?.length)return [...managed.unit.writePaths];
+     const row=(await this.ledger.pool.query('SELECT snapshot FROM ac_native_task_inputs WHERE intent_id=$1',[intent.id])).rows[0];
+     const paths=row?.snapshot?.writePaths;
+     return Array.isArray(paths)&&paths.every((p:unknown)=>typeof p==='string')?paths:[];
+    };
+    const waitPrepare=async(targetArtifact:ArtifactRow)=>{
+     const prepare=()=>this.options.quality.prepareIntegration(principal,targetArtifact.id,authority,contract.target_ref);
+     let announced=false,integrationWaits=0;
+     for(;;){
+      if(canceled||!this.running)throw new Refusal('STAGE_CANCELED');
+      try{const prepared=await prepare();admissionWait(null);return prepared;}
+      catch(error){
+       if(!(error instanceof Refusal)||!['INTEGRATION_APPROVAL_REQUIRED','HUMAN_PAUSED','ADMISSION_CLOSED'].includes(error.code))throw error;
+       admissionWait(error.code);
+       if(!announced){onEvent?.({type:'text',text:'Integration is waiting for an authorized approval or admission. No Git effect started.'});announced=true;}
+       await new Promise(resolve=>setTimeout(resolve,backoffMs(integrationWaits++,1000,5000)));
+      }
      }
-    }
+    };
+    const runNestedStage=async(stageNode:'qa'|'review'|'judge',attempt:number,targetArtifact:ArtifactRow)=>{
+     const childSession=this.start(intent,authority,stageNode,{...spec,sessionId:rebaseStageSession(sessionId,attempt,stageNode)},undefined,false,false,0,[],targetArtifact);
+     nested.add(childSession);
+     try{await childSession.result;}finally{nested.delete(childSession);}
+    };
+    let currentArtifact=artifact;
+    let integration=await waitPrepare(currentArtifact);
     await this.ledger.tx(async c=>{await this.ledger.fence(c,authority);await this.ledger.assertIntentActive(c,authority.contextId,intent.id);
      await c.query("UPDATE ac_stage_operations SET state='uncertain' WHERE id=$1 AND state='registered'",[stage.id]);});
-    const receipt=await new Integrator(this.ledger,this.options.quality,this.options.git,this.projectId,contract.target_ref).integrate(principal,integration.id,authority);
+    const integrator=new Integrator(this.ledger,this.options.quality,this.options.git,this.projectId,contract.target_ref);
+    let receipt=await integrator.integrate(principal,integration.id,authority);
+    let rebaseAttempt=0;
+    let rebaseFailureCode:string|undefined;
+    while(receipt.status==='rejected'&&receipt.reason==='BASE_MOVED'&&rebaseAttempt<MAX_INTEGRATION_REBASES&&typeof this.options.git.rebase==='function'){
+     if(canceled||!this.running)throw new Refusal('STAGE_CANCELED');
+     rebaseAttempt++;
+     const writePaths=await declaredWritePaths();
+     onEvent?.({type:'text',text:`Base moved on ${contract.target_ref}; rebasing artifact ${currentArtifact.id} (attempt ${rebaseAttempt}/${MAX_INTEGRATION_REBASES}).`});
+     const rebased=await this.options.git.rebase(currentArtifact.commit_id,currentArtifact.base_id,contract.target_ref,writePaths);
+     if(rebased.status==='conflict'){rebaseFailureCode='INTEGRATION_REBASE_CONFLICT';break;}
+     if(rebased.status==='empty'){rebaseFailureCode='INTEGRATION_REBASE_EMPTY';break;}
+     if(rebased.status==='unchanged'){rebaseFailureCode='INTEGRATION_REJECTED';break;}
+     const rebasedArtifact=await this.options.quality.registerRebased(principal,{
+      id:artifactId(intent.id,rebased.commit),sourceArtifactId:currentArtifact.id,targetRef:contract.target_ref,
+      attempt:rebaseAttempt,commit:rebased.commit,tree:rebased.tree,base:rebased.base},authority);
+     onEvent?.({type:'text',text:`Rebased onto ${rebased.base.slice(0,12)}; re-running QA and independent review before integration.`});
+     try{
+      await runNestedStage('qa',rebaseAttempt,rebasedArtifact);
+      await runNestedStage('review',rebaseAttempt,rebasedArtifact);
+      await runNestedStage('judge',rebaseAttempt,rebasedArtifact);
+     }catch(error){
+      if(error instanceof Refusal&&(error.code==='VERIFICATION_FAILED'||error.code==='QA_MODEL_REJECTED')){
+       await this.ledger.tx(async c=>{await this.ledger.fence(c,authority,true);
+        await c.query("UPDATE ac_stage_operations SET state='completed',receipt=$2,finished_at=clock_timestamp() WHERE id=$1",[stage.id,{integration:receipt,rebaseFailureCode:error.code}]);});
+      }
+      throw error;
+     }
+     currentArtifact=rebasedArtifact;
+     integration=await waitPrepare(currentArtifact);
+     receipt=await integrator.integrate(principal,integration.id,authority);
+    }
     await this.ledger.tx(async c=>{await this.ledger.fence(c,authority,true);
-     await c.query("UPDATE ac_stage_operations SET state='completed',receipt=$2,finished_at=clock_timestamp() WHERE id=$1",[stage.id,{integration:receipt}]);});
-    if(receipt.status!=='integrated')throw new Refusal('INTEGRATION_REJECTED');
+     await c.query("UPDATE ac_stage_operations SET state='completed',receipt=$2,finished_at=clock_timestamp() WHERE id=$1",[stage.id,{integration:receipt,...(rebaseFailureCode?{rebaseFailureCode}:{})}]);});
+    if(receipt.status!=='integrated')throw new Refusal(rebaseFailureCode??'INTEGRATION_REJECTED');
    }else{
     // The second verdict retry avoids every account that already answered this stage without a usable verdict.
     const avoidAccounts=verdictRetry>=2?(await this.ledger.pool.query(`SELECT g.account_id FROM ac_stage_operations s JOIN ac_capacity_grants g ON g.id=s.grant_id
@@ -702,7 +752,7 @@ export class EngineeringStages{
      const verifierDigest=createHash('sha256').update(await this.verifierBytes(policy.verifierDigest)).digest('hex');
      if(digest(policy)!==qualityRow.digest||policy.verifierDigest!==verifierDigest)throw new Refusal('VERIFIER_VERSION_MISMATCH');
      const verified=await this.options.isolatedVerification.run(principal,stage.id,grant.id,authority,spec.cwd,
-      {id:artifact.id,commit:source.commit,tree:source.tree,base:source.base},intent.operation_id,node,verifierDigest,()=>canceled||!this.running);
+      {id:artifact.id,commit:artifact.commit_id,tree:artifact.tree_id,base:artifact.base_id},intent.operation_id,node,verifierDigest,()=>canceled||!this.running);
      await this.saveIsolatedResult(principal,intent,authority,stage,grant.id,artifact,node,verified);
      if(verified.exitCode!==0)throw new Refusal('VERIFICATION_FAILED');
     }else{
@@ -715,8 +765,8 @@ export class EngineeringStages{
      const script=await this.verifierBytes(policy.verifierDigest);const verifierDigest=createHash('sha256').update(script).digest('hex');
      if(digest(policy)!==qualityRow.digest||policy.verifierDigest!==verifierDigest)throw new Refusal('VERIFIER_VERSION_MISMATCH');
      const verifierPath=join(temporary,'verifier.mjs');await writeFile(verifierPath,script,{mode:0o500});
-     const snapshot=await this.options.git.snapshot(source.commit,source.base,join(temporary,'snapshot'));
-     if(snapshot.tree!==source.tree)throw new Refusal('ARTIFACT_TREE_MISMATCH');
+     const snapshot=await this.options.git.snapshot(artifact.commit_id,artifact.base_id,join(temporary,'snapshot'));
+     if(snapshot.tree!==artifact.tree_id)throw new Refusal('ARTIFACT_TREE_MISMATCH');
      await this.ledger.tx(async c=>{await this.ledger.fence(c,authority);await this.ledger.assertIntentActive(c,authority.contextId,intent.id);
       await c.query("UPDATE ac_stage_operations SET state='uncertain',grant_id=$2 WHERE id=$1 AND state='registered'",[stage.id,grant.id]);});
      let completion:Promise<number|null>|undefined;
@@ -751,9 +801,9 @@ export class EngineeringStages{
      const logs=resolve('.state/verification-logs');await mkdir(logs,{recursive:true,mode:0o700});
      await writeFile(join(logs,stage.id+'.log'),output,{mode:0o600});
      const receipt:VerificationReceipt={schemaVersion:1,id:randomUUID(),artifactId:artifact.id,kind:node==='qa'?'qa':node==='judge'?'judge':'review',sessionId,
-      grantId:grant.id,policyRevision:contract.quality_revision,commit:source.commit,tree:source.tree,base:source.base,
+      grantId:grant.id,policyRevision:contract.quality_revision,commit:artifact.commit_id,tree:artifact.tree_id,base:artifact.base_id,
       status:code===0?'passed':'failed',exitCode:code??-1,verifierDigest,logSha256:createHash('sha256').update(output).digest('hex'),
-      commandDigest:digest({executor:'fixed-verifier-v1',verifierDigest,node,commit:source.commit,tree:source.tree,base:source.base}),verifierVersion:'synthetic-fixed-verifier-v1/'+process.version};
+      commandDigest:digest({executor:'fixed-verifier-v1',verifierDigest,node,commit:artifact.commit_id,tree:artifact.tree_id,base:artifact.base_id}),verifierVersion:'synthetic-fixed-verifier-v1/'+process.version};
      const signature=createHmac('sha256',this.key).update(canonical(receipt)).digest('hex');
      await this.ledger.tx(async c=>{
       await this.ledger.fence(c,authority,true);
@@ -859,20 +909,27 @@ export class EngineeringStages{
  async reconcileIntegrationResult(intent:Intent,authority:Authority){
   const saved=await this.ledger.tx(async c=>{
    await this.ledger.fence(c,authority,true);
-   const bound=(await c.query<{principal_id:string;quality_revision:number;target_ref:string;digest:string;stage_id:string;integration_id:string}>(`SELECT i.principal_id,x.quality_revision,x.target_ref,x.digest,s.id stage_id,t.id integration_id
+   const bound=(await c.query<{principal_id:string;quality_revision:number;target_ref:string;digest:string;stage_id:string;integration_id:string|null;has_live_grant:boolean;has_live_stage:boolean}>(`SELECT i.principal_id,x.quality_revision,x.target_ref,x.digest,s.id stage_id,t.id integration_id,
+    EXISTS(SELECT 1 FROM ac_capacity_grants g WHERE g.intent_id=i.id AND g.state<>'released') has_live_grant,
+    EXISTS(SELECT 1 FROM ac_stage_operations st WHERE st.intent_id=i.id AND st.id<>s.id AND st.state IN ('uncertain','running')) has_live_stage
     FROM ac_intents i JOIN ac_execution_contracts x ON x.intent_id=i.id
     JOIN ac_stage_operations s ON s.intent_id=i.id AND s.node_id='integrate'
     JOIN ac_operations o ON o.intent_id=i.id
-    JOIN ac_artifacts a ON a.intent_id=i.id AND a.commit_id=o.receipt->>'commit' AND a.tree_id=o.receipt->>'tree'
-    JOIN ac_integration_intents t ON t.artifact_id=a.id AND t.target_ref=x.target_ref
-    WHERE i.id=$1 AND i.context_id=$2 AND x.project_id=$3 AND s.state IN ('uncertain','running') AND s.manager_epoch<=$4`,
+    JOIN ac_artifacts a ON a.intent_id=i.id AND (
+     (a.commit_id=o.receipt->>'commit' AND a.tree_id=o.receipt->>'tree')
+     OR EXISTS(SELECT 1 FROM ac_artifact_rebases r WHERE r.artifact_id=a.id AND r.intent_id=i.id AND r.target_ref=x.target_ref)
+    )
+    LEFT JOIN ac_artifact_rebases r ON r.artifact_id=a.id
+    LEFT JOIN ac_integration_intents t ON t.artifact_id=a.id AND t.target_ref=x.target_ref
+    WHERE i.id=$1 AND i.context_id=$2 AND x.project_id=$3 AND s.state IN ('uncertain','running') AND s.manager_epoch<=$4
+    ORDER BY COALESCE(r.attempt,0) DESC, (t.state='uncertain') DESC, (t.state='integrated') DESC LIMIT 1`,
     [intent.id,authority.contextId,this.projectId,authority.epoch])).rows[0];
-   if(!bound)return null;
+   if(!bound||!bound.integration_id||bound.has_live_grant||bound.has_live_stage)return null;
    await this.ledger.authorize(c,bound.principal_id,authority.contextId);
    if(bound.digest!==digest({qualityRevision:bound.quality_revision,targetRef:bound.target_ref}))throw new Refusal('EXECUTION_CONTRACT_MISMATCH');
    const allowed=this.options.allowedTargets??(this.options.targetRef?[this.options.targetRef]:[]);
    if(!allowed.includes(bound.target_ref))throw new Refusal('INTEGRATION_TARGET_FORBIDDEN',403);
-   return bound;
+   return {...bound,integration_id:bound.integration_id};
   });
   if(!saved)return;
   const receipt=await new Integrator(this.ledger,this.options.quality,this.options.git,this.projectId,saved.target_ref)

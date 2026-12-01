@@ -169,7 +169,7 @@ export function classifyExamOutcome(input: {exitCode: number | null; stdout: str
   const runId = /^AC_EXAM_RUN=([0-9a-f-]{36})$/mu.exec(input.stderr)?.[1] ?? UUID.exec(input.stdout)?.[0] ?? null;
   const progress = input.progress ?? null;
   const recheck: Record<string, number> = {};
-  for (const match of input.stdout.matchAll(/^ACH-\d{3} (fechado|reaberto|pendente|confirmado|descartado)\b/gmu)) {
+  for (const match of input.stdout.matchAll(/^ACH-\d{3,4} (fechado|reaberto|pendente|confirmado|descartado)\b/gmu)) {
     recheck[match[1]!] = (recheck[match[1]!] ?? 0) + 1;
   }
   if (input.exitCode === 0) {
@@ -304,11 +304,22 @@ export async function runningRoundSteps(pool: pg.Pool): Promise<string[]> {
   return (await pool.query(`SELECT s.module, r.project_id FROM ac_verification_round_steps s JOIN ac_verification_rounds r ON r.id=s.round_id
     WHERE s.status='running' AND s.kind<>'correcao' ORDER BY s.launched_at`)).rows.map(row => `${row.module} em ${row.project_id}`);
 }
-/** Resumes the rounds a promotion paused, only those still paused for it. */
-export async function resumeRoundsAfterPromotion(pool: pg.Pool, ids: readonly string[]): Promise<void> {
-  if (!ids.length) return;
-  await pool.query(`UPDATE ac_verification_rounds SET status='active',pause_reason=NULL,updated_at=clock_timestamp()
-    WHERE id = ANY($1::uuid[]) AND status='paused' AND pause_reason='PROMOCAO'`, [ids]);
+/** Resumes rounds paused for a promotion, skipping projects whose active context is paused by the owner.
+ * With `includeAllPromotionPaused`, also recovers rounds left in `PROMOCAO` by an earlier failed promotion. */
+export async function resumeRoundsAfterPromotion(pool: pg.Pool, ids: readonly string[], options: {includeAllPromotionPaused?: boolean} = {}): Promise<{resumed: string[]; keptPaused: string[]}> {
+  if (!options.includeAllPromotionPaused && !ids.length) return {resumed: [], keptPaused: []};
+  const where = options.includeAllPromotionPaused
+    ? `r.status='paused' AND r.pause_reason='PROMOCAO'`
+    : `r.id = ANY($1::uuid[]) AND r.status='paused' AND r.pause_reason='PROMOCAO'`;
+  const params = options.includeAllPromotionPaused ? [] : [ids];
+  const resumed = (await pool.query(`UPDATE ac_verification_rounds r SET status='active',pause_reason=NULL,updated_at=clock_timestamp()
+    WHERE ${where}
+      AND NOT EXISTS (SELECT 1 FROM ac_contexts c WHERE c.project_id=r.project_id AND NOT c.archived AND c.paused)
+    RETURNING r.id`, params)).rows.map(row => String(row.id));
+  const keptPaused = (await pool.query(`SELECT r.id FROM ac_verification_rounds r
+    WHERE ${where}
+      AND EXISTS (SELECT 1 FROM ac_contexts c WHERE c.project_id=r.project_id AND NOT c.archived AND c.paused)`, params)).rows.map(row => String(row.id));
+  return {resumed, keptPaused};
 }
 
 /** Module name in the round for a CLI module (`verify` is module 1). */
@@ -513,6 +524,22 @@ export class VerificationRoundDriver {
     return roundOf((await this.deps.pool.query('SELECT * FROM ac_verification_rounds WHERE id=$1', [id])).rows[0]);
   }
 
+  /** Earliest future quota reset when EVERY enabled non-Gemini exam account of the project is currently exhausted;
+   * null when at least one account is available or no exam accounts are registered in the DB. */
+  private async projectAllExamAccountsExhaustedUntil(projectId: string, now: Date, db: pg.Pool | pg.PoolClient = this.deps.pool): Promise<Date | null> {
+    const row = (await db.query<{total: number; available: number; earliest: Date | string | null}>(`
+      SELECT count(*)::int AS total,
+        count(*) FILTER (WHERE a.exhausted_until IS NULL OR a.exhausted_until <= $2)::int AS available,
+        min(a.exhausted_until) AS earliest
+      FROM ac_accounts a
+      JOIN ac_account_access x ON x.account_id = a.id
+      WHERE x.project_id = $1 AND a.enabled AND a.provider <> 'gemini'
+    `, [projectId, now.toISOString()])).rows[0];
+    if (!row || row.total === 0 || row.available > 0 || !row.earliest) return null;
+    const until = new Date(row.earliest);
+    return Number.isFinite(until.getTime()) && until > now ? until : null;
+  }
+
   private async reapStopped() {
     const rows = (await this.deps.pool.query(`SELECT s.*, r.project_id FROM ac_verification_round_steps s JOIN ac_verification_rounds r ON r.id=s.round_id
       WHERE s.status='running' AND r.status IN ('done','incomplete','stopped')`)).rows;
@@ -570,12 +597,22 @@ export class VerificationRoundDriver {
     if (EXAM_PHASES.has(phase)) {
       if (steps.every(step => TERMINAL.has(step.status))) { await this.complete(round, phase, steps); return; }
       const now = this.now();
+      const allAccountsExhaustedUntil = await this.projectAllExamAccountsExhaustedUntil(round.projectId, now);
       // An account out of quota holds only its own modules; the other account goes on.
       const blocked = new Set(steps.filter(step => step.status === 'pending' && step.notBefore && step.notBefore > now
-        && step.outcome === 'PROVIDER_USAGE_LIMIT').map(step => step.seatAccount ?? titularAccount(step.module, this.deps.settings)));
-      for (const step of steps.filter(item => item.status === 'pending' && (!item.notBefore || item.notBefore <= now))) {
+        && step.outcome === 'PROVIDER_USAGE_LIMIT' && !(step.detail.quotaWaitAllExhausted === true && !allAccountsExhaustedUntil))
+        .map(step => step.seatAccount ?? titularAccount(step.module, this.deps.settings)));
+      for (const step of steps.filter(item => item.status === 'pending'
+        && (!item.notBefore || item.notBefore <= now || (item.detail.quotaWaitAllExhausted === true && !allAccountsExhaustedUntil)))) {
         const account = titularAccount(step.module, this.deps.settings);
         if (blocked.has(account)) continue;
+        if (allAccountsExhaustedUntil && allAccountsExhaustedUntil > now) {
+          await this.deps.pool.query(`UPDATE ac_verification_round_steps SET outcome=COALESCE(outcome,'PROVIDER_USAGE_LIMIT'),
+            not_before=$4,detail=detail || '{"quotaWaitAllExhausted":true}'::jsonb WHERE round_id=$1 AND phase=$2 AND module=$3 AND status='pending'`,
+            [step.roundId, step.phase, step.module, allAccountsExhaustedUntil]);
+          blocked.add(account);
+          continue;
+        }
         await this.tryLaunch(round, step, account);
       }
       return;
@@ -597,7 +634,7 @@ export class VerificationRoundDriver {
       // `launches` names the launch's folder and unit: never reused, so an old result file is never read for a new launch.
       const updated = await c.query(`UPDATE ac_verification_round_steps SET status='running',attempts=attempts+1,seat_account=$4,unit=NULL,pid=NULL,
         outcome=NULL,not_before=NULL,launched_at=clock_timestamp(),finished_at=NULL,
-        detail=detail || jsonb_build_object('launches',COALESCE((detail->>'launches')::int,0)+1) WHERE round_id=$1 AND phase=$2 AND module=$3 AND status='pending'`,
+        detail=(detail - 'quotaWaitAllExhausted') || jsonb_build_object('launches',COALESCE((detail->>'launches')::int,0)+1) WHERE round_id=$1 AND phase=$2 AND module=$3 AND status='pending'`,
       [step.roundId, step.phase, step.module, account]);
       return updated.rowCount === 1;
     });
@@ -649,8 +686,13 @@ export class VerificationRoundDriver {
       const lastRun = {lastRunId: outcome.runId};
       if (outcome.kind === 'quota') {
         // Not the module's fault: the launch does not count and only this account's modules wait.
-        const until = new Date(now.getTime() + RETRY_MS);
-        await c.query(back, [...where, outcome.code, until, JSON.stringify(lastRun)]);
+        // When every usable exam account already has a known future reset, wait until the earliest reset instead of
+        // spawning Docker/CLI every 15 minutes; if an owner releases an account early, step() wakes immediately.
+        const exhaustedUntil = await this.projectAllExamAccountsExhaustedUntil(round.projectId, now, c);
+        const minRetry = new Date(now.getTime() + RETRY_MS);
+        const waitAll = Boolean(exhaustedUntil && exhaustedUntil > minRetry);
+        const until = waitAll ? exhaustedUntil! : minRetry;
+        await c.query(back, [...where, outcome.code, until, JSON.stringify({...lastRun, quotaWaitAllExhausted: waitAll})]);
         if (open && !notified[`cota-${account}`]) {
           await c.query(`UPDATE ac_verification_rounds SET summary=jsonb_set(summary,'{notified}',COALESCE(summary->'notified','{}'::jsonb) || jsonb_build_object($2::text,$3::text)) WHERE id=$1`,
             [roundId, `cota-${account}`, until.toISOString()]);

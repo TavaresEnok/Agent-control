@@ -48,10 +48,10 @@ export type PromotionRounds={
  pause:()=>Promise<string[]>;
  /** Round steps whose module child still runs. */
  running:()=>Promise<string[]>;
- /** Removes the marker; with `resume`, resumes the rounds the promotion paused. */
- release:(ids:readonly string[],resume:boolean)=>Promise<void>;
+ /** Removes the marker; with `resume`, resumes the rounds the promotion paused (and, when `promoted`, any earlier PROMOCAO-paused rounds whose project is not human-paused). */
+ release:(ids:readonly string[],resume:boolean,promoted?:boolean)=>Promise<void>;
 };
-function defaultRounds(config:Pick<import('./installation.ts').Installation,'databaseUrl'|'dataDirectory'|'installationAuthority'>):PromotionRounds{
+function defaultRounds(config:Pick<import('./installation.ts').Installation,'databaseUrl'|'dataDirectory'|'installationAuthority'>,log:(line:string)=>void):PromotionRounds{
  const withPool=async<T>(body:(pool:import('pg').Pool)=>Promise<T>)=>{
   const {Ledger}=await import('./ledger.ts');
   const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);
@@ -65,8 +65,11 @@ function defaultRounds(config:Pick<import('./installation.ts').Installation,'dat
    return withPool(async pool=>(await import('./verification-round.ts')).pauseRoundsForPromotion(pool));
   },
   running:()=>withPool(async pool=>(await import('./verification-round.ts')).runningRoundSteps(pool)),
-  async release(ids,resume){
-   if(resume)await withPool(async pool=>(await import('./verification-round.ts')).resumeRoundsAfterPromotion(pool,ids));
+  async release(ids,resume,promoted=false){
+   if(resume){
+    const outcome=await withPool(async pool=>(await import('./verification-round.ts')).resumeRoundsAfterPromotion(pool,ids,{includeAllPromotionPaused:promoted}));
+    if(outcome.keptPaused.length)log(`Rodadas em PROMOCAO mantidas pausadas porque o projeto está pausado pelo titular: ${outcome.keptPaused.join(', ')}.`);
+   }
    const {rm}=await import('node:fs/promises');
    await rm(await marker(),{force:true});
   },
@@ -275,7 +278,7 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
   if(head!==promoted||dirty)throw new Error(`O checkout vivo (${head.slice(0,8)}${dirty?' com alterações':''}) difere do commit promovido (${promoted.slice(0,8)}). Sem --para a atualização só reaplica o código promovido: promova com npm run personal:update -- ${file} --para <commit>, ou volte o checkout ao commit promovido.`);
  }
  const promotion=ref===undefined?undefined:await planPromotion(checkout,ref,file,git,promoted,acceptHead,timers,since);
- const rounds=deps.rounds??defaultRounds(config);
+ const rounds=deps.rounds??defaultRounds(config,log);
  let pausedRounds:string[]=[],roundsHeld=false;
  const roundsNote=()=>pausedRounds.length?` As rodadas de verificação (${pausedRounds.length}) ficaram pausadas (PROMOCAO): retome cada uma com npm run personal:rodada -- ${file} <projeto> retomar quando o gateway rodar o código certo.`:'';
  if(promotion){
@@ -289,7 +292,7 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
     const busy=await rounds.running().catch(()=>[] as string[]);
     if(!busy.length)break;
     if(now()-start>=SCHEDULED_DRAIN_MS){
-     await rounds.release(pausedRounds,true).catch(()=>{/* the message says how */});
+     await rounds.release(pausedRounds,true,false).catch(()=>{/* the message says how */});
      throw new Error(`Há etapa de rodada de verificação em andamento depois de ${SCHEDULED_DRAIN_MS/60_000} min (${busy.join('; ')}). Nada foi movido e as rodadas foram retomadas. Promova depois que ela terminar (npm run personal:rodada -- ${file} <projeto> status).`);
     }
     if(now()-said>=60_000){said=now();log(`Esperando a etapa da rodada de verificação terminar: ${busy.join('; ')} (${Math.floor((now()-start)/60_000)} de ${SCHEDULED_DRAIN_MS/60_000} min).`);}
@@ -299,18 +302,18 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
   // The old gateway keeps serving until its restart; an exam running across the switch would mix code and schema.
   const exams=await (deps.examsRunning??defaultExamsRunning)(file).catch(()=>[] as string[]);
   if(exams.length){
-   if(roundsHeld)await rounds.release(pausedRounds,true).catch(()=>{/* best effort; the rounds resume by hand otherwise */});
+   if(roundsHeld)await rounds.release(pausedRounds,true,false).catch(()=>{/* best effort; the rounds resume by hand otherwise */});
    throw new Error(`Há exame em andamento (${exams.join('; ')}). Nada foi movido. Espere com npm run personal:status -- ${file} --esperar e promova depois.`);
   }
   for(const note of promotion.notes)log(`Atenção: ${note}.`);
  }
  try{
   const done=await promote();
-  if(roundsHeld)await rounds.release(pausedRounds,true).catch(()=>{log(`O gateway foi promovido, mas as rodadas de verificação não foram retomadas: rode npm run personal:rodada -- ${file} <projeto> retomar.`);});
+  if(roundsHeld)await rounds.release(pausedRounds,true,true).catch(()=>{log(`O gateway foi promovido, mas as rodadas de verificação não foram retomadas: rode npm run personal:rodada -- ${file} <projeto> retomar.`);});
   return done;
  }catch(error){
   // A failed promotion leaves the rounds paused (the marker goes, so a resumed round can run again on the right code).
-  if(roundsHeld)await rounds.release(pausedRounds,false).catch(()=>{/* the marker stays: personal:rodada retomar and removing it by hand */});
+  if(roundsHeld)await rounds.release(pausedRounds,false,false).catch(()=>{/* the marker stays: personal:rodada retomar and removing it by hand */});
   const message=error instanceof Error?error.message:'A atualização falhou.';
   throw new Error(message+roundsNote());
  }

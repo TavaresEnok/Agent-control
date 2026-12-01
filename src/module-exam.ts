@@ -765,12 +765,15 @@ export async function examineFunctionalModule(input: ModuleExamInput): Promise<M
     } finally {
       await Promise.all(journalWrites);
     }
-    // Examiner findings join in file order, whatever order the calls ended in.
-    collect: for (const p of prepared) {
-      for (const candidate of p.found ?? []) {
-        if (findings.length >= 999) { notes.add('Limite de 999 achados. Candidatos adicionais do examinador foram omitidos.'); break collect; }
-        findings.push(candidate);
-      }
+    // Examiner findings join in file order (whatever order the calls ended in); only when total findings
+    // exceed the 9999 report ceiling are examiner findings prioritized by severity before truncation.
+    const examinerCandidates = prepared.flatMap(p => p.found ?? []);
+    const orderedCandidates = findings.length + examinerCandidates.length > 9999
+      ? [...examinerCandidates].sort((a, b) => severityRank[a.severity] - severityRank[b.severity])
+      : examinerCandidates;
+    for (const candidate of orderedCandidates) {
+      if (findings.length >= 9999) { notes.add('Limite de 9999 achados. Candidatos adicionais do examinador foram omitidos.'); break; }
+      findings.push(candidate);
     }
     if (excludedRoutes) notes.add(`Rotas fora dos limites de envio ao examinador: ${excludedRoutes}.`);
     // Julgado em parte: o modelo viu só o começo do arquivo (EXAM_CODE_LIMIT). Os nomes ficam no relatório, para ninguém ler como exame inteiro.

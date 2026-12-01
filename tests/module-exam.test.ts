@@ -881,3 +881,39 @@ test('diário do módulo: arquivo julgado no mesmo commit e com o mesmo código 
     assert.deepEqual((await run('export const b = 3;\n', answer('media'))).asked.sort(), ['src/a.ts', 'src/b.ts']);
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
+
+test('readModuleReviewVerdict aceita observation nulo em provavel e exame retém achados do examinador acima de 999 coletores', async () => {
+  const binding = 'a'.repeat(64);
+  const withNull = readModuleReviewVerdict({kind: 'confirmacao', binding, status: 'provavel', decision: 'insuficiente', reason: 'Sem critério.', proof: 'const x = 1;', observation: null});
+  assert.ok(withNull && withNull.status === 'provavel' && withNull.observation === undefined);
+  const withNullCriterion = readModuleReviewVerdict({kind: 'confirmacao', binding, status: 'provavel', decision: 'insuficiente', reason: 'Sem critério.', proof: 'const x = 1;', observation: {criterion: null}});
+  assert.ok(withNullCriterion && withNullCriterion.status === 'provavel' && withNullCriterion.observation === undefined);
+  assert.equal(readModuleReviewVerdict({kind: 'confirmacao', binding, status: 'confirmado', decision: 'sustenta', reason: 'Sem critério.', proof: 'const x = 1;', observation: {criterion: null}}), undefined);
+
+  const examiner = seat('a'), reviewer = seat('b');
+  const collector999 = Array.from({length: 999}, (_, i) => ({
+    tool: 'qa-auditoria-estatica-testes', rule: 'QA-OPACO', severity: 'baixa' as const,
+    file: 'a.ts', line: 1, title: `Coletor ${i + 1}`, evidence: `ev-${i + 1}`, message: `msg-${i + 1}`,
+  }));
+  const result = await examineFunctionalModule({
+    module: 'qa', intentId: randomUUID(), findings: collector999, reviewTriage: true, scope: false, mapEnabled: false,
+    map: {files: [{file: 'a.ts', code: 'export const x = 1;\n', reason: null}], routes: []},
+    reserve: async purpose => purpose === 'examiner' ? examiner : reviewer, release: async () => {},
+    worker: {async run(call) {
+      const task = JSON.parse(call.task);
+      if (task.checklist) {
+        return JSON.stringify({kind: 'exame', binding: task.binding, filesRead: ['a.ts'], checklist: ['qa'], routesReviewed: [],
+          findings: [{line: 1, snippet: 'export const x = 1;', hypothesis: 'Sem teste unitário?', title: 'Achado do examinador', severity: 'media'}]});
+      }
+      if (task.items) {
+        return JSON.stringify({kind: 'confirmacao-lote', results: task.items.map((item: {binding: string; code: string}) => ({
+          kind: 'confirmacao', binding: item.binding, status: 'provavel', decision: 'insuficiente', reason: 'Critério nulo.', proof: item.code, observation: null,
+        }))});
+      }
+      return JSON.stringify({kind: 'confirmacao', binding: task.binding, status: 'provavel', decision: 'insuficiente', reason: 'Critério nulo.', proof: task.code, observation: null});
+    }},
+  });
+  assert.equal(result.findings.length, 1000, 'achado do examinador entra como ACH-1000 sem ser cortado em 999');
+  assert.equal(result.findings[999]?.source, 'examinador');
+  assert.equal(result.findings[999]?.failure, null, 'observation: null não causa MODULE_CONFIRMATION_INVALID');
+});

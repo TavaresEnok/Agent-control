@@ -128,13 +128,14 @@ export type PersonalProjectRuntime={engineering:EngineeringOptions;implementatio
 export async function composePersonalExecutionSupervisors(
  config:Installation,
  ledger:Ledger,
- accountRows?:readonly {id:string;provider:string}[],
+ accountRows?:readonly {id:string;provider:string;enabled?:boolean}[],
 ):Promise<NativeExecutionSupervisor[]>{
  const boot=config.nativeBootstrap;
  if(!boot||boot.state!=='active')return [];
  const {readPrivateFile}=await import('./installation.ts');
  const executionPem=(await readPrivateFile(boot.execution.signingKeyFile)).toString('utf8');
- const rows=accountRows??(await ledger.pool.query<{id:string;provider:string}>('SELECT id,provider FROM ac_accounts WHERE id = ANY($1::uuid[])',[boot.accounts.map(account=>account.accountId)])).rows;
+ const rows=accountRows??(await ledger.pool.query<{id:string;provider:string;enabled:boolean}>('SELECT id,provider,enabled FROM ac_accounts WHERE id = ANY($1::uuid[])',[boot.accounts.map(account=>account.accountId)])).rows;
+ const enabledIds=new Set(rows.filter(row=>row.enabled!==false).map(row=>row.id));
  const subjects=(provider:string)=>boot.accounts.filter(account=>rows.some(row=>row.id===account.accountId&&row.provider===provider)).map(account=>({accountId:account.accountId,subjectDigest:account.subjectDigest}));
  const protectedRepositories=[config.project.repo,...config.projects.map(project=>project.repo)];
  const disabledMeasurementProjects=[config.project,...config.projects].filter(project=>project.economy?.measurement===false).map(project=>project.id);
@@ -144,8 +145,8 @@ export async function composePersonalExecutionSupervisors(
  for(const provider of ['codex','claude','grok','gemini'] as const){
   const accountSubjects=subjects(provider);
   if(!accountSubjects.length)continue;
-  // The pinned agy copy is hashed once here, not on every run; a copy that changed is removed and its account refuses to run.
-  if(provider==='gemini')for(const account of accountSubjects)
+  // The pinned agy copy is hashed once here for enabled accounts; disabled accounts keep their supervisor only for historical reconciliation.
+  if(provider==='gemini')for(const account of accountSubjects)if(enabledIds.has(account.accountId))
    await verifyGeminiPinnedCopy(config.dataDirectory,account.accountId).catch(()=>{console.error('GEMINI_CLI_CHANGED '+account.accountId+': rode npm run gateway -- gemini-repin <instalação> '+account.accountId);});
   executions.push(new PersonalExecutionSupervisor(ledger,{id:boot.execution.id+'-'+provider,workerImage:boot.execution.workerImage,toolsImage:boot.execution.toolsImage,
    hostRoot:boot.execution.hostRoot,accountRoot:boot.execution.accountRoot,protectedRepositories,signingKeyPem:executionPem,dataDirectory:config.dataDirectory,simple:simpleIsolation(config),

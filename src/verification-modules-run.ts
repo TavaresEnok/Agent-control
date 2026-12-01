@@ -419,7 +419,7 @@ export async function runVerificationModule(input: VerificationModuleRunInput): 
     const exam = await input.examinar?.({intentId, snapshot, module: input.module,
       findings: structuredClone(collectorData.findings), collector: structuredClone(collector), signal: input.signal});
     if (input.signal?.aborted) throw new Refusal('EXAM_INTERRUPTED');
-    if (exam && (exam.findings.length < collectorData.findings.length || exam.findings.length > 999)) {
+    if (exam && (exam.findings.length < collectorData.findings.length || exam.findings.length > 9999)) {
       throw new Refusal('MODULE_EXAM_FINDINGS_INVALID', 400);
     }
     // Rebuild the source inventory from the host snapshot for graph proofs.

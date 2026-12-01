@@ -657,7 +657,7 @@ async function loadModuleReports(
       const rawText = await readTextInside(path, join(path, 'bruto', 'achados-brutos.json'), 'VERIFY_REPORT_INVALID');
       const raw = validateModuleCollectorObject(JSON.parse(rawText), parsed.data.module);
       const findingsText = await readTextInside(path, join(path, 'achados.json'), 'VERIFY_REPORT_INVALID');
-      const findings = z.object({achados: z.array(Achado).max(999)}).parse(JSON.parse(findingsText));
+      const findings = z.object({achados: z.array(Achado).max(9999)}).parse(JSON.parse(findingsText));
       const required = ['README.md', 'mapa.md', 'cobertura.md', ...requiredModuleArtifacts(raw.coverage),
         ...findings.achados.map(item => join('achados', item.id + '.md'))];
       for (const file of required) {

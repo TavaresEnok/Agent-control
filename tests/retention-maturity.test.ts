@@ -392,6 +392,26 @@ test('old temporaries leave with their clean checkout (tracked .sql included); o
  }finally{await rm(root,{recursive:true,force:true});}
 });
 
+test('simpleTempRetention ignores a temporary file that vanishes between readdir and unlink (TOCTOU ENOENT)',async()=>{
+ const root=await base();
+ try{
+  const repo=join(root,'repo'),tmp=join(root,'tmp');mkdirSync(repo);mkdirSync(tmp,{mode:0o700});
+  git(repo,'init','-q','-b','main');writeFileSync(join(repo,'a.txt'),'a\n');git(repo,'add','.');git(repo,'commit','-qm','first');
+  const vanished=join(tmp,'ac-r4-vanished');writeFileSync(vanished,'x');
+  const stays=join(tmp,'ac-r4-kept');writeFileSync(stays,'y');
+  const oldTime=new Date(Date.now()-3*DAY);
+  await utimes(vanished,oldTime,oldTime);await utimes(stays,oldTime,oldTime);
+  const config={dataDirectory:join(root,'data'),project:{id:randomUUID(),repo,owner:'o',label:'p'},projects:[]};
+  const deps={tmpRoot:tmp,mountInfo:rootOnly,containerMounts:async()=>[],processInside:async(path:string)=>{
+   if(path===vanished)await rm(vanished,{force:true});
+   return false;
+  }};
+  const lines=await simpleTempRetention(config,true,deps);
+  assert.deepEqual(lines,['Temporário removido ac-r4-kept']);
+  assert.equal(existsSync(stays),false);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
 // ---- Development worktrees of the product ------------------------------------------------------------------------
 
 test('product worktrees: integrated, clean and idle leave with their branch; unmerged tip, orphan commit, tracked change, stray file, busy or recent stay; prune only drops entries without a directory',async()=>{

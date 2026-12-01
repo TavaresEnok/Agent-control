@@ -27,12 +27,19 @@ export function personalPanelLocalId(clientId: string) {
   return 'panel-' + clientId;
 }
 
+const PANEL_SENDS_MAX = 10_000;
+
 /** Records the first send for a clientId. A second call is the same entry and must not send again. */
 export function claimPersonalSend(seen: Map<string, string>, projectId: string, clientId: string): {id: string; fresh: boolean} {
   const key = projectId + '\0' + clientId;
   const id = personalPanelLocalId(clientId);
   const previous = seen.get(key);
   if (previous) return {id: previous, fresh: false};
+  while (seen.size >= PANEL_SENDS_MAX) {
+    const oldest = seen.keys().next().value;
+    if (oldest === undefined) break;
+    seen.delete(oldest);
+  }
   seen.set(key, id);
   return {id, fresh: true};
 }

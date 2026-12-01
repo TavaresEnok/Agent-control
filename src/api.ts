@@ -296,7 +296,7 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
   app.post('/api/v1/ac/personal/accounts',async c=>{
     if(!personalAccounts)throw new Refusal('PERSONAL_ACTIVATION_REQUIRED',403);
     await requireInstallationOwner(c.get('principal'));
-    const input=z.object({provider:z.enum(['codex','claude','grok']),label:z.string().min(1).max(100)}).strict().parse(await c.req.json());
+    const input=z.object({provider:z.enum(['codex','claude','gemini']),label:z.string().min(1).max(100)}).strict().parse(await c.req.json());
     c.header('Cache-Control','no-store');
     return c.json(await personalAccounts.add(c.get('principal'),input));
   });
@@ -390,7 +390,7 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
     await requireInstallationOwner(c.get('principal'));
     const listed=await listPersonalCombos(personalPanel.dataDirectory);
-    const current=await projectComboName(ledger.pool,personalPanel.projectId);
+    const current=await projectComboName(ledger.pool,runtime.projectId);
     c.header('Cache-Control','no-store');
     const views=listed.combos.map(combo=>({name:combo.name,view:panelComboView(combo)}));
     return c.json({combos:views.flatMap(item=>item.view?[item.view]:[]),current,unsupported:views.filter(item=>!item.view).map(item=>item.name)});
@@ -411,7 +411,7 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
     const input=z.object({name:z.string().trim().min(1).max(80)}).strict().parse(await c.req.json());
     c.header('Cache-Control','no-store');
     let applied;
-    try{applied=await applyPersonalCombo(ledger,personalPanel.owner??c.get('principal'),personalPanel.projectId,input.name,personalPanel.dataDirectory,personalPanel.accountSettings);}
+    try{applied=await applyPersonalCombo(ledger,personalPanel.owner??c.get('principal'),runtime.projectId,input.name,personalPanel.dataDirectory,personalPanel.accountSettings);}
     catch(error){
      // The refusal names the account to fix and says it in Portuguese; the panel shows `message`.
      if(!(error instanceof Refusal))throw error;
@@ -425,12 +425,12 @@ export function createApi(ledger: Ledger, runtime: CezarRuntime, authenticate: A
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
     await requireInstallationOwner(c.get('principal'));
     c.header('Cache-Control','no-store');
-    return c.json({accounts:await personalAccountStatus(ledger.pool,personalPanel.projectId,personalPanel.dataDirectory,personalPanel.installationPath)});
+    return c.json({accounts:await personalAccountStatus(ledger.pool,runtime.projectId,personalPanel.dataDirectory,personalPanel.installationPath)});
   });
   app.post('/api/v1/ac/personal/accounts/:accountId/release',async c=>{
     if(!personalPanel)return c.json({error:'NOT_FOUND'},404);
     await requireInstallationOwner(c.get('principal'));
-    await releasePersonalAccount(ledger.pool,personalPanel.projectId,Id.parse(c.req.param('accountId')));
+    await releasePersonalAccount(ledger.pool,runtime.projectId,Id.parse(c.req.param('accountId')));
     c.header('Cache-Control','no-store');
     return c.json({released:true});
   });

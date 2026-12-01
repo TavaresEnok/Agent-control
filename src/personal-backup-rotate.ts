@@ -7,7 +7,7 @@ import {releaseRegisteredDirectory} from './native-work-retention.ts';
 import {Refusal} from './contracts.ts';
 import {loadInstallation} from './installation.ts';
 import {assertPersonalBackupDestination,canonicalPath,runPersonalBackup,runPersonalRestoreCheck,type PersonalBackupOptions,type PersonalRestoreOptions} from './personal-backup.ts';
-import {defaultBackupRetention,explicitBackupRetention,personalBackupRoot,personalDefaultBackupDirectory} from './personal-backup-paths.ts';
+import {defaultBackupRetention,defaultDailyBackupRetention,explicitBackupRetention,explicitDailyBackupRetention,personalBackupRoot,personalDefaultBackupDirectory} from './personal-backup-paths.ts';
 import {deliverPersonalPush} from './personal-push.ts';
 import {personalSshPaths,shellSingleQuote,sshOptionArgs} from './personal-ssh.ts';
 
@@ -196,12 +196,34 @@ async function finishPending(root:string,marker:string,projectId:string,dataDire
  return !!entry;
 }
 
+/** Selects which sorted `YYYYMMDD-HHMMSS` backups survive rotation:
+ * - always the `keepRecent` newest backups;
+ * - one baseline per distinct calendar day for the `keepDays` most recent days (the earliest backup of the newest day
+ *   so same-day promotions never evict the morning daily backup, and the latest backup of each prior day). */
+export function selectBackupsToKeep(sortedNames:readonly string[],keepRecent:number,keepDays:number):Set<string>{
+ const kept=new Set<string>(keepRecent>0?sortedNames.slice(-keepRecent):[]);
+ if(keepDays<=0||!sortedNames.length)return kept;
+ const byDay=new Map<string,string[]>();
+ for(const name of sortedNames){
+  const day=name.slice(0,8);
+  const bucket=byDay.get(day);
+  if(bucket)bucket.push(name);else byDay.set(day,[name]);
+ }
+ const days=[...byDay.keys()].slice(-keepDays);
+ const newestDay=days.at(-1);
+ for(const day of days){
+  const bucket=byDay.get(day)!;
+  kept.add(day===newestDay?bucket[0]!:bucket.at(-1)!);
+ }
+ return kept;
+}
+
 /**
- * Keep the new backup plus the newest recognized ones of this installation, `keep` in all.
+ * Keep the newest recognized backups of this installation (`keep` recent plus up to `keepDays` daily baselines).
  * A condemned folder is renamed first, so a half-deleted copy never looks like a backup.
  * Folders that are not recognized, symlinks and other files stay untouched.
  */
-async function pruneBackups(parent:string,keep:number,newName:string,projectId:string,dataDirectory:string,options:PersonalRestoreOptions):Promise<PruneResult>{
+async function pruneBackups(parent:string,keep:number,keepDays:number,newName:string,projectId:string,dataDirectory:string,options:PersonalRestoreOptions):Promise<PruneResult>{
  const root=await realpath(parent);
  let failed=0;
  const names:string[]=[];
@@ -211,7 +233,7 @@ async function pruneBackups(parent:string,keep:number,newName:string,projectId:s
  }
  names.sort();
  if(!names.includes(newName))return {kept:names.length,removed:0,failed:failed+1};
- const keepSet=new Set(names.slice(-keep));
+ const keepSet=selectBackupsToKeep(names,keep,keepDays);
  let removed=0;
  for(const marker of await readdir(root)){
   if(!pendingName.test(marker))continue;
@@ -364,16 +386,17 @@ export async function runPersonalBackupRotate(argv:string[],options:PersonalBack
  const parent=await assertPersonalBackupDestination(config,requested);
  const isDefault=parent===await canonicalPath(defaultDirectory);
  const keep=isDefault?defaultBackupRetention:explicitBackupRetention;
+ const keepDays=isDefault?defaultDailyBackupRetention:explicitDailyBackupRetention;
  await mkdir(parent,{recursive:true,mode:0o700});
  await chmod(parent,0o700);
  const release=await acquireLock(parent);
  try{
-  return await rotateLocked({installationFile,config,parent,isDefault,keep,options});
+  return await rotateLocked({installationFile,config,parent,isDefault,keep,keepDays,options});
  }finally{await release();}
 }
 
-async function rotateLocked(input:{installationFile:string;config:Awaited<ReturnType<typeof loadInstallation>>;parent:string;isDefault:boolean;keep:number;options:PersonalBackupRotateOptions}){
- const {installationFile,config,parent,isDefault,keep,options}=input;
+async function rotateLocked(input:{installationFile:string;config:Awaited<ReturnType<typeof loadInstallation>>;parent:string;isDefault:boolean;keep:number;keepDays:number;options:PersonalBackupRotateOptions}){
+ const {installationFile,config,parent,isDefault,keep,keepDays,options}=input;
  const at=options.now??new Date();
  const stamp=personalBackupRotateStamp(at);
  const dated=join(parent,stamp);
@@ -389,7 +412,7 @@ async function rotateLocked(input:{installationFile:string;config:Awaited<Return
  const copied=lines[0]?.startsWith('Backup em ')?lines[0].slice('Backup em '.length):'';
  const notify=options.notify??defaultNotify;
  const rsync=options.rsync??defaultRsync;
- const retention=`Retenção: ${keep} mais recentes${isDefault?' (destino padrão)':''}.`;
+ const retention=`Retenção: ${keep} mais recentes e ${keepDays} diários${isDefault?' (destino padrão)':''}.`;
  try{
   const datedReal=await realpath(dated);
   const copiedReal=copied?await realpath(copied):'';
@@ -421,7 +444,7 @@ async function rotateLocked(input:{installationFile:string;config:Awaited<Return
   catch{return failOffsite(lines,config.dataDirectory,notify,at);}
   lines.push('Cópia externa feita.');
  }
- const result=await pruneBackups(parent,keep,stamp,config.project.id,config.dataDirectory,options);
+ const result=await pruneBackups(parent,keep,keepDays,stamp,config.project.id,config.dataDirectory,options);
  if(isDefault){
   const loose=await pruneLooseBackups(parent,config.storage.backups.looseDays,config.storage.backups.keepLoose,at,config.project.id,config.dataDirectory).catch(()=>({removed:0,failed:1}));
   result.removed+=loose.removed;

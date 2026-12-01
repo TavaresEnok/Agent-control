@@ -189,7 +189,7 @@ export function parsePersonalModuleArgs(
       throw new Refusal('VERIFY_USAGE', 400);
     }
     const recheck = rest[0] === '--reverificar';
-    if (achadoIds.some(id => recheck ? !/^ACH-\d{3}$/.test(id) : id.startsWith('--'))) {
+    if (achadoIds.some(id => recheck ? !/^ACH-\d{3,4}$/.test(id) : id.startsWith('--'))) {
       throw new Refusal('VERIFY_USAGE', 400);
     }
     return {kind: recheck ? 'recheck' : 'remediate', module, installationPath, projectToken, runId, achadoIds};

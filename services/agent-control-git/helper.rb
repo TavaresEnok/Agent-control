@@ -2,6 +2,8 @@
 # Trusted helper only. Existing AcSafeGit and AcArtifactIdentity remain unchanged.
 require 'json'
 require 'digest'
+require 'tmpdir'
+require 'fileutils'
 require_relative 'ac_safe_git'
 require_relative 'ac_artifact_identity'
 
@@ -46,10 +48,11 @@ begin
     when 'observe' then %w[action base candidate repo targetRef]
     when 'snapshot' then %w[action base candidate destination repo]
     when 'cas' then %w[action base candidate operationId repo targetRef]
+    when 'rebase' then %w[action base candidate repo targetRef writePaths]
     else raise 'INVALID_ACTION'
   end
   raise 'INVALID_REQUEST' unless input.keys.sort == expected.sort
-  raise 'INVALID_ACTION' unless %w[head identity diff qa-evidence protected-paths scan-new-secrets observe snapshot cas compose import verify-composition identity-at].include?(input['action'])
+  raise 'INVALID_ACTION' unless %w[head identity diff qa-evidence protected-paths scan-new-secrets observe snapshot cas rebase compose import verify-composition identity-at].include?(input['action'])
   if input['action'] == 'head'
     ref = input.fetch('targetRef')
     raise 'INVALID_REQUEST' unless ref.is_a?(String) && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9\/_-]*\z/)
@@ -281,6 +284,74 @@ begin
     git(destination, 'checkout', '--detach', candidate)
     raise 'GIT_OPERATION_FAILED' unless AcArtifactIdentity.digest(repo: destination, commit: candidate, base: base) == identity[:legacyDigest]
     puts JSON.generate(identity.merge({snapshot: File.realpath(destination)}))
+  elsif input['action'] == 'rebase'
+    ref = input.fetch('targetRef')
+    write_paths = input.fetch('writePaths')
+    raise 'INVALID_REQUEST' unless ref.is_a?(String) && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9\/_-]*\z/) &&
+      write_paths.is_a?(Array) && write_paths.length <= 64 &&
+      write_paths.all? { |p| p.is_a?(String) && p.match?(%r{\A[^/\x00-\x1f]+(?:/[^/\x00-\x1f]+)*\z}) && p.split('/').none? { |part| %w[. .. .git].include?(part.downcase) } }
+    new_base = git(repo, 'rev-parse', '--verify', ref)
+    raise 'INVALID_GIT_ID' unless new_base.match?(/\A[0-9a-f]{40}\z/)
+    _out, _error, ancestor = AcSafeGit.capture('-C', repo, 'merge-base', '--is-ancestor', base, candidate)
+    raise 'GIT_OPERATION_FAILED' unless ancestor.success?
+    if new_base == base
+      puts JSON.generate(identity.merge({status: 'unchanged'}))
+      exit 0
+    end
+    Dir.mktmpdir('ac-git-rebase-') do |tmp|
+      work = File.join(tmp, 'work')
+      AcSafeGit.with_repository(repo) do |metadata|
+        _out, _error, cloned = AcSafeGit.capture('clone', '--no-local', '--no-checkout', '--', metadata, work)
+        raise 'GIT_OPERATION_FAILED' unless cloned.success?
+        [base, candidate, new_base].uniq.each do |object|
+          _out, _error, fetched = AcSafeGit.capture('-C', work, 'fetch', '--no-tags', metadata, object)
+          raise 'GIT_OPERATION_FAILED' unless fetched.success?
+        end
+      end
+      if candidate == base
+        puts JSON.generate({status: 'empty', base: new_base})
+        exit 0
+      end
+      mt_out, _mt_err, mt_status = AcSafeGit.capture('-C', work, 'merge-tree', '--write-tree', '--no-messages', "--merge-base=#{base}", new_base, candidate)
+      if mt_status.exitstatus == 1
+        puts JSON.generate({status: 'conflict', base: new_base})
+        exit 0
+      end
+      raise 'GIT_OPERATION_FAILED' unless mt_status.success?
+      rebased_tree = mt_out.lines.first.to_s.strip
+      raise 'GIT_OPERATION_FAILED' unless rebased_tree.match?(/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/)
+      if rebased_tree == git(work, 'rev-parse', "#{new_base}^{tree}")
+        puts JSON.generate({status: 'empty', base: new_base})
+        exit 0
+      end
+      rebased_commit = git(work, 'commit-tree', rebased_tree, '-p', new_base, '-m', "Agent Control rebase #{candidate} onto #{new_base}")
+      paths, _, diff_status = AcSafeGit.capture('-C', work, 'diff-tree', '--no-commit-id', '--name-only', '--no-renames', '-r', '-z', new_base, rebased_commit)
+      raise 'GIT_OPERATION_FAILED' unless diff_status.success?
+      entries, _, ls_status = AcSafeGit.capture('-C', work, 'ls-tree', '-r', '-z', rebased_commit)
+      raise 'GIT_OPERATION_FAILED' unless ls_status.success?
+      modes = entries.split("\0").to_h do |entry|
+        header, path = entry.split("\t", 2)
+        [path, header.split(' ', 2).first]
+      end
+      paths.split("\0").each do |path|
+        next if path.empty?
+        raise 'INVALID_REQUEST' if !write_paths.empty? && !write_paths.any? { |scope| path == scope || path.start_with?(scope + '/') }
+        raise 'INVALID_REQUEST' if modes[path] && !%w[100644 100755].include?(modes[path])
+      end
+      AcSafeGit.with_repository(work) do |metadata|
+        _out, _error, fetched = AcSafeGit.capture('-C', repo, 'fetch', '--no-tags', metadata, rebased_commit)
+        raise 'GIT_OPERATION_FAILED' unless fetched.success?
+      end
+      raise 'GIT_OPERATION_FAILED' unless git(repo, 'rev-parse', "#{rebased_commit}^{tree}") == rebased_tree
+      puts JSON.generate({
+        status: 'rebased',
+        commit: rebased_commit,
+        base: new_base,
+        tree: rebased_tree,
+        legacyDigest: AcArtifactIdentity.digest(repo: repo, commit: rebased_commit, base: new_base),
+        source: 'AcSafeGit+AcArtifactIdentity',
+      })
+    end
   else
     ref = input.fetch('targetRef'); operation = input.fetch('operationId')
     raise 'INVALID_REQUEST' unless ref.is_a?(String) && ref.match?(/\Arefs\/heads\/[A-Za-z0-9][A-Za-z0-9\/_-]*\z/) &&

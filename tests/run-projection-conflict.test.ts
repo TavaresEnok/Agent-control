@@ -166,3 +166,92 @@ test('a canceled or orphaned plan run is released to retention, a plan run not y
   assert.equal(store.getRun(child.id),undefined);assert.equal(store.getRun(parent.id),undefined);
  }finally{if(previous===undefined)delete process.env.CEZ_RUNS_KEEP;else process.env.CEZ_RUNS_KEEP=previous;await rm(folder,{recursive:true,force:true});}
 });
+
+test('settled terminal intents are skipped without dispatch, claude limit notices are memoized, and serializePlans dispatches one plan at a time',async()=>{
+ const dispatched:string[]=[];
+ const doneIntent={...intent(1),state:'done'};
+ const planA={...intent(2),state:'accepted'};
+ const planB={...intent(3),state:'accepted'};
+ const runs=new Map<string,{id:string;status:string;lastSeq:number}>();
+ const events=new Map<string,string>([['run-1@2','done']]);
+ const s=endpointWith([doneIntent,planA,planB],async i=>{
+  dispatched.push(i.run_id);
+  const created={id:i.run_id,status:'running',lastSeq:1};
+  runs.set(i.run_id,created);
+  return created;
+ },{events});
+ Object.assign(s.runtime,{
+  serializePlans:true,
+  store:{getRun:(id:string)=>runs.get(id),listRuns:()=>[...runs.values()]},
+  hasActiveExecutionPlan:(exclude?:string)=>[...runs.values()].some(r=>r.id!==exclude&&(r.status==='running'||r.status==='queued')),
+ });
+ await s.tick();
+ assert.deepEqual(dispatched,['run-2'],'done intent is skipped and planB waits while planA is running');
+ assert.equal(s.runtime.projectedSettled.has('run-1'),true);
+ // Once planA settles, planB dispatches on the next tick.
+ runs.set('run-2',{id:'run-2',status:'done',lastSeq:2});
+ planA.state='done';
+ events.set('run-2@2','done');
+ await s.tick();
+ assert.deepEqual(dispatched,['run-2','run-3']);
+});
+
+test('automated product work orders bypass managerChat.decide and serializePlans defers semantic proposals while work is active',async()=>{
+ let decideCalls=0,acceptedCount=0;
+ const proposal1={...intent(10),state:'accepted',command:{action:'plan.propose',payload:{workflow:'semantic-proposal-v1',localId:'verify-fix-1'}}};
+ const proposal2={...intent(11),state:'accepted',command:{action:'plan.propose',payload:{workflow:'semantic-proposal-v1',localId:'verify-fix-2'}}};
+ const activePlan={...intent(12),state:'accepted'};
+ const runs=new Map<string,{id:string;status:string;lastSeq:number}>([['run-12',{id:'run-12',status:'running',lastSeq:1}]]);
+ const processedProposals:string[]=[];
+ const s=endpointWith([proposal1,proposal2,activePlan],async i=>runs.get(i.run_id)??{id:i.run_id,status:'running',lastSeq:1});
+ Object.assign(s.runtime,{
+  serializePlans:true,
+  executionMode:'execution',
+  repo:process.cwd(),
+  store:{getRun:(id:string)=>runs.get(id),listRuns:()=>[...runs.values()]},
+  hasActiveExecutionPlan:(exclude?:string)=>[...runs.values()].some(r=>r.id!==exclude&&(r.status==='running'||r.status==='queued')),
+ });
+ Object.assign(s.endpoint,{
+  processSemanticProposal:async(row:{id:string})=>{processedProposals.push(row.id);},
+  claudeLimitAnnouncement:async()=>null,
+  options:{...s.endpoint.options,personalConversation:false,semanticPlanning:false,managerChat:{decide:async()=>{decideCalls++;return {kind:'answer',answer:'nope'};}}},
+  wakeTick:()=>{},
+ });
+ Object.assign(s.endpoint.ledger,{authorize:async()=>{}});
+ // 1. While an execution plan is running, serializePlans defers semantic proposals so they plan against the post-integration HEAD.
+ await s.tick();
+ assert.deepEqual(processedProposals,[]);
+ // Once the execution plan finishes, only one semantic proposal runs per tick.
+ runs.set('run-12',{id:'run-12',status:'done',lastSeq:2});
+ activePlan.state='done';
+ s.events.set('run-12@2','done');
+ await s.tick();
+ assert.deepEqual(processedProposals,['intent-10']);
+ // A held execution intent (e.g. RUN_RECORD_PRUNED) must NOT starve subsequent semantic proposals under serializePlans.
+ const heldPlan={...intent(13),state:'accepted'};
+ const proposal3={...intent(14),state:'accepted',command:{action:'plan.propose',payload:{workflow:'semantic-proposal-v1',localId:'verify-fix-3'}}};
+ const s2=endpointWith([heldPlan,proposal3],async i=>{if(i.run_id==='run-13')throw new Refusal('RUN_RECORD_PRUNED');return {id:i.run_id,status:'running',lastSeq:1};});
+ const processed2:string[]=[];
+ Object.assign(s2.runtime,{serializePlans:true,hasActiveExecutionPlan:()=>false,store:{getRun:()=>undefined,listRuns:()=>[]}});
+ Object.assign(s2.endpoint,{processSemanticProposal:async(row:{id:string})=>{processed2.push(row.id);}});
+ await s2.tick();
+ await s2.tick();
+ assert.deepEqual(processed2,['intent-14'],'held execution intent must not permanently starve semantic proposals');
+ // 2. Automated work order (verify-fix-*) skips managerChat.decide() completely.
+ s.endpoint.options.personalConversation=true;
+ const tempRepo=await mkdtemp(join(tmpdir(),'ac-auto-order-'));
+ try{
+  Object.assign(s.runtime,{repo:tempRepo});
+  const origQuery=s.endpoint.ledger.pool.query;
+  s.endpoint.ledger.pool.query=async(sql:string,params:unknown[])=>{
+   if(String(sql).includes('FROM ac_contexts'))return {rows:[{snapshot:null,digest:null}]};
+   if(String(sql).includes('SELECT command FROM ac_intents'))return {rows:[]};
+   return origQuery(sql,params);
+  };
+  s.endpoint.ledger.accept=async()=>{acceptedCount++;return {id:'accepted-1'};};
+  const res=await s.endpoint.accept({localId:'verify-fix-abc',text:'Corrija o achado ACH-001 em src/app.ts'});
+  assert.equal(res.handled,true);
+  assert.equal(decideCalls,0,'automated verify-fix work order must not call managerChat.decide');
+  assert.equal(acceptedCount,1);
+ }finally{await rm(tempRepo,{recursive:true,force:true});}
+});

@@ -562,7 +562,7 @@ test('personal composition applies installation egress to execution, planning an
   const selected=(...rows:Record<string,unknown>[])=>({rows,rowCount:rows.length});
   if(prefix.startsWith('INSERT INTO ac_quota_observations')||prefix.startsWith('INSERT INTO ac_native_planning_jobs'))return selected();
   if(prefix.startsWith('SELECT id FROM ac_capacity_grants WHERE state<>')||prefix.startsWith('SELECT id FROM ac_native_planning_jobs'))return selected();
-  if(prefix.startsWith('SELECT id,provider FROM ac_accounts'))return selected({id:env.accountId,provider:profile.provider});
+  if(prefix.startsWith('SELECT id,provider,enabled FROM ac_accounts')||prefix.startsWith('SELECT id,provider FROM ac_accounts'))return selected({id:env.accountId,provider:profile.provider,enabled:true});
   if(prefix.startsWith('SELECT revision,snapshot FROM ac_quality_policies'))return selected({revision:1,snapshot:{
    schemaVersion:1,requiredReviews:1,allowLowRiskQaWaiver:false,requireHumanIntegration:false,
    verifierDigest:nativeReviewVerifierDigest,qaVerifierDigest:nativeQaContractDigest(qa),

@@ -105,11 +105,13 @@ export class CezarRuntime {
   private readonly nativePlanning:readonly NativePlanningSupervisor[];
   private readonly nativeExecutions:readonly NativeExecutionSupervisor[];
   readonly nativeImplementation:NativeImplementation|undefined;
+  readonly serializePlans:boolean;
   private readonly nativeBootstrapAttachment:NativeBootstrapAttachment|undefined;
   private lock: import('pg').PoolClient | undefined;
   constructor(readonly ledger: Ledger, readonly repo: string, readonly projectId: string, private readonly engineeringOptions?:EngineeringOptions,
     private readonly isolated?:IsolatedImplementation,private readonly remote?:RemoteOperations,
-    admissionOptions?:{diskGuard?:DiskGuard;nativePlanning?:NativePlanningSupervisor|readonly NativePlanningSupervisor[];nativeExecutions?:readonly NativeExecutionSupervisor[];nativeImplementation?:NativeImplementation;nativeBootstrap?:NativeBootstrapAttachment}) {
+    admissionOptions?:{diskGuard?:DiskGuard;nativePlanning?:NativePlanningSupervisor|readonly NativePlanningSupervisor[];nativeExecutions?:readonly NativeExecutionSupervisor[];nativeImplementation?:NativeImplementation;nativeBootstrap?:NativeBootstrapAttachment;serializePlans?:boolean}) {
+    this.serializePlans=Boolean(admissionOptions?.serializePlans);
     this.nativeImplementation=admissionOptions?.nativeImplementation;
     if(this.nativeImplementation&&(this.nativeImplementation.ledger!==ledger||this.nativeImplementation.repository!==repo||this.nativeImplementation.quality!==engineeringOptions?.quality))throw new Refusal('NATIVE_IMPLEMENTATION_CONFIGURATION_INVALID');
     this.nativeExecutions=Object.freeze([...(admissionOptions?.nativeExecutions??[])]);
@@ -264,6 +266,14 @@ export class CezarRuntime {
   }
   get nativeExecutionReady(){return this.executionEnabled&&Boolean(this.nativeImplementation&&this.engineering?.options.nativeQa&&this.engineering?.options.nativeVerification);}
   get executionMode():'administration-only'|'execution'{return this.executionEnabled?'execution':'administration-only';}
+  /** True when another root execution plan in this repo is actively queued or running. */
+  hasActiveExecutionPlan(excludeRunId?:string):boolean{
+    for(const run of this.store.listRuns()){
+      if(run.id===excludeRunId||run.dispatch?.parentRunId)continue;
+      if(run.status==='running'||run.status==='queued')return true;
+    }
+    return false;
+  }
   private managedExecutionReady():boolean{return this.executionEnabled&&Boolean(this.isolated)&&Boolean(this.engineering);}
   async readManagedSourceArtifacts(intent:Intent,authority:Authority):Promise<readonly {unitId:string;artifactId:string;cwd:string}[]>{
     const bound=await readManagedUnit(this.ledger,intent),input=await readManagedInput(this.ledger,intent.id);
@@ -387,6 +397,7 @@ export class CezarRuntime {
     if (identity.project_id!==this.projectId) throw new Refusal('PROJECT_RUNTIME_MISMATCH',403);
     const grant = !recipe&&identity.operation_state === 'registered' ? await this.capacity.reserve(identity.principal_id,
       {attemptId:identity.execution_attempt_id,intentId:intent.id,contextId:intent.context_id,role:'programmer'},authority) : null;
+    let dispatchedNew=false;
     await this.ledger.tx(async c => {
       await this.ledger.fence(c, authority);
       await this.ledger.assertIntentActive(c,authority.contextId,intent.id);
@@ -426,7 +437,10 @@ export class CezarRuntime {
         if(stored.digest!==digest(contract))throw new Refusal('EXECUTION_CONTRACT_MISMATCH');
       }
       const existing = this.store.getRun(intent.run_id);
-      if (existing) return;
+      if (existing) {
+        await c.query("UPDATE ac_outbox SET state='dispatched',attempts=attempts+1 WHERE intent_id=$1 AND state<>'dispatched'", [intent.id]);
+        return;
+      }
       // Status rows exist only after the run was stored: the native store pruned a settled run. Starting it again
       // would rerun the plan and restart its sequence over the rows already projected (EVENT_SEQUENCE_CONFLICT).
       if ((await c.query('SELECT 1 FROM ac_events WHERE run_id=$1 LIMIT 1', [intent.run_id])).rowCount) throw new Refusal('RUN_RECORD_PRUNED');
@@ -438,9 +452,12 @@ export class CezarRuntime {
       this.invocation.run({ intent, authority }, () => this.manager.startRun(workflow,
         { task: `Intent ${intent.id}`, runner: 'claude', worktree: true, generateFollowups: false }));
       this.store.flush({ throwOnError: true });
+      dispatchedNew=true;
     });
-    await this.ledger.tx(async c => { await this.ledger.fence(c, authority);
-      await c.query("UPDATE ac_outbox SET state='dispatched',attempts=attempts+1 WHERE intent_id=$1", [intent.id]); });
+    if(dispatchedNew){
+      await this.ledger.tx(async c => { await this.ledger.fence(c, authority);
+        await c.query("UPDATE ac_outbox SET state='dispatched',attempts=attempts+1 WHERE intent_id=$1", [intent.id]); });
+    }
     return this.store.getRun(intent.run_id);
   }
   /** Hold the native cursor, without launching a session or rewriting its plan.
@@ -883,8 +900,14 @@ export class CezarRuntime {
         for(const unitId of new Set(Object.values(recipe.bindings).filter(binding=>binding.phase==='integrate'&&
           (!selectedIds||selectedIds.has(binding.unitId)||recipe.units.find(unit=>unit.id===binding.unitId)?.kind==='composition')).map(binding=>binding.unitId))){
           const child=children.find(value=>value.parent_unit_id===unitId);if(!child)throw new Refusal('MANAGED_AGGREGATE_INCOMPLETE');
-          const integrated=(await c.query(`SELECT 1 FROM ac_artifacts a JOIN ac_integration_intents t ON t.artifact_id=a.id
-            WHERE a.intent_id=$1 AND a.commit_id=$2 AND a.tree_id=$3 AND a.base_id=$4 AND t.target_ref=$5 AND t.state='integrated'`,
+          const integrated=(await c.query(`WITH RECURSIVE lineage(artifact_id) AS (
+              SELECT id FROM ac_artifacts WHERE intent_id=$1 AND commit_id=$2 AND tree_id=$3 AND base_id=$4
+              UNION ALL
+              SELECT r.artifact_id FROM ac_artifact_rebases r JOIN lineage l ON l.artifact_id=r.source_artifact_id
+              WHERE r.intent_id=$1 AND r.target_ref=$5
+            )
+            SELECT 1 FROM lineage l JOIN ac_integration_intents t ON t.artifact_id=l.artifact_id
+            WHERE t.target_ref=$5 AND t.state='integrated' LIMIT 1`,
             [child.id,child.receipt.commit,child.receipt.tree,child.receipt.base,recipe.targetRef])).rowCount;
           if(!integrated)throw new Refusal('MANAGED_AGGREGATE_INCOMPLETE');
         }
@@ -1067,6 +1090,7 @@ export class CezarRuntime {
       for(const intent of intents){
         const run=this.store.getRun(intent.run_id);
         if(run?.status!=='waiting'||run.error!=='Managed execution awaiting authoritative reconciliation'||run.askParked||run.attentionRequest)continue;
+        if(this.serializePlans&&!intent.parent_intent_id&&this.hasActiveExecutionPlan(intent.run_id))continue;
         try{
           const pinned=await this.reconcileWorkflowVersion(intent,authority);
           if(pinned.state==='retired'||pinned.state==='absent')continue;

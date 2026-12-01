@@ -14,6 +14,8 @@ export { QualityPolicy } from './quality-policy.ts';
 const GitId=z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 export const ArtifactInput=z.object({id:Id,contextId:Id,intentId:Id,implementationGrantId:Id,implementationSessionId:Id,
   policyRevision:z.number().int().positive(),commit:GitId,tree:GitId,base:GitId,risk:z.enum(['low','medium','high'])}).strict();
+export const RebasedArtifactInput=z.object({id:Id,sourceArtifactId:Id,targetRef:z.string().regex(/^refs\/heads\/[A-Za-z0-9][A-Za-z0-9/_-]*$/),
+  attempt:z.number().int().min(1).max(10),commit:GitId,tree:GitId,base:GitId}).strict();
 export const VerificationReceipt=z.object({schemaVersion:z.literal(1),id:Id,artifactId:Id,kind:z.enum(['qa','review','judge']),
   sessionId:Id,grantId:Id,policyRevision:z.number().int().positive(),commit:GitId,tree:GitId,base:GitId,
   status:z.enum(['passed','failed','canceled','missing_result','stale']),exitCode:z.number().int(),
@@ -271,6 +273,43 @@ export class Quality {
         prior.implementation_grant_id!==value.implementationGrantId||prior.implementation_session_id!==value.implementationSessionId||prior.risk!==value.risk)
         throw new Refusal('ARTIFACT_ID_CONFLICT');
       return prior;
+    });
+  }
+  /** Registers an immutable rebased artifact derived from an authenticated artifact that was rejected with BASE_MOVED.
+   * Always marked risk='high' so QA and independent review must pass on the rebased commit before integration. */
+  async registerRebased(principal:string,raw:z.input<typeof RebasedArtifactInput>,authority:Authority){
+    const value=RebasedArtifactInput.parse(raw);
+    const gitIdentity=await this.git.identity(value.commit,value.base);
+    if(gitIdentity.tree!==value.tree)throw new Refusal('ARTIFACT_TREE_MISMATCH');
+    return this.ledger.tx(async c=>{
+      await this.ledger.authorize(c,principal,authority.contextId);
+      await this.ledger.fence(c,authority,true);
+      const source=(await c.query<ArtifactRow>('SELECT * FROM ac_artifacts WHERE id=$1 AND context_id=$2',[value.sourceArtifactId,authority.contextId])).rows[0];
+      if(!source)throw new Refusal('ARTIFACT_FORBIDDEN',403);
+      await this.ledger.assertIntentActive(c,authority.contextId,source.intent_id);
+      const rejected=(await c.query(`SELECT 1 FROM ac_integration_intents WHERE artifact_id=$1 AND context_id=$2 AND target_ref=$3
+        AND state='rejected' AND receipt->>'reason'='BASE_MOVED'`,[source.id,authority.contextId,value.targetRef])).rowCount;
+      if(!rejected)throw new Refusal('INTEGRATION_REBASE_NOT_AUTHORIZED');
+      await this.assertFreshCorrectionSession(c,source.intent_id,source.implementation_session_id,source.implementation_grant_id,authority);
+      const identity=digest({commit:value.commit,tree:value.tree,base:value.base});
+      const risk='high' as const;
+      const inserted=(await c.query<ArtifactRow>(`INSERT INTO ac_artifacts VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        ON CONFLICT(id) DO NOTHING RETURNING *`,[value.id,source.context_id,source.intent_id,source.implementation_grant_id,
+        source.implementation_session_id,source.project_id,source.policy_revision,value.commit,value.tree,value.base,identity,risk])).rows[0];
+      const artifact=inserted??(await c.query<ArtifactRow>('SELECT * FROM ac_artifacts WHERE id=$1',[value.id])).rows[0];
+      if(!artifact||artifact.context_id!==source.context_id||artifact.intent_id!==source.intent_id||artifact.identity_digest!==identity||
+        artifact.policy_revision!==source.policy_revision||artifact.implementation_grant_id!==source.implementation_grant_id||
+        artifact.implementation_session_id!==source.implementation_session_id||artifact.risk!==risk)
+        throw new Refusal('ARTIFACT_ID_CONFLICT');
+      const lineageDigest=digest({artifactId:artifact.id,sourceArtifactId:source.id,intentId:source.intent_id,targetRef:value.targetRef,attempt:value.attempt,sourceBase:source.base_id,newBase:value.base,commit:value.commit,tree:value.tree});
+      await c.query(`INSERT INTO ac_artifact_rebases(artifact_id,source_artifact_id,context_id,intent_id,target_ref,attempt,source_base_id,new_base_id,manager_epoch,rebase_digest)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(artifact_id) DO NOTHING`,
+        [artifact.id,source.id,source.context_id,source.intent_id,value.targetRef,value.attempt,source.base_id,value.base,authority.epoch,lineageDigest]);
+      const lineage=(await c.query('SELECT source_artifact_id,rebase_digest FROM ac_artifact_rebases WHERE artifact_id=$1',[artifact.id])).rows[0];
+      if(!lineage||lineage.source_artifact_id!==source.id||lineage.rebase_digest!==lineageDigest)throw new Refusal('ARTIFACT_ID_CONFLICT');
+      await c.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'integration.rebased',$2)",
+        [authority.contextId,{intentId:source.intent_id,sourceArtifactId:source.id,artifactId:artifact.id,attempt:value.attempt,sourceBase:source.base_id,newBase:value.base,commit:value.commit}]);
+      return artifact;
     });
   }
   async record(principal:string,raw:VerificationReceipt,signature:string,authority:Authority){

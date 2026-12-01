@@ -387,7 +387,7 @@ export async function recheckModuleFindings(
     const reviewedSources = new Map<string, z.infer<typeof origin>>();
     if (originText !== undefined) {
       try {
-        for (const entry of z.array(origin).max(999).parse(JSON.parse(originText))) {
+        for (const entry of z.array(origin).max(9999).parse(JSON.parse(originText))) {
           if (reviewedSources.has(entry.id)) throw new Error();
           reviewedSources.set(entry.id, entry);
         }

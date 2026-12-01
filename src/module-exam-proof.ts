@@ -371,7 +371,17 @@ export function decodeModuleJsonFields(value: unknown, fields: Readonly<Record<s
 function decodeReviewVerdict(value: unknown): unknown {
   const verdict = decodeModuleJsonFields(value, {observation: 'object'});
   if (typeof verdict !== 'object' || verdict === null || Array.isArray(verdict)) return verdict;
-  const observation = (verdict as {observation?: unknown}).observation;
+  const record = verdict as Record<string, unknown>;
+  const observation = record.observation;
+  if (observation === null || observation === '') {
+    const {observation: _ignored, ...rest} = record;
+    return rest;
+  }
+  if (typeof observation === 'object' && observation !== null && !Array.isArray(observation)
+    && (observation as {criterion?: unknown}).criterion === null && record.status === 'provavel') {
+    const {observation: _ignored, ...rest} = record;
+    return rest;
+  }
   const facts = decodeModuleJsonFields(observation, {facts: 'array'});
   return facts === observation ? verdict : {...verdict, observation: facts};
 }

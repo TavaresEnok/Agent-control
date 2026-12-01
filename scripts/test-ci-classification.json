@@ -132,6 +132,7 @@
   "import-preview.test.ts",
   "installation-readiness.test.ts",
   "installation.test.ts",
+  "integration-rebase.test.ts",
   "integration-recovery.test.ts",
   "key-rotation-apply.test.ts",
   "key-rotation-cli.test.ts",

@@ -10,7 +10,7 @@ import {DesignAchado, DesignCoverageRow, DesignRawFinding, DesignReportSummary, 
 import {maskSecretFields} from './verify-redact.ts';
 
 const REPORT_DIRECTORY = /^\d{8}-\d{6}-design$/;
-const ACHADO_FILE = /^ACH-\d{3}\.md$/;
+const ACHADO_FILE = /^ACH-\d{3,4}\.md$/;
 const EXTRA_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.(?:md|json)$/;
 const SECTION_TITLE = /^[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9 ._-]{0,80}$/;
 const LIVE_ACCESS_KEY = /AKIA[0-9A-Z]{16}/;

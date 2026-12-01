@@ -41,6 +41,10 @@ async function personalProjectMayExecute(ledger:Ledger,projectId:string,primary:
  return Boolean(ready.rowCount);
 }
 async function main(){
+ // Broken stdout/stderr pipe on shutdown (e.g. systemd closing journald pipe) must not crash the process.
+ const ignoreEpipe=(error:NodeJS.ErrnoException)=>{if(error.code!=='EPIPE')throw error;};
+ process.stdout.on('error',ignoreEpipe);
+ process.stderr.on('error',ignoreEpipe);
  // AC_DOCKER_SOCKET: the API client and every Docker CLI child go through the filter (src/docker-filter.ts).
  useDockerFilterSocket();
  const [command,path,...extra]=process.argv.slice(2);
@@ -231,7 +235,7 @@ async function main(){
    // A project without a conversation or a policy stays administration-only.
    const bound=personalRuntime?.byProject.get(project.id);
    const execute=Boolean(bound&&prepared.report.state==='active'&&await personalProjectMayExecute(ledger,project.id,project.id===config.project.id));
-   const runtime=new CezarRuntime(ledger,project.repo,project.id,execute&&bound?bound.engineering:undefined,undefined,undefined,{...(nativeBootstrap?{nativeBootstrap}:{}),...(execute&&bound&&personalRuntime?{nativePlanning:personalRuntime.planning,nativeExecutions:personalRuntime.executions,nativeImplementation:bound.implementation}:{})});
+   const runtime=new CezarRuntime(ledger,project.repo,project.id,execute&&bound?bound.engineering:undefined,undefined,undefined,{...(nativeBootstrap?{nativeBootstrap}:{}),...(execute&&bound&&personalRuntime?{nativePlanning:personalRuntime.planning,nativeExecutions:personalRuntime.executions,nativeImplementation:bound.implementation}:{}),serializePlans:config.activation==='personal'});
    try{
     await runtime.start(execute?'execution':'administration-only');
     const control=new Control(ledger,quotaRegistry.adapters,project.id,undefined,{reviewDigest:runtime.engineering?.options.nativeVerification?nativeReviewVerifierDigest:undefined,qaDigest:runtime.engineering?.options.nativeQa?.verifierDigest,nativeExecutionEnabled:runtime.nativeExecutionReady});

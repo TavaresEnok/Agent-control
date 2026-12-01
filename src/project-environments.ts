@@ -171,7 +171,7 @@ export async function requireProjectEnvironmentLaunch(c:pg.PoolClient,input:{int
  await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,80))',[owner.parent_id]);
  const pinned=(await c.query('SELECT * FROM ac_project_environment_sources WHERE parent_intent_id=$1',[owner.parent_id])).rows[0];
  if(pinned){if(pinned.project_id!==owner.project_id||pinned.revision!==row.revision)throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);
-  if(pinned.source_commit!==input.base&&!await authorizedCompositionBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit))throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);}
+  if(pinned.source_commit!==input.base&&!await authorizedCompositionBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit)&&!(input.integration&&await authorizedRebasedBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit)))throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);}
  else{
   if(await branchCommit(row.filesystem.repo,config.sourceBranch)!==input.base)throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);
   await c.query('INSERT INTO ac_project_environment_sources VALUES($1,$2,$3,$4)',[owner.parent_id,owner.project_id,row.revision,input.base]);
@@ -214,6 +214,21 @@ async function authorizedCompositionBase(c:pg.PoolClient,parentId:string,intentI
    if(!sourceArtifact||sourceArtifact.parent_unit_id!==source.unitId||sourceArtifact.commit_id!==source.commit||sourceArtifact.tree_id!==source.tree||sourceArtifact.base_id!==source.base||source.base!==row.base_id)return false;
   }
   cursor=row.base_id;
+ }
+ return cursor===original;
+}
+
+/** An integration rebase derived from an authenticated BASE_MOVED rejection of an artifact rooted in the pinned base. */
+async function authorizedRebasedBase(c:pg.PoolClient,parentId:string,intentId:string,base:string,original:string){
+ const rows=(await c.query<{source_base_id:string;new_base_id:string}>(
+  `SELECT source_base_id,new_base_id FROM ac_artifact_rebases WHERE intent_id=$1`,[intentId])).rows;
+ if(!rows.length)return false;
+ let cursor=base;const visited=new Set<string>();
+ for(let depth=0;depth<16&&cursor!==original;depth++){
+  if(visited.has(cursor))return false;visited.add(cursor);
+  const step=rows.find(r=>r.new_base_id===cursor);
+  if(!step)return await authorizedCompositionBase(c,parentId,intentId,cursor,original);
+  cursor=step.source_base_id;
  }
  return cursor===original;
 }

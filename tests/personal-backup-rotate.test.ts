@@ -63,7 +63,7 @@ test('rotation keeps seven dated backups of this installation and deletes only r
  await mkdir(join(dest,'20180101-000000'));
  try{
   let last='';
-  for(let second=0;second<8;second++){
+  for(let second=0;second<9;second++){
    const now=new Date(2026,0,1,3,30,second);
    last=personalBackupRotateStamp(now);
    const lines=await runPersonalBackupRotate([env.file,dest],{now,dump,listDump});
@@ -71,10 +71,12 @@ test('rotation keeps seven dated backups of this installation and deletes only r
    assert.match(lines.at(-1)??'',/^Mantidos: \d+$/);
   }
   const kept=await stampDirs(dest);
-  assert.equal(kept.length,9);
+  // 7 newest + earliest same-day baseline (03:30:00) + 2 unrecognized (2018, 2019) = 10; 03:30:01 is pruned.
+  assert.equal(kept.length,10);
   assert.equal(kept.includes('20190101-000000'),true);
   assert.equal(kept.includes('20180101-000000'),true);
-  assert.equal(kept.includes(personalBackupRotateStamp(new Date(2026,0,1,3,30,0))),false);
+  assert.equal(kept.includes(personalBackupRotateStamp(new Date(2026,0,1,3,30,0))),true);
+  assert.equal(kept.includes(personalBackupRotateStamp(new Date(2026,0,1,3,30,1))),false);
   assert.equal(kept.includes(last),true);
   assert.equal((await lstat(join(dest,'19990101-000000'))).isSymbolicLink(),true);
   assert.equal(await readFile(join(outside,'keep'),'utf8'),'stay');
@@ -117,11 +119,11 @@ test('a failed offsite copy notifies and deletes nothing',async()=>{
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
-test('a successful offsite copy prunes to seven and the rsync plan carries the installation key',async()=>{
+test('a successful offsite copy prunes to 14 daily and the rsync plan carries the installation key',async()=>{
  const env=await fixture();
  const dest=join(env.root,'backups');
  await mkdir(dest,{recursive:true});
- for(let day=1;day<=7;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
+ for(let day=1;day<=14;day++)await legacyBackup(dest,`202001${String(day).padStart(2,'0')}-000000`,env.id,env.data);
  await writeFile(join(env.data,'backup-offsite'),'usuario@backup.example:/srv/agent-control\n',{mode:0o600});
  await mkdir(join(env.data,'ssh'),{mode:0o700});
  await writeFile(join(env.data,'ssh/id_ed25519'),'BEGIN KEY',{mode:0o600});
@@ -131,10 +133,10 @@ test('a successful offsite copy prunes to seven and the rsync plan carries the i
  try{
   const lines=await runPersonalBackupRotate([env.file,dest],{now,dump,listDump,rsync:async plan=>{plans.push(plan);},notify:async()=>{throw new Error('should not notify');}});
   assert.equal(lines.some(line=>line.includes('backup.example')||line.includes('BEGIN KEY')),false);
-  assert.equal(lines.at(-1),`Mantidos: 7`);
+  assert.equal(lines.at(-1),`Mantidos: 14`);
   assert.equal(lines.includes('Cópia externa feita.'),true);
   const kept=await stampDirs(dest);
-  assert.deepEqual(kept,[...[2,3,4,5,6,7].map(day=>`2020010${day}-000000`),personalBackupRotateStamp(now)]);
+  assert.deepEqual(kept,[...Array.from({length:13},(_,i)=>`202001${String(i+2).padStart(2,'0')}-000000`),personalBackupRotateStamp(now)]);
   assert.equal(plans.length,1);
   const plan=plans[0]!;
   assert.equal(plan.command,'rsync');
@@ -178,7 +180,7 @@ test('an invalid offsite file notifies and deletes nothing',async()=>{
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
-test('the default destination keeps the 3 newest of this installation, after restore-check, and leaves everything else alone',async()=>{
+test('the default destination keeps the 3 newest and 7 daily baselines of this installation, after restore-check, and leaves everything else alone',async()=>{
  const env=await fixture();
  const defaultRoot=join(env.root,'padrao');
  const dest=join(defaultRoot,'data');
@@ -186,7 +188,7 @@ test('the default destination keeps the 3 newest of this installation, after res
  await mkdir(dest,{recursive:true});
  await mkdir(outside,{recursive:true});
  await writeFile(join(outside,'keep'),'stay');
- for(let day=1;day<=5;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
+ for(let day=1;day<=9;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
  await legacyBackup(dest,'20191231-000000',env.id,join(env.root,'outra-instalacao'));
  await mkdir(join(dest,'20191230-000000','agent-control-X'),{recursive:true});
  await symlink(outside,join(dest,'20191229-000000'));
@@ -199,14 +201,37 @@ test('the default destination keeps the 3 newest of this installation, after res
   assert.ok(checked.length>=1);
   assert.ok(checked[0]!.includes(personalBackupRotateStamp(now)));
   assert.equal(lines.includes(`Destino padrão: ${dest}`),true);
-  assert.equal(lines.includes('Retenção: 3 mais recentes (destino padrão).'),true);
-  assert.equal(lines.at(-1),'Mantidos: 3');
+  assert.equal(lines.includes('Retenção: 3 mais recentes e 7 diários (destino padrão).'),true);
+  assert.equal(lines.at(-1),'Mantidos: 7');
   const kept=await stampDirs(dest);
-  assert.deepEqual(kept,['20191230-000000','20191231-000000','20200104-000000','20200105-000000',personalBackupRotateStamp(now)]);
+  assert.deepEqual(kept,['20191230-000000','20191231-000000','20200104-000000','20200105-000000','20200106-000000','20200107-000000','20200108-000000','20200109-000000',personalBackupRotateStamp(now)]);
   assert.equal((await lstat(join(dest,'20191229-000000'))).isSymbolicLink(),true);
   assert.equal(await readFile(join(dest,'relatorio.txt'),'utf8'),'report');
   assert.equal(await readFile(join(outside,'keep'),'utf8'),'stay');
   assert.equal((await readdir(dest)).some(name=>name.startsWith('.removendo-')||name==='.rotacao.lock'),false);
+ }finally{await rm(env.root,{recursive:true,force:true});}
+});
+
+test('multiple same-day promotion backups keep the 3 newest, preserve the morning baseline, and keep prior days',async()=>{
+ const env=await fixture();
+ const defaultRoot=join(env.root,'padrao');
+ const dest=join(defaultRoot,'data');
+ await mkdir(dest,{recursive:true});
+ for(let day=24;day<=30;day++)await legacyBackup(dest,`202611${day}-033000`,env.id,env.data);
+ for(const time of ['033000','184239','193026','193219'])await legacyBackup(dest,`20261201-${time}`,env.id,env.data);
+ const now=new Date(2026,11,1,19,35,0);
+ try{
+  const lines=await runPersonalBackupRotate([env.file],{now,dump,defaultRoot,listDump});
+  assert.equal(lines.at(-1),'Mantidos: 10');
+  const kept=await stampDirs(dest);
+  assert.equal(kept.includes('20261124-033000'),false,'day 8 drops out of 7-day window');
+  assert.equal(kept.includes('20261125-033000'),true,'prior 6 days stay');
+  assert.equal(kept.includes('20261130-033000'),true);
+  assert.equal(kept.includes('20261201-033000'),true,'morning daily baseline survives same-day promotions');
+  assert.equal(kept.includes('20261201-184239'),false,'older intermediate same-day promotion is pruned');
+  assert.equal(kept.includes('20261201-193026'),true);
+  assert.equal(kept.includes('20261201-193219'),true);
+  assert.equal(kept.includes('20261201-193500'),true);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
@@ -215,13 +240,13 @@ test('an older clock stamp does not displace a newer verified backup',async()=>{
  const defaultRoot=join(env.root,'padrao');
  const dest=join(defaultRoot,'data');
  await mkdir(dest,{recursive:true});
- for(let day=1;day<=4;day++)await legacyBackup(dest,`2030010${day}-000000`,env.id,env.data);
+ for(let day=1;day<=7;day++)await legacyBackup(dest,`2030010${day}-000000`,env.id,env.data);
  const now=new Date(2026,10,20,3,30,0);
  try{
   await runPersonalBackupRotate([env.file],{now,dump,defaultRoot,listDump});
   const kept=await stampDirs(dest);
   assert.equal(kept.includes(personalBackupRotateStamp(now)),false);
-  assert.equal(kept.length,3);
+  assert.equal(kept.length,7);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
@@ -243,22 +268,22 @@ test('a failed restore-check keeps every backup, including the new one, and noti
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
-test('an explicit destination only prunes this installation and keeps 7',async()=>{
+test('an explicit destination only prunes this installation and keeps 7 recent and 14 daily',async()=>{
  const env=await fixture();
  const dest=join(env.root,'compartilhada');
  await mkdir(dest,{recursive:true});
- for(let day=1;day<=8;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
+ for(let day=1;day<=15;day++)await legacyBackup(dest,`202001${String(day).padStart(2,'0')}-000000`,env.id,env.data);
  for(let day=1;day<=6;day++)await legacyBackup(dest,`2019010${day}-000000`,'outra-instalacao',env.data);
  try{
   const lines=await runPersonalBackupRotate([env.file,dest],{now:new Date(2026,10,20,3,30,2),dump,listDump,defaultRoot:join(env.root,'padrao')});
   assert.equal(lines.includes(`Destino: ${dest}`),true);
-  assert.equal(lines.includes('Retenção: 7 mais recentes.'),true);
-  assert.equal(lines.at(-1),'Mantidos: 7');
+  assert.equal(lines.includes('Retenção: 7 mais recentes e 14 diários.'),true);
+  assert.equal(lines.at(-1),'Mantidos: 14');
   const kept=await stampDirs(dest);
   assert.equal(kept.filter(name=>name.startsWith('2019')).length,6);
   assert.equal(kept.includes('20200102-000000'),false);
   assert.equal(kept.includes('20200103-000000'),true);
-  assert.equal(kept.filter(name=>name.startsWith('2020')).length,6);
+  assert.equal(kept.filter(name=>name.startsWith('2020')).length,13);
  }finally{await rm(env.root,{recursive:true,force:true});}
 });
 
@@ -357,7 +382,7 @@ test('retoma exclusão interrompida só para o inode comprovado da instalação'
 test('retenção degradada em rodadas seguidas repete o alerta com a contagem e zera quando volta ao normal',async()=>{
  const env=await fixture(),defaultRoot=join(env.root,'padrao'),dest=join(defaultRoot,'data');
  await mkdir(dest,{recursive:true});
- for(let day=1;day<=4;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
+ for(let day=1;day<=7;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
  const sent:string[]=[];
  const degradedRound=async(day:number)=>{
   let checks=0;
@@ -380,7 +405,7 @@ test('backup novo íntegro com falha ao apagar os antigos: estados distintos, av
  const defaultRoot=join(env.root,'padrao');
  const dest=join(defaultRoot,'data');
  await mkdir(dest,{recursive:true});
- for(let day=1;day<=4;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
+ for(let day=1;day<=7;day++)await legacyBackup(dest,`2020010${day}-000000`,env.id,env.data);
  const sent:string[]=[];
  const now=new Date(2026,10,20,3,30,0);
  // Depois da conferência do backup novo a pasta pai fica só de leitura: a retirada dos antigos falha.
@@ -396,13 +421,13 @@ test('backup novo íntegro com falha ao apagar os antigos: estados distintos, av
   await chmod(dest,0o700);
   const kept=await stampDirs(dest);
   assert.equal(kept.includes(personalBackupRotateStamp(now)),true,'o backup novo continua lá');
-  assert.equal(kept.length,5,'nada antigo foi perdido nem meio apagado');
+  assert.equal(kept.length,8,'nada antigo foi perdido nem meio apagado');
   const status=JSON.parse(await readFile(join(env.data,backupRotateStatusFile),'utf8'));
   assert.equal(status.copy,'ok');assert.equal(status.offsite,'not-configured');assert.equal(status.retention,'degraded');assert.ok(status.failed>=1);
   // A rodada seguinte, com a pasta de novo gravável, termina o serviço e volta a zero.
   const lines=await runPersonalBackupRotate([env.file],{now:new Date(2026,10,21,3,30,0),dump,defaultRoot,listDump,notify:async()=>{}});
   assert.ok(lines.some(line=>line.includes('retenção ok')));
-  assert.equal((await stampDirs(dest)).length,3);
+  assert.equal((await stampDirs(dest)).length,7);
   assert.equal(JSON.parse(await readFile(join(env.data,backupRotateStatusFile),'utf8')).retention,'ok');
  }finally{await chmod(dest,0o700).catch(()=>{});await rm(env.root,{recursive:true,force:true});}
 });

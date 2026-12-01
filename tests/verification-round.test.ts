@@ -476,7 +476,16 @@ test('the child survives a gateway restart in its own unit; the outcome comes fr
       assert.deepEqual(await pauseRoundsForPromotion(db.ledger.pool), [second.id]);
       assert.equal((await roundRow(db.ledger, second.id)).pause_reason, 'PROMOCAO');
       assert.deepEqual(await runningRoundSteps(db.ledger.pool), []);
-      await resumeRoundsAfterPromotion(db.ledger.pool, [second.id]);
+      // A subsequent promotion (after a prior failed one left PROMOCAO behind) recovers it when includeAllPromotionPaused is set,
+      // unless the project's active context is paused by the owner.
+      const ctx = await db.ledger.createContext(db.owner, db.project, randomUUID());
+      await db.ledger.pool.query('UPDATE ac_contexts SET paused=true WHERE id=$1', [ctx]);
+      const heldByPause = await resumeRoundsAfterPromotion(db.ledger.pool, [], {includeAllPromotionPaused: true});
+      assert.deepEqual(heldByPause, {resumed: [], keptPaused: [second.id]});
+      assert.equal((await roundRow(db.ledger, second.id)).status, 'paused');
+      await db.ledger.pool.query('UPDATE ac_contexts SET paused=false WHERE id=$1', [ctx]);
+      const recovered = await resumeRoundsAfterPromotion(db.ledger.pool, [], {includeAllPromotionPaused: true});
+      assert.deepEqual(recovered, {resumed: [second.id], keptPaused: []});
       assert.equal((await roundRow(db.ledger, second.id)).status, 'active');
       assert.ok((await readdir(join(area, 'verificacoes', db.project, 'rodadas', round.id))).length >= 3);
     } finally {
@@ -630,3 +639,40 @@ test('round notices land once in the project conversation; correction states fol
     await db.close();
   }
 });
+
+test('when all enabled non-Gemini exam accounts are exhausted until a future reset, steps wait until MIN(exhausted_until) instead of relaunching every 15 minutes, and wake early if released',
+  {skip: !url, timeout: 60000}, async () => {
+    const db = await database('roundqwait');
+    try {
+      const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
+      const baseNow = new Date('2026-12-01T12:00:00Z');
+      const resetSoon = new Date('2026-12-01T16:00:00Z');
+      const resetLater = new Date('2026-12-06T04:05:00Z');
+      const acc1 = randomUUID(), acc2 = randomUUID(), accGemini = randomUUID();
+      await db.ledger.pool.query(`INSERT INTO ac_accounts(id,owner_id,provider,label,resource_identity,mode,eligibility,eligibility_source,enabled,max_concurrent,exhausted_until)
+        VALUES ($1,$4,'claude','Ajust','ajust-id','synthetic','documented_supported','test',true,1,$5),
+               ($2,$4,'codex','Codex','codex-id','synthetic','documented_supported','test',true,1,$6),
+               ($3,$4,'gemini','Gemini','gemini-id','synthetic','documented_supported','test',true,1,NULL)`,
+        [acc1, acc2, accGemini, db.owner, resetSoon.toISOString(), resetLater.toISOString()]);
+      await db.ledger.pool.query(`INSERT INTO ac_account_access(account_id,project_id) VALUES ($1,$4),($2,$4),($3,$4)`,
+        [acc1, acc2, accGemini, db.project]);
+      let clock = baseNow.getTime();
+      const h = harness(db.ledger.pool, {now: () => new Date(clock)});
+      // Even though Gemini is available (it is excluded from exams), both exam accounts are exhausted: zero launches.
+      await h.driver.tick();
+      assert.equal(h.launches.length, 0, 'must not spawn Docker/CLI when every enabled non-Gemini exam account is exhausted');
+      const waited = await stepRow(db.ledger, round.id, 'seguranca');
+      assert.equal(waited.status, 'pending');
+      assert.equal(waited.notBefore?.toISOString(), resetSoon.toISOString());
+      // Advancing 15 minutes (or 2 hours) still triggers zero launches before resetSoon.
+      clock += 2 * 60 * 60_000;
+      await h.driver.tick();
+      assert.equal(h.launches.length, 0, 'no 15-minute retry storm while all exam accounts remain exhausted');
+      // Releasing an exam account early wakes the round immediately on the next tick.
+      await db.ledger.pool.query('UPDATE ac_accounts SET exhausted_until=NULL WHERE id=$1', [acc1]);
+      await h.driver.tick();
+      assert.ok(h.launches.length > 0, 'releasing an exam account wakes pending steps immediately');
+    } finally {
+      await db.close();
+    }
+  });

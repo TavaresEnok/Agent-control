@@ -127,7 +127,9 @@ export async function simpleTempRetention(config:TempInstallation,apply:boolean,
  const lines:string[]=[];
  for(const entry of await readdir(root,{withFileTypes:true})){
   if(!(entry.isDirectory()||entry.isFile())||!/^(?:ac-|chatisp-)[A-Za-z0-9._-]{1,120}$/.test(entry.name)||protectedTempName(entry.name))continue;
-  const path=resolve(root,entry.name),info=await lstat(path,{bigint:true});
+  const path=resolve(root,entry.name);
+  const info=await lstat(path,{bigint:true}).catch((error:unknown)=>{if(errno(error,'ENOENT'))return undefined;throw error;});
+  if(!info)continue;
   if(info.uid!==BigInt(process.getuid!())||now()-Number(info.mtimeMs)<age||protectedPaths.some(p=>overlap(p,path))||mountedInside(mounts,path))continue;
   if(await processInside(path).catch(()=>true/* cannot prove: keep */))continue;
   if(entry.isDirectory()){
@@ -149,9 +151,12 @@ export async function simpleTempRetention(config:TempInstallation,apply:boolean,
    }
   }else{
    if(/\.(?:tar|gz|xz|zst|zip|7z|oci)(?:\.|$)/i.test(entry.name))continue;
-   const current=await lstat(path,{bigint:true});
-   if(current.dev!==info.dev||current.ino!==info.ino||current.mtimeNs!==info.mtimeNs)continue;
-   if(apply)await unlink(path);
+   const current=await lstat(path,{bigint:true}).catch((error:unknown)=>{if(errno(error,'ENOENT'))return undefined;throw error;});
+   if(!current||current.dev!==info.dev||current.ino!==info.ino||current.mtimeNs!==info.mtimeNs)continue;
+   if(apply){
+    const unlinked=await unlink(path).then(()=>true,(error:unknown)=>{if(errno(error,'ENOENT'))return false;throw error;});
+    if(!unlinked)continue;
+   }
   }
   lines.push((apply?'Temporário removido ':'Temporário elegível ')+basename(path));
  }

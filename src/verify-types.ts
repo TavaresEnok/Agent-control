@@ -96,7 +96,7 @@ export type VerifyWorker = {
 };
 
 export const Achado = z.object({
-  id: z.string().regex(/^ACH-\d{3}$/),
+  id: z.string().regex(/^ACH-\d{3,4}$/),
   title: z.string().min(1).max(200),
   severity: VerifySeverity,
   status: VerifyStatus,
