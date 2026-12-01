@@ -9,9 +9,9 @@ const RESET_AT=/(?:resets?|reset[s]?\s+at|try\s+again|retry|available\s+again|un
 const RESET_IN=/(?:try\s+again|retry|resets?|available\s+again)\b[^\n]{0,16}?\b(?:in|after)\s+(\d{1,7}(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b/i;
 const RETRY_AFTER=/\bretry[-_\s]?after\b\s*[:=]?\s*(\d{1,7})\b|\bretry[-_]?delay\b"?\s*[:=]\s*"?(\d{1,7}(?:\.\d+)?)s\b/i;
 /** "try again at Dec 6th, 2026 4:05 AM" (Codex), "resets Dec 6, 5pm (UTC)", "resets Dec 6 at 5:10pm (America/Sao_Paulo)" (Claude). */
-const RESET_DATE=/(?:resets?|try\s+again|retry|available\s+again)\b[^\n]{0,12}?\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?(?:\s+(\d{4}))?,?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?m\.?)?(?:\s*\(\s*(UTC|GMT|[A-Za-z]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?)\s*\)|\s+(UTC|GMT)\b)?/i;
+const RESET_DATE=/(?:resets?|try\s+again|retry|available\s+again)\b[^\n]{0,12}?\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?(?:\s+(\d{4}))?,?(?:\s+at)?\s+(\d{1,2})(?!\d)(?::(\d{2})(?!\d))?\s*(?:([ap])\.?m\.?)?(?:\s*\(\s*(UTC|GMT|[A-Za-z]+\/[A-Za-z_-]+(?:\/[A-Za-z_-]+)?)\s*\)|\s+(UTC|GMT)\b)?/i;
 /** "resets 5:10pm (UTC)", "reset at 3pm (America/Sao_Paulo)", "resets 17:10 UTC" (Claude): the next time the clock shows that hour. */
-const RESET_CLOCK=/(?:resets?|try\s+again|available\s+again)(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(?:([ap])\.?m\.?)?(?:\s*\(\s*(UTC|GMT|[A-Za-z]+\/[A-Za-z_]+(?:\/[A-Za-z_]+)?)\s*\)|\s+(UTC|GMT)\b)?/i;
+const RESET_CLOCK=/(?:resets?|try\s+again|available\s+again)(?:\s+at)?\s+(\d{1,2})(?!\d)(?::(\d{2})(?!\d))?\s*(?:([ap])\.?m\.?)?(?:\s*\(\s*(UTC|GMT|[A-Za-z]+\/[A-Za-z_-]+(?:\/[A-Za-z_-]+)?)\s*\)|\s+(UTC|GMT)\b)?/i;
 const MONTHS=['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
 const UNIT_MS:Record<string,number>={s:1000,sec:1000,secs:1000,second:1000,seconds:1000,m:60000,min:60000,mins:60000,minute:60000,minutes:60000,h:3600000,hr:3600000,hrs:3600000,hour:3600000,hours:3600000};
 /** A stated reset already past or further than this is not believed: the one-hour fallback applies. */
@@ -174,11 +174,15 @@ export async function noteProviderExhaustion(ledger:Ledger,accountId:string,usag
 
 /** A provider limit waits until the recorded reset, then the same job may run again.
  * `observedAt` is when the job hit the limit (the container's finish time). A limit hit after the recorded
- * reset is a new one, so it waits again instead of restarting the job straight into the same limit. */
-export async function providerLimitDisposition(ledger:Ledger,accountId:string,failureCode:string|null|undefined,usage:unknown,now=Date.now(),observedAt?:number):Promise<'seal'|'wait'|'resume'>{
+ * reset is a new one, so it waits again instead of restarting the job straight into the same limit. A limit observed
+ * before a recorded reset that already passed resumes (last branch). */
+export async function providerLimitDisposition(ledger:Ledger,accountId:string,failureCode:string|null|undefined,usage:unknown,now=Date.now(),observedAt?:number,recorded=false):Promise<'seal'|'wait'|'resume'>{
  if(!isProviderLimit(failureCode))return 'seal';
  const row=(await ledger.pool.query('SELECT exhausted_until FROM ac_accounts WHERE id=$1',[accountId])).rows[0];
  const current=row?.exhausted_until?new Date(row.exhausted_until).getTime():0;
+ // `recorded`: this same limit was already written to the account. No mark now means the owner released the account
+ // (releasePersonalAccount) after it, so the job runs again instead of marking the account out once more.
+ if(recorded&&!current)return 'resume';
  const future=futureResetMs(usage,now);
  if(future!==null&&(!current||current+1000<future)){await noteProviderExhaustion(ledger,accountId,usage);return 'wait';}
  if(!current){await noteProviderExhaustion(ledger,accountId,usage);return 'wait';}

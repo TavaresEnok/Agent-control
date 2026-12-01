@@ -16,7 +16,7 @@ import {assertModelAllowed} from './model-policy.ts';
 import {requireProjectEnvironmentLaunch} from './project-environments.ts';
 import {removeSimpleWorktree,releaseIdleSharedWorktrees} from './simple-worktree.ts';
 import {Usage} from './usage.ts';
-import {futureResetMs,isProviderLimit,limitResetFromText,providerLimitDisposition,resetFromUsage} from './quota-exhaustion.ts';
+import {futureResetMs,isProviderLimit,limitResetFromText,noteProviderExhaustion,providerLimitDisposition,resetFromUsage} from './quota-exhaustion.ts';
 
 const exec=promisify(execFile);
 export const hostLaunchDigest=digest('personal-host-systemd-v1');
@@ -88,6 +88,21 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
   else await exec('systemd-run',['--user','--quiet','--collect','--unit',unit(input.jobId),'--property=Type=exec','--property=KillMode=control-group','--property=TimeoutStopSec=5',
    '--property=RuntimeMaxSec='+Math.ceil(input.timeoutMs/1000+60),'--property=UMask=0077','--property=StandardOutput=null','--property=StandardError=null',
    '--setenv=PATH='+process.env.PATH,'--working-directory='+process.cwd(),'--',process.execPath,...args],{timeout:30000});
+ }
+/** The launch guards of start(), again before a job runs after its quota wait: disk, admission, personal activation, model
+  * policy, project environment (programmer) and the account home of the grant, which is `running` by then. */
+ private async assertRelaunchAllowed(principal:string,authority:Authority,input:z.infer<typeof NativeExecutionRequest>){
+  if(!this.active)throw new Refusal('NATIVE_EXECUTION_NOT_ELIGIBLE');
+  await assertDiskSpaceForLaunch([...(this.ledger.launchVolumes??[]),this.config.hostRoot]);
+  await this.diskGuard?.assertAdmission();
+  await this.ledger.tx(async c=>{
+   if(!(await c.query('SELECT 1 WHERE ac_activation_personal()')).rowCount)throw new Refusal('PERSONAL_ACTIVATION_REQUIRED');
+   const grant=(await c.query('SELECT p.model FROM ac_capacity_grants g JOIN ac_profiles p ON p.id=g.profile_id WHERE g.id=$1',[input.grantId])).rows[0];
+   if(!grant)throw new Refusal('NATIVE_EXECUTION_NOT_ELIGIBLE');
+   assertModelAllowed(grant.model);
+   if(input.role==='programmer')await requireProjectEnvironmentLaunch(c,{intentId:input.intentId,base:input.base});
+  });
+  await new AccountHomes(this.ledger,this.config.accountRoot,this.config.protectedRepositories).inspectGranted(principal,input.grantId,authority,['reserved','running']);
  }
  /** A limit ends the run before any paid work is kept, and the worker always opens a new CLI session: the same job runs again
   * on the same grant once the quota is back. The limited result stays aside until the new worker has started. */
@@ -201,10 +216,22 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
    if(!stopRequested&&!input.moduleExam&&result.jobId===input.jobId&&isProviderLimit(result.failureCode)){
     const log=await readFile(join(p.root,'worker-terminal.log'),'utf8').catch(()=>'');
     const finished=(await lstat(resultPath)).mtimeMs;
-    const disposition=await providerLimitDisposition(this.ledger,row.account_id,result.failureCode,hostLimitUsage(result.usageWindows,log,finished),Date.now(),finished);
+    const recorded=Boolean(await lstat(join(p.root,QUOTA_WAIT)).catch(ignoreMissing));
+    const disposition=await providerLimitDisposition(this.ledger,row.account_id,result.failureCode,hostLimitUsage(result.usageWindows,log,finished),Date.now(),finished,recorded);
     if(disposition==='wait'){await writeFile(join(p.root,QUOTA_WAIT),'wait\n',{mode:0o600});return;}
-    if(disposition==='resume'){await this.relaunchAfterLimit(row,input,authority.contextId);return;}
+    if(disposition==='resume'){
+     // A guard that refuses (disk, admission, policy, account home) keeps the job waiting; the next look tries again.
+     try{await this.assertRelaunchAllowed(principal,authority,input);}
+     catch(error){
+      console.error(JSON.stringify({event:'QUOTA_RELAUNCH_DEFERRED',jobId:input.jobId,code:error instanceof Refusal?error.code:'GUARD_FAILED'}));
+      await writeFile(join(p.root,QUOTA_WAIT),'wait\n',{mode:0o600});return;
+     }
+     await this.relaunchAfterLimit(row,input,authority.contextId);return;
+    }
    }
+   // A limit sealed here (module exam, or a stop request) still marks the account until the reset the provider stated.
+   const limited=isProviderLimit(result.failureCode)?hostLimitUsage(result.usageWindows,await readFile(join(p.root,'worker-terminal.log'),'utf8').catch(()=>''),(await lstat(resultPath)).mtimeMs):undefined;
+   if(limited!==undefined)await noteProviderExhaustion(this.ledger,row.account_id,limited);
    await rm(join(p.root,QUOTA_WAIT),{force:true});
    await rm(join(p.output,QUOTA_RESULT),{force:true});
    if(stopRequested){
@@ -248,7 +275,7 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
     await c.query("UPDATE ac_native_execution_jobs SET state=$2,receipt=$3 WHERE id=$1",[input.jobId,result.exitCode===0?'completed':'failed',receipt]);
     await c.query("UPDATE ac_capacity_grants SET state='released',physical_receipt=$2 WHERE id=$1",[input.grantId,physical]);
     if(input.role==='programmer')await c.query("UPDATE ac_operations SET state='completed',receipt=$2 WHERE id=$1",[input.jobId,{operationId:input.jobId,...artifact,exitCode:result.exitCode,synthetic:false,nativeExecution:receipt,failureCode:result.failureCode}]);
-    if(this.config.provider==='gemini')await noteGeminiHostFailure(c,row.account_id,result.failureCode);
+    if(this.config.provider==='gemini')await noteGeminiHostFailure(c,row.account_id,result.failureCode,limited);
    });
   });
   const updated=await this.hostRow(input.jobId);

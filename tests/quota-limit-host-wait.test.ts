@@ -10,7 +10,7 @@ import {cliErrorText} from '../src/simple-execution-worker.ts';
 import {NativeExecutionRequest} from '../src/native-execution-supervisor.ts';
 import {Ledger} from '../src/ledger.ts';
 import {Capacity} from '../src/capacity.ts';
-import {digest} from '../src/contracts.ts';
+import {digest,Refusal} from '../src/contracts.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
 const MIN=60*1000,HOUR=60*MIN,DAY=24*HOUR;
@@ -41,6 +41,11 @@ test('the reset stated by the provider error is read in the Claude, Codex and Ge
  // Gemini (agy): RESOURCE_EXHAUSTED with a retry delay.
  near(limitResetFromText(['RESOURCE_EXHAUSTED: Quota exceeded. Please retry in 23.5s.'],now),now+23500,0);
  near(limitResetFromText(['429 Too Many Requests {"retryDelay": "40s"}'],now),now+40000,0);
+ // A year is never read as the hour ("2026" is not 20:00), and IANA zones may carry a hyphen.
+ assert.equal(limitResetFromText(['usage limit · resets Dec 6, 2026'],now),null);
+ near(limitResetFromText(['usage limit · resets Dec 2, 2026 5pm (UTC)'],now),Date.parse('2026-12-02T17:00:00Z'),0);
+ near(limitResetFromText(['5-hour limit reached ∙ resets 3pm (America/Port-au-Prince)'],now),Date.parse('2026-12-01T20:00:00Z'),0);
+ near(limitResetFromText(['usage limit · resets Dec 2, 5pm (America/Port-au-Prince)'],now),Date.parse('2026-12-02T22:00:00Z'),0);
  // Relative forms keep working.
  near(limitResetFromText(['Claude usage limit reached. Try again in 6 hours.'],now),now+6*HOUR,0);
 });
@@ -90,7 +95,7 @@ async function hostJob(){
  for(const path of [spool,accounts])await mkdir(path,{mode:0o700});
  const accountId=randomUUID(),jobId=randomUUID();
  const account={exhausted_until:null as Date|null};
- const ledger={pool:{query:async(sql:string,values:unknown[])=>{
+ const ledger={tx:async()=>{throw Error('SEAL_REACHED');},pool:{query:async(sql:string,values:unknown[])=>{
   const text=sql.replace(/\s+/g,' ').trim();
   assert.equal(values[0],accountId);
   if(text==='SELECT exhausted_until FROM ac_accounts WHERE id=$1')return {rows:[{exhausted_until:account.exhausted_until}],rowCount:1};
@@ -113,10 +118,12 @@ async function hostJob(){
  const input=NativeExecutionRequest.parse({jobId,intentId:randomUUID(),grantId:randomUUID(),sessionId:randomUUID(),base:'e'.repeat(40),role:'reviewer',
   task:'synthetic review',writePaths:[],artifactId:randomUUID(),outputSchema:{type:'object'}});
  // A job launched as a direct child (no worker.pid: no worker runs) that is still running in the ledger.
- const row={id:jobId,launch_digest:digest('personal-host-child-v1'),state:'running',account_id:accountId,context_id:randomUUID(),intent_id:input.intentId,grant_id:input.grantId};
- const launches:string[]=[];let failLaunch=false;
+ const row={id:jobId,launch_digest:digest('personal-host-child-v1'),state:'running',account_id:accountId,context_id:randomUUID(),intent_id:input.intentId,grant_id:input.grantId,
+  profile_id:randomUUID(),profile_digest:'f'.repeat(64),manager_epoch:1,input_digest:digest(input)};
+ const launches:string[]=[];let failLaunch=false,refuse=false;
  Object.assign(supervisor as object,{
   hostRow:async()=>row,validateReplay:async()=>{},
+  assertRelaunchAllowed:async()=>{if(refuse)throw new Refusal('DISK_SPACE_LOW');},
   launchWorker:async(root:string)=>{launches.push(root);if(failLaunch)throw Error('LAUNCH_FAILED');},
  });
  const root=join(spool,jobId),output=join(root,'output'),result=join(output,'execution-result.json');
@@ -129,7 +136,7 @@ async function hostJob(){
  };
  const reconcile=()=>supervisor.reconcile('owner',{contextId:row.context_id,instanceId:'fixture',epoch:1} as never,input);
  const exists=(path:string)=>lstat(path).then(()=>true,()=>false);
- return {area,root,result,account,launches,supervisor,input,row,limited,reconcile,exists,setFailLaunch:(value:boolean)=>{failLaunch=value;},
+ return {area,root,result,account,launches,supervisor,input,row,limited,reconcile,exists,setFailLaunch:(value:boolean)=>{failLaunch=value;},setRefuse:(value:boolean)=>{refuse=value;},
   cleanup:()=>rm(area,{recursive:true,force:true})};
 }
 
@@ -149,10 +156,17 @@ test('a host job that hits the limit waits for the stated reset instead of faili
   assert.deepEqual(await job.reconcile(),{state:'running'});
   assert.deepEqual(job.launches,[]);
 
-  // The reset passed: the same job is launched again; the limited result is not kept as the job's outcome.
+  // The reset passed but a launch guard refuses (disk, admission, policy, account home): the job keeps waiting, unsealed.
   const earlier=now-3*HOUR;
   await job.limited(`You've hit your 5-hour limit · resets ${claudeStamp(earlier+HOUR)}`,earlier);
   job.account.exhausted_until=new Date(minute(earlier+HOUR));
+  job.setRefuse(true);
+  assert.deepEqual(await job.reconcile(),{state:'running'});
+  assert.deepEqual(job.launches,[]);
+  assert.ok(await job.exists(join(job.root,'quota-wait')));
+  assert.ok(await job.exists(job.result));
+  // Once the guard allows it, the same job is launched again; the limited result is not kept as the job's outcome.
+  job.setRefuse(false);
   assert.deepEqual(await job.reconcile(),{state:'running'});
   assert.deepEqual(job.launches,[job.root]);
   assert.equal(await job.exists(job.result),false);
@@ -197,15 +211,31 @@ test('a Codex weekly limit holds the account until the stated day, not for one h
  }finally{await job.cleanup();}
 });
 
-test('stopping a job that waits for its quota leaves the stop request for the next reconcile',async()=>{
+test('stopping a job that waits for its quota seals it as stopped on the next reconcile',async()=>{
  const job=await hostJob();
  try{
   await job.limited(`resets ${claudeStamp(Date.now()+HOUR)} · usage limit`);
   assert.deepEqual(await job.reconcile(),{state:'running'});
-  Object.assign(job.supervisor as object,{reconcile:async()=>({state:'running'})});
-  assert.deepEqual(await job.supervisor.stop('owner',{contextId:job.row.context_id,instanceId:'fixture',epoch:1} as never,job.input),{state:'stop_requested'});
+  // stop() writes the request and runs the real reconcile, which leaves the wait and rewrites the result as stopped before
+  // the ledger seal (the in-memory ledger stops there).
+  await assert.rejects(job.supervisor.stop('owner',{contextId:job.row.context_id,instanceId:'fixture',epoch:1} as never,job.input),/SEAL_REACHED/);
   assert.ok(await job.exists(join(job.root,'stop-requested')));
+  assert.equal(JSON.parse(await readFile(job.result,'utf8')).failureCode,'EXECUTION_NATIVE_STOPPED');
+  assert.equal(await job.exists(join(job.root,'quota-wait')),false);
   assert.deepEqual(job.launches,[]);
+ }finally{await job.cleanup();}
+});
+
+test('a job waiting for its quota runs again when the owner releases the account',async()=>{
+ const job=await hostJob();
+ try{
+  await job.limited(`You've hit your 5-hour limit · resets ${claudeStamp(Date.now()+2*HOUR)}`);
+  assert.deepEqual(await job.reconcile(),{state:'running'});
+  assert.ok(job.account.exhausted_until);
+  job.account.exhausted_until=null; // releasePersonalAccount
+  assert.deepEqual(await job.reconcile(),{state:'running'});
+  assert.equal(job.launches.length,1);
+  assert.equal(job.account.exhausted_until,null,'the released account is not marked out again by the same limit');
  }finally{await job.cleanup();}
 });
 
