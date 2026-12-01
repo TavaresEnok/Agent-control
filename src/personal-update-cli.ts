@@ -117,6 +117,20 @@ async function panelResponds(url:string){
  return response.status===200&&/^text\/html(?:;|$)/i.test(response.headers.get('content-type')??'');
 }
 
+/** Right after the restart the gateway warms the managers and reconciles, so one probe can time out while the panel
+ * answers seconds later. Probes again for about a minute, with short pauses. */
+async function panelServes(url:string,deps:UpdateDeps){
+ const now=deps.now??(()=>performance.now());
+ const wait=deps.wait??sleep;
+ const probe=deps.panel??panelResponds;
+ const deadline=now()+60_000;
+ for(;;){
+  if(await probe(url).catch(()=>false))return true;
+  if(now()>=deadline)return false;
+  await wait(2000);
+ }
+}
+
 async function waitForGateway(unit:string,deps:UpdateDeps){
  const now=deps.now??(()=>performance.now());
  const wait=deps.wait??sleep;
@@ -362,7 +376,7 @@ export async function runPersonalUpdate(argv:string[],deps:UpdateDeps={}){
     `O reinício de ${unit} falhou após a migração. Confira a unidade instalada e rode ${journal}.`);
    const checkStable=await waitForGateway(unit,deps).catch(()=>{throw new Error(gatewayFailure);});
    await stage(async()=>{
-    if(!await (deps.panel??panelResponds)(url))throw new Error('PANEL_UNAVAILABLE');
+    if(!await panelServes(url,deps))throw new Error('PANEL_UNAVAILABLE');
    },`O painel não serviu HTML em ${url}. Confira o build do painel e rode ${journal}.`);
    await stage(checkStable,gatewayFailure);
   }catch(error){throw new Error((error as Error).message+recovery());}

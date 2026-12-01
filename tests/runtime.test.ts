@@ -112,6 +112,11 @@ test('C03/C05/C07/C08: process takeover, actual Cezar DAG, Git, retries and ingr
     await db.pool.query("UPDATE ac_operations SET state='uncertain' WHERE id=$1", [unresolved.operation_id]);
     await assert.rejects(runtime.dispatch(unresolved, authority), (e: unknown) => e instanceof Refusal && e.code === 'OPERATION_UNCERTAIN');
     assert.equal(runtime.store.listRuns().length, 1);
+    // A settled run pruned from the native store already has projected status rows: it is not started again.
+    const pruned = await db.accept('owner', { ...body, intentId: randomUUID(), deliveryAttemptId: randomUUID() }, authority, 'api');
+    await db.event('owner', { schemaVersion: 1, eventId: randomUUID(), contextId: context, runId: pruned.run_id, planRevision: pruned.plan_revision, seq: 0, status: 'queued' }, authority);
+    await assert.rejects(runtime.dispatch(pruned, authority), (e: unknown) => e instanceof Refusal && e.code === 'RUN_RECORD_PRUNED');
+    assert.equal(runtime.store.listRuns().length, 1);
     await assert.rejects(db.pool.query("UPDATE ac_frozen_plans SET snapshot='{}' WHERE intent_id=$1", [intent.id]), /FROZEN_PLAN_IMMUTABLE/);
     const foreignProject = randomUUID();
     await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)', [foreignProject, 'Foreign fixture']);

@@ -398,6 +398,9 @@ export class CezarRuntime {
       }
       const existing = this.store.getRun(intent.run_id);
       if (existing) return;
+      // Status rows exist only after the run was stored: the native store pruned a settled run. Starting it again
+      // would rerun the plan and restart its sequence over the rows already projected (EVENT_SEQUENCE_CONFLICT).
+      if ((await c.query('SELECT 1 FROM ac_events WHERE run_id=$1 LIMIT 1', [intent.run_id])).rowCount) throw new Refusal('RUN_RECORD_PRUNED');
       if (current.rows[0].state !== 'registered') throw new Refusal('OPERATION_UNCERTAIN');
       this.admittedWorkflows.set(intent.run_id,workflow);
       this.authorities.set(intent.run_id, authority);

@@ -57,6 +57,23 @@ test('update waits for the verified backup and migration before restart, then pr
  assert.match(output,/Atualização concluída/);
 });
 
+test('panel slow right after the restart is probed again until it serves HTML',async t=>{
+ const file=await fixture(t);
+ let elapsed=0;
+ const probes:number[]=[];
+ const output=await runPersonalUpdate([file],{
+  backup:async()=>{},initialize:async()=>{},
+  systemctl:async([action,,property])=>property?.includes('ExecStart')?target(file):action==='restart'||action==='reset-failed'?'':active,
+  now:()=>elapsed,
+  wait:async ms=>{elapsed+=ms;},
+  // Busy gateway: the first probes time out (a rejected fetch), then a non-HTML answer, then the panel.
+  panel:async()=>{probes.push(elapsed);if(probes.length<=3)throw new Error('TimeoutError');return probes.length>4;},
+ });
+ assert.match(output,/Atualização concluída/);
+ assert.equal(probes.length,5);
+ assert.deepEqual(probes.map(at=>at-probes[0]!),[0,2000,4000,6000,8000]);
+});
+
 test('update stops at every failure and reports the stage',async t=>{
  const file=await fixture(t);
  const beforeRestart=['target','backup','initialize','target'];
@@ -70,7 +87,8 @@ test('update stops at every failure and reports the stage',async t=>{
   ['restart',/reinício.*falhou/,afterRestart],
   ['loop',/não ficou estável/,[...afterRestart,'show','show']],
   ['timeout',/não ficou estável/,[...afterRestart,'show','show']],
-  ['panel',/painel não serviu HTML/,[...afterRestart,'show','show','panel']],
+  // The panel is probed again for about a minute (each fake wait here is 15 s) before the stage fails.
+  ['panel',/painel não serviu HTML/,[...afterRestart,'show','show','panel','panel','panel','panel','panel']],
   ['afterPanel',/não ficou estável/,[...afterRestart,'show','show','panel','show']],
  ] as const;
  for(const [failed,message,expected] of cases){
