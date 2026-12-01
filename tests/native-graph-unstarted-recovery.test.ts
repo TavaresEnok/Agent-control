@@ -45,7 +45,8 @@ test('unstarted managed native task adopts the successor only with intact frozen
   const session=randomUUID(),run={id:parent.run_id,workflowDef:recipe.workflow,graphState:{cursor,outputs:{[cursor]:{runId:unit.runId}}},steps:[]};
   assert.equal(ids.length,1);
   const child={id:unit.runId,workflowDef:{name:'(planned)',source:'built-in',steps:[{id:'task',name:unit.id,prompt:'{{task}}'}]},dispatch:{parentRunId:run.id,rootRunId:run.id},status:'waiting',error:'Managed execution awaiting authoritative reconciliation',graphState:{cursor:'task'},steps:[{id:'task',sessionId:session}]};
-  let resumes=0;const boundary={ledger:db,projectId:project,store:{getRun:(id:string)=>id===run.id?run:id===child.id?child:undefined},nativeImplementation:native,engineering:{},managedPlans:new Map(),authorities:new Map(),resumeManagedRecord:async()=>{resumes++;return true;}};
+  let resumes=0;const boundary={ledger:db,projectId:project,store:{getRun:(id:string)=>id===run.id?run:id===child.id?child:undefined},nativeImplementation:native,engineering:{},managedPlans:new Map(),authorities:new Map(),resumeManagedRecord:async()=>{resumes++;return true;},
+   recoverLaunchedUnits:(CezarRuntime.prototype as unknown as {recoverLaunchedUnits:unknown}).recoverLaunchedUnits};
   const recover=(CezarRuntime.prototype as unknown as {recoverManagedGraph:(this:unknown,i:typeof parent,a:typeof next)=>Promise<void>}).recoverManagedGraph;
   await db.pool.query('UPDATE ac_operations SET native_session_id=$2 WHERE id=$1',[intent.operation_id,randomUUID()]);
   await assert.rejects(recover.call(boundary,parent,next),/MANAGED_RECOVERY_SESSION_MISMATCH/);assert.equal(resumes,0);

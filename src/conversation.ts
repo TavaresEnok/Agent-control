@@ -56,6 +56,8 @@ export class ConversationEndpoint {
   private readonly replanned=new Set<string>();
   /** Runs whose status projection was refused (run|seq|status), logged once per process. */
   private readonly projectionHeld=new Set<string>();
+  /** Set when the current tick held an intent; such a tick does not announce a recovery. */
+  private heldInTick=false;
   private pendingFailure: unknown;
   lastError: string | undefined;
   recoveredCheckpoint: Checkpoint | null = null;
@@ -107,6 +109,8 @@ export class ConversationEndpoint {
     if(this.options.personalConversation){let renewing=false;this.leaseTimer=setInterval(()=>{if(renewing||this.lifecycle.signal.aborted)return;renewing=true;void this.ledger.heartbeat(this.options.authority).catch(()=>{/* a lost lease surfaces as STALE_MANAGER on the next fenced tick */}).finally(()=>{renewing=false;});},4000);this.leaseTimer.unref?.();}
     this.timer = setInterval(() => { if (this.busy) return; this.busy = true;
       void this.tick().then(async() => {
+        // A tick that held an intent is not a recovery: the owner was told about that intent and it is still held.
+        if(this.heldInTick)return;
         if(this.lastError)await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
           {entityId:this.options.authority.contextId,source:'manager',planRevision:0,seq:0,status:'recovered'});
         this.lastError = undefined;
@@ -434,8 +438,11 @@ export class ConversationEndpoint {
     await this.ledger.heartbeat(this.options.authority);
     if(this.options.transportOnly)return;
     let recoveryFailure:unknown;
+    this.heldInTick=false;
     try{await this.runtime.reconcileCancellations(this.options.authority,this.options.principal);}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure=error;}
-    try{await this.runtime.recoverManaged(this.options.authority);}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}
+    try{for(const held of await this.runtime.recoverManaged(this.options.authority)??[])await this.holdIntent(held.intent,'recovery',held.error);}
+    catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}
+    await this.runtime.releaseOrphanSettled?.().catch(containFailure('ORPHAN_RUN_RELEASE_FAILED',undefined));
     if(this.options.personalConversation){try{await this.recoverProposalStarts();}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}}
     if (Date.now() - this.lastPendingAt >= 1000) {
       this.lastPendingAt = Date.now();
@@ -446,12 +453,17 @@ export class ConversationEndpoint {
       FROM ac_intents i LEFT JOIN ac_plan_cancellations x ON x.intent_id=i.id
       WHERE i.context_id=$1 AND i.parent_intent_id IS NULL ORDER BY i.created_at`, [this.options.authority.contextId]);
     let capacityWait:Refusal|undefined;
-    // Last projected status of each run, read once per tick (the next sequence for a status without a new event).
+    // Last projected status of each run of this tick, read once (the next sequence for a status without a new event).
+    // Only these runs are read, through the UNIQUE(run_id,seq) index.
     const projected=new Map<string,{seq:number;status:string}>();
-    for(const row of (await this.ledger.pool.query(`SELECT DISTINCT ON (run_id) run_id,seq,status FROM ac_events WHERE context_id=$1 ORDER BY run_id,seq DESC`,[this.options.authority.contextId])).rows??[])
+    const tickRuns=intents.rows.filter(row=>!row.cancellation_state).map(row=>row.run_id);
+    if(tickRuns.length)for(const row of (await this.ledger.pool.query(`SELECT DISTINCT ON (run_id) run_id,seq,status FROM ac_events
+      WHERE context_id=$1 AND run_id=ANY($2::uuid[]) ORDER BY run_id,seq DESC`,[this.options.authority.contextId,tickRuns])).rows??[])
       projected.set(String(row.run_id),{seq:Number(row.seq),status:String(row.status)});
     for (const intent of intents.rows) {
       if(intent.cancellation_state){
+        // A confirmed cancellation is the plan's final state: its run no longer needs to wait for a projection.
+        if(intent.cancellation_state==='confirmed')this.runtime.projectedSettled?.add(intent.run_id);
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
           {entityId:intent.run_id,source:'cancellation',planRevision:intent.plan_revision,seq:0,
             status:intent.cancellation_state==='confirmed'?'cancel_confirmed':'cancel_requested',reason:intent.cancellation_state==='confirmed'?'NONE':'PLAN_CANCELLATION_REQUESTED'});
@@ -539,7 +551,7 @@ export class ConversationEndpoint {
       }catch(error){
         // A conflicting projection holds only this run: the guard in ledger.event stays, and the next runs still project.
         if(!(error instanceof Refusal)||error.code!=='EVENT_SEQUENCE_CONFLICT')throw error;
-        this.holdProjection(run.id,seq+'|'+run.status,error);continue;
+        await this.holdIntent(intent,seq+'|'+run.status,error);continue;
       }
       const status=notificationStatus(run.status);
       await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
@@ -547,7 +559,7 @@ export class ConversationEndpoint {
           reason:status==='failed'?'EXECUTION_FAILED':status==='waiting'?notificationReason(run.error):['cancelled','canceled'].includes(status)?'RECONCILIATION_REQUIRED':'NONE'});
       }catch(error){
         if(managerWideFailure(error))throw error;
-        this.holdProjection(intent.run_id,'intent',error);continue;
+        await this.holdIntent(intent,'intent',error);continue;
       }
     }
     if(this.options.personalConversation){
@@ -616,10 +628,17 @@ export class ConversationEndpoint {
     if (recoveryFailure !== undefined) throw recoveryFailure;
     if (capacityWait) throw capacityWait;
   }
-  /** One stderr line per run, reason and process (a restart logs a held run again once). */
-  private holdProjection(runId:string,detail:string,error:unknown){
-    const key=runId+'|'+detail+'|'+failureCode(error);if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
-    try{console.error(JSON.stringify({event:'RUN_PROJECTION_HELD',code:failureCode(error),runId}));}catch{/* stderr failed */}
+  /** An intent refused for itself alone is held and the tick goes on. Once per intent, reason and process (a restart
+   * reports a held intent again once): one stderr line, a blocker for the owner and an `intent.held` audit row. */
+  private async holdIntent(intent:{id:string;run_id:string;plan_revision:number},detail:string,error:unknown){
+    this.heldInTick=true;
+    const code=failureCode(error),key=intent.id+'|'+detail+'|'+code;if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
+    try{console.error(JSON.stringify({event:'INTENT_HELD',code,intentId:intent.id,runId:intent.run_id}));}catch{/* stderr failed */}
+    await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+      {entityId:intent.run_id,source:'manager',planRevision:intent.plan_revision,seq:0,status:'blocked',reason:notificationReason(error)})
+      .catch(containFailure('INTENT_HELD_NOTICE_DEFERRED',undefined));
+    await this.ledger.pool.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'intent.held',$2)",[this.options.authority.contextId,{intentId:intent.id,code}])
+      .catch(containFailure('INTENT_HELD_AUDIT_NOT_RECORDED',undefined));
   }
   private async receivePending() {
     const claimed=await this.conversation.claimOwnerMessage();

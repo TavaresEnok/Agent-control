@@ -113,6 +113,8 @@ export class NativeImplementation{
     if(Number(op.manager_epoch)===authority.epoch&&g.state==='reserved'&&Number(g.manager_epoch)===authority.epoch)return true;
     if(g.state==='reserved')await c.query("UPDATE ac_capacity_grants SET state='released',physical_receipt=$2 WHERE id=$1",[g.id,{state:'not_started',source:'native-unstarted-recovery'}]);
    }
+   // Already adopted by this manager and waiting for capacity: a new attempt id would orphan its capacity wait.
+   else if(Number(op.manager_epoch)===authority.epoch)return true;
    await c.query('UPDATE ac_operations SET manager_epoch=$2,grant_id=NULL,execution_attempt_id=$3 WHERE id=$1',[intent.operation_id,authority.epoch,randomUUID()]);return true;
   });
  }

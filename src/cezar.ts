@@ -21,7 +21,7 @@ import { requireManagedRunnerBoundary } from '../upstream/cezar/packages/cezar/d
 import {childTaskEnvelope} from '../upstream/cezar/packages/cezar/dist/dispatch/engine.js';
 import type { AgentRunner, AgentSession, AgentEvent, AgentRunResult } from '../upstream/cezar/packages/cezar/dist/core/agent-runner.js';
 import { Authority, Command, digest, Refusal } from './contracts.ts';
-import {failureCode,managerWideFailure} from './failure-log.ts';
+import {managerWideFailure} from './failure-log.ts';
 import { claimWorktreeWriter } from './worktree-lease.ts';
 import { refuseCurrentProtectedGate } from './quality.ts';
 import { Ledger, type Intent } from './ledger.ts';
@@ -55,6 +55,10 @@ function terminate(child:ChildProcess,signal:NodeJS.Signals){
 }
 
 /** Sole DAG owner is Cezar. This adapter admits a frozen definition and projects its state. */
+/** Retention veto: a settled plan run ("Intent <id>", no dispatch parent) stays until its final status is projected. */
+export function planRunRetained(run:{id:string;task?:string;dispatch?:{parentRunId?:string}},projected:ReadonlySet<string>){
+  return !run.dispatch?.parentRunId&&/^Intent [0-9a-f-]{36}$/.test(String(run.task??''))&&!projected.has(run.id);
+}
 export class CezarRuntime {
   readonly capacity: Capacity;
   readonly engineering:EngineeringStages|undefined;
@@ -70,10 +74,24 @@ export class CezarRuntime {
   private readonly admittedWorkflows=new Map<string,unknown>();
   private readonly children = new Set<ChildProcess>();
   private readonly recovering = new Set<string>();
-  /** Plan runs whose settled status the manager tick has projected in this process. */
+  /** Plan runs whose settled status the manager tick has projected in this process (or that nothing will project). */
   readonly projectedSettled = new Set<string>();
-  /** Plans whose recovery was refused (intent|code), logged once per process. */
-  private readonly recoveryHeld = new Set<string>();
+  private orphansAt=0;
+  /** A settled plan run whose intent no longer exists in the ledger is never projected: release it to retention.
+   * At most once a minute; only runs the hook still retains are looked up. */
+  async releaseOrphanSettled(){
+    if(Date.now()-this.orphansAt<60_000)return;this.orphansAt=Date.now();
+    const candidates=new Map<string,string>();
+    for(const run of this.store.listRuns()){
+      const match=/^Intent ([0-9a-f-]{36})$/.exec(String(run.task??''));
+      if(match&&!['queued','running','waiting'].includes(run.status)&&planRunRetained(run,this.projectedSettled))candidates.set(match[1]!,run.id);
+    }
+    if(!candidates.size)return;
+    const present=new Set((await this.ledger.pool.query('SELECT id FROM ac_intents WHERE id=ANY($1::uuid[])',[[...candidates.keys()]])).rows.map(row=>String(row.id)));
+    for(const [intentId,runId] of candidates)if(!present.has(intentId))this.projectedSettled.add(runId);
+  }
+  /** Per context: plans the last complete recovery pass refused, for the manager tick to report. */
+  private readonly recoveryHeld = new Map<string,Map<string,{intent:Intent;error:unknown}>>();
   private readonly recoveryAt = new Map<string,number>();
   private readonly semaphore:WorkspaceSemaphore;
   private budgetRefresh:Promise<void>|undefined;
@@ -120,7 +138,7 @@ export class CezarRuntime {
     this.store = RunStore.open(join(repo, '.ai/cezar'), { keepLive: true });
     // A settled plan run stays in the store until the manager tick has recorded its final status (ac_events):
     // pruning it earlier would lose that status. Child runs are not projected and follow the normal quota.
-    this.store.retainSettled=run=>!run.dispatch?.parentRunId&&/^Intent [0-9a-f-]{36}$/.test(String(run.task??''))&&!this.projectedSettled.has(run.id);
+    this.store.retainSettled=run=>planRunRetained(run,this.projectedSettled);
     requireManagedRunnerBoundary();
     this.manager = new RunManager(this.store, repo, { semaphore:this.semaphore,managed: {
       authorizeStart: (workflow, input, graphOwned) => {
@@ -921,6 +939,45 @@ export class CezarRuntime {
         [authority.contextId,{intentId:intent.id,operationId:intent.operation_id,previousEpoch:Number(row.manager_epoch),epoch:authority.epoch,proof:advice?'no-writer-launch-or-grant; advice-verified':'no-launch-or-grant'}]);
     });
   }
+  /** The units of the launch at the parent's cursor. Every unit is visited (a fork does not stop at its first
+   * sibling): a parked one is prepared and resumed, a done one is checked, and one that is running, queued or in the
+   * capacity queue is left alone, so its preparation (and execution attempt) is not redone on every pass. A failed or
+   * canceled unit, or an identity mismatch, refuses this plan only, after the siblings were handled.
+   * Returns true when every unit is done and the parent may replay the launch. */
+  private async recoverLaunchedUnits(recipe:ManagedRecipe,ids:string[],authority:Authority,native:boolean){
+    let done=true,refusal:Refusal|undefined;
+    for(const id of ids){
+      const unit=recipe.units.find(value=>value.id===id)!;
+      const child=this.store.getRun(unit.runId);
+      const intent=child?(await this.ledger.pool.query<Intent>('SELECT * FROM ac_intents WHERE id=$1',[unit.intentId])).rows[0]:undefined;
+      if(!child||!intent){done=false;continue;}
+      if(['failed','canceled','cancelled'].includes(child.status)){refusal??=new Refusal('MANAGED_RECOVERY_UNIT_FAILED');done=false;continue;}
+      const parked=child.status==='waiting'&&child.error==='Managed execution awaiting authoritative reconciliation';
+      if(child.status!=='done'&&!parked){done=false;continue;}
+      const session=child.steps.find(step=>step.id==='task')?.sessionId;
+      const operation=(await this.ledger.pool.query('SELECT state,native_session_id FROM ac_operations WHERE id=$1 AND intent_id=$2',[unit.operationId,intent.id])).rows[0];
+      if(!operation){refusal??=new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');done=false;continue;}
+      if(!session||operation.native_session_id!==session){
+        // An unstarted native operation has no native session yet, and its child step none either (it never
+        // left the admission wait). Only the subsequent fenced preparation can establish that no job or launch
+        // exists and adopt it; every other mismatch remains an error.
+        if(!native||unit.kind!=='task'||operation.state!=='registered'||operation.native_session_id!==null||
+           (await this.ledger.pool.query('SELECT 1 FROM ac_native_execution_jobs WHERE id=$1',[unit.operationId])).rowCount){
+          refusal??=new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');done=false;continue;}
+      }
+      let ready:boolean;
+      if(unit.kind==='composition')ready=await this.engineering!.replayManagedComposition(intent,authority,unit);
+      else if(native)ready=await this.nativeImplementation!.prepareRecovery(intent,authority);
+      else ready=await this.isolated!.reconcileManagedTask(intent,authority,unit)==='completed';
+      if(!ready){done=false;continue;}
+      if(parked){
+        done=false;
+        if(child.graphState?.cursor==='task')await this.resumeManagedRecord(intent,authority,false);
+      }
+    }
+    if(refusal)throw refusal;
+    return done;
+  }
   private async recoverManagedGraph(parent:Intent,authority:Authority){
     const recipe=await readManagedRecipe(this.ledger,parent.id);
     const native=recipe.mode==='native';
@@ -961,33 +1018,7 @@ export class CezarRuntime {
       const expected=ids.map(id=>recipe.units.find(unit=>unit.id===id)?.runId);
       // A partially persisted fork or orphan is intentionally not repaired.
       if(saved.length!==expected.length||saved.some((id,index)=>!id||id!==expected[index]))return;
-      for(const id of ids){
-        const unit=recipe.units.find(value=>value.id===id)!;
-        const child=this.store.getRun(unit.runId);if(!child)return;
-        const intent=(await this.ledger.pool.query<Intent>('SELECT * FROM ac_intents WHERE id=$1',[unit.intentId])).rows[0];
-        if(!intent)return;
-        const session=child.steps.find(step=>step.id==='task')?.sessionId;
-        const operation=(await this.ledger.pool.query('SELECT state,native_session_id FROM ac_operations WHERE id=$1 AND intent_id=$2',[unit.operationId,intent.id])).rows[0];
-        if(!operation)throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');
-        if(!session||operation.native_session_id!==session){
-          // An unstarted native operation has no native session yet, and its child step none either (it never
-          // left the admission wait). Only the subsequent fenced preparation can establish that no job or launch
-          // exists and adopt it; every other mismatch remains an error.
-          if(!native||unit.kind!=='task'||operation.state!=='registered'||operation.native_session_id!==null||
-             (await this.ledger.pool.query('SELECT 1 FROM ac_native_execution_jobs WHERE id=$1',[unit.operationId])).rowCount)
-            throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');
-        }
-        if(unit.kind==='composition'){
-          if(!await this.engineering.replayManagedComposition(intent,authority,unit))return;
-        }else if(native){
-          if(!await this.nativeImplementation!.prepareRecovery(intent,authority))return;
-        }else if(await this.isolated!.reconcileManagedTask(intent,authority,unit)!=='completed')return;
-        if(child.status==='waiting'&&child.error==='Managed execution awaiting authoritative reconciliation'){
-          if(child.graphState?.cursor!=='task')return;
-          await this.resumeManagedRecord(intent,authority,false);return;
-        }
-        if(child.status!=='done')return;
-      }
+      if(!await this.recoverLaunchedUnits(recipe,ids,authority,native))return;
       this.managedReplayLaunches.set(`${run.id}:${cursor}`,authority.epoch);
       if(!await this.resumeManagedRecord(parent,authority,true))this.managedReplayLaunches.delete(`${run.id}:${cursor}`);
       return;
@@ -1018,10 +1049,14 @@ export class CezarRuntime {
   }
   /** Rejoin the native graph only after reconciling the interrupted implementation.
    * Called by the existing conversation heartbeat, never by a second scheduler. */
-  async recoverManaged(authority:Authority){
+  /** Returns the plans the last complete pass of this context could not recover (refused for that plan alone),
+   * so the caller tells the owner; a pass skipped by the rate limit returns the previous list. */
+  async recoverManaged(authority:Authority):Promise<{intent:Intent;error:unknown}[]>{
+    const previous=()=>[...(this.recoveryHeld.get(authority.contextId)?.values()??[])];
     if(!this.running||!this.lock||this.recovering.has(authority.contextId)||
-       Date.now()-(this.recoveryAt.get(authority.contextId)??0)<1000)return;
+       Date.now()-(this.recoveryAt.get(authority.contextId)??0)<1000)return previous();
     this.recovering.add(authority.contextId);this.recoveryAt.set(authority.contextId,Date.now());
+    const held=new Map<string,{intent:Intent;error:unknown}>();
     try{
       const intents=(await this.ledger.pool.query<Intent>(`SELECT i.* FROM ac_intents i JOIN ac_contexts x ON x.id=i.context_id
         WHERE i.context_id=$1 AND x.project_id=$2 AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id=i.id) ORDER BY i.created_at`,[authority.contextId,this.projectId])).rows;
@@ -1062,11 +1097,12 @@ export class CezarRuntime {
           if(workflowRuntimeParkingReason(error)||error instanceof Refusal&&['HUMAN_PAUSED','ADMISSION_CLOSED'].includes(error.code))continue;
           if(managerWideFailure(error))throw error;
           // One plan that cannot be recovered stays parked; the plans after it are still recovered.
-          const key=intent.id+'|'+failureCode(error);
-          if(!this.recoveryHeld.has(key)){this.recoveryHeld.add(key);console.error(JSON.stringify({event:'MANAGED_RECOVERY_HELD',code:failureCode(error),intentId:intent.id}));}
+          held.set(intent.id,{intent,error});
         }
       }
+      this.recoveryHeld.set(authority.contextId,held);
     }finally{this.recovering.delete(authority.contextId);}
+    return previous();
   }
   async recordReceipt(intent: Intent, authority: Authority, receipt: unknown) {
     await this.ledger.tx(async c => {

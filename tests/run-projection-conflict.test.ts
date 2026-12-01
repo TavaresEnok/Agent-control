@@ -1,25 +1,35 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {digest,Refusal} from '../src/contracts.ts';
 import {ConversationEndpoint} from '../src/conversation.ts';
-import {CezarRuntime} from '../src/cezar.ts';
+import {CezarRuntime,planRunRetained} from '../src/cezar.ts';
+import {RunStore} from '../upstream/cezar/packages/cezar/dist/runs/store.js';
 
-// One intent whose dispatch, observation or status projection is refused must not stop the other intents of the
-// same tick; only a manager-wide failure does. Ledger and runtime are in-memory shells. The event table keeps the
-// replay guard of ledger.event (same seq, other status: EVENT_SEQUENCE_CONFLICT).
+// One intent whose dispatch, observation, projection or recovery is refused must not stop the other intents of the
+// same tick; only a manager-wide failure does. A held intent is reported once: stderr, a blocker for the owner and an
+// `intent.held` audit row. Ledger and runtime are in-memory shells; the event table keeps the replay guard of
+// ledger.event (same seq, other status: EVENT_SEQUENCE_CONFLICT).
 const context='71a979e7-0000-4000-8000-000000000001',authority={contextId:context,epoch:1};
-const intent=(n:number)=>({id:'intent-'+n,run_id:'run-'+n,context_id:context,plan_revision:n,state:'queued',cancellation_state:null,
+const intent=(n:number,cancellation_state:string|null=null)=>({id:'intent-'+n,run_id:'run-'+n,context_id:context,plan_revision:n,state:'queued',cancellation_state,
  command:{payload:{workflow:'managed-synthetic-v1'}}});
 
-function endpointWith(intents:ReturnType<typeof intent>[],dispatch:(i:{run_id:string})=>Promise<unknown>,events=new Map<string,string>()){
- const observed:string[]=[],logged:string[]=[];
+function endpointWith(intents:ReturnType<typeof intent>[],dispatch:(i:{run_id:string})=>Promise<unknown>,options:{events?:Map<string,string>;recovery?:unknown[]}={}){
+ const events=options.events??new Map<string,string>();
+ const observed:string[]=[],logged:string[]=[],blocked:{entityId:string;reason:string}[]=[],audits:unknown[]=[],eventReads:unknown[][]=[];
  const ledger={
-  pool:{query:async(sql:string)=>{
+  pool:{query:async(sql:string,params:unknown[])=>{
    if(String(sql).includes('FROM ac_events')){
+    eventReads.push(params);
     const last=new Map<string,{run_id:string;seq:number;status:string}>();
-    for(const [key,status] of events){const [run,seq]=key.split('@');if(!last.has(run!)||last.get(run!)!.seq<Number(seq))last.set(run!,{run_id:run!,seq:Number(seq),status});}
+    for(const [key,status] of events){const [run,seq]=key.split('@');if(!(params[1] as string[]).includes(run!))continue;
+     if(!last.has(run!)||last.get(run!)!.seq<Number(seq))last.set(run!,{run_id:run!,seq:Number(seq),status});}
     return {rows:[...last.values()]};
    }
+   if(String(sql).includes("'intent.held'")){audits.push(params[1]);return {rows:[],rowCount:1};}
    return {rows:intents,rowCount:intents.length};
   }},
   tx:async(fn:(c:unknown)=>Promise<unknown>)=>fn({query:async()=>({rows:[],rowCount:1})}),
@@ -29,40 +39,61 @@ function endpointWith(intents:ReturnType<typeof intent>[],dispatch:(i:{run_id:st
    if(prior!==undefined&&prior!==value.status)throw new Refusal('EVENT_SEQUENCE_CONFLICT',409);
    events.set(key,value.status);
   }};
- const runtime={reconcileCancellations:async()=>{},recoverManaged:async()=>{},dispatch,projectedSettled:new Set<string>(),
+ const runtime={reconcileCancellations:async()=>{},recoverManaged:async()=>options.recovery??[],dispatch,projectedSettled:new Set<string>(),
   observe:async()=>{throw new Refusal('MANAGED_AGGREGATE_INCOMPLETE');}};
  const endpoint=Object.create(ConversationEndpoint.prototype);
- Object.assign(endpoint,{ledger,runtime,options:{authority,principal:'owner',sessionId:'session'},conversation:{connectionState:()=>'connected'},
-  lastPendingAt:Date.now(),announced:new Map(),projectionHeld:new Set(),validateLink:async()=>{},receivePending:async()=>{},flushNotifications:async()=>{},
-  notifications:{observe:async(_p:string,_a:unknown,_s:string,value:{entityId:string;source:string})=>{if(value.source==='runtime')observed.push(value.entityId);}}});
- const tick=async()=>{const original=console.error;console.error=(line:unknown)=>{logged.push(String(line));};try{await endpoint.tick();}finally{console.error=original;}};
- return {tick,observed,logged,events,runtime};
+ Object.assign(endpoint,{ledger,runtime,options:{authority,principal:'owner',sessionId:'session'},conversation:{connectionState:()=>'connected',close:()=>{}},
+  lastPendingAt:Date.now(),announced:new Map(),projectionHeld:new Set(),heldInTick:false,lifecycle:new AbortController(),
+  validateLink:async()=>{},receivePending:async()=>{},flushNotifications:async()=>{},
+  notifications:{observe:async(_p:string,_a:unknown,_s:string,value:{entityId:string;source:string;status:string;reason:string})=>{
+   if(value.source==='runtime')observed.push(value.entityId);
+   if(value.source==='manager'&&(value.status==='blocked'||value.status==='recovered'))blocked.push({entityId:value.entityId,reason:value.status==='recovered'?'recovered':value.reason});
+  }}});
+ const quiet=async<T>(body:()=>Promise<T>)=>{const original=console.error;console.error=(line:unknown)=>{logged.push(String(line));};try{return await body();}finally{console.error=original;}};
+ return {endpoint,tick:()=>quiet(()=>endpoint.tick()),quiet,observed,logged,blocked,audits,events,runtime,eventReads};
 }
 
-test('a refusal about one intent holds that intent only, once per process; the other runs still project',async()=>{
+test('a refusal about one intent holds that intent only and is reported once; the other runs still project',async()=>{
+ const recovering={...intent(6),run_id:'run-6'};
  const s=endpointWith([intent(1),intent(2),intent(3),intent(4),intent(5)],async(i)=>{
   if(i.run_id==='run-2')throw new Refusal('RUN_RECORD_PRUNED');
   // Capacity refused: observe is consulted, and its own per-intent refusal is held too.
   if(i.run_id==='run-3')throw new Refusal('CAPACITY_QUEUED');
   if(i.run_id==='run-4')throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');
   return {id:i.run_id,status:i.run_id==='run-5'?'done':'running',lastSeq:4};
- });
+ },{recovery:[{intent:recovering,error:new Refusal('MANAGED_RECOVERY_UNIT_FAILED')}]});
  await assert.rejects(s.tick(),(e:unknown)=>e instanceof Refusal&&e.code==='CAPACITY_QUEUED');
  await assert.rejects(s.tick(),(e:unknown)=>e instanceof Refusal&&e.code==='CAPACITY_QUEUED');
  assert.deepEqual(s.observed,['run-1','run-5','run-1','run-5']);
- assert.deepEqual(s.logged.map(line=>JSON.parse(line)),[
-  {event:'RUN_PROJECTION_HELD',code:'RUN_RECORD_PRUNED',runId:'run-2'},
-  {event:'RUN_PROJECTION_HELD',code:'MANAGED_AGGREGATE_INCOMPLETE',runId:'run-3'},
-  {event:'RUN_PROJECTION_HELD',code:'MANAGED_RECOVERY_SESSION_MISMATCH',runId:'run-4'}]);
+ const held=[['intent-6','run-6','MANAGED_RECOVERY_UNIT_FAILED'],['intent-2','run-2','RUN_RECORD_PRUNED'],['intent-3','run-3','MANAGED_AGGREGATE_INCOMPLETE'],['intent-4','run-4','MANAGED_RECOVERY_SESSION_MISMATCH']];
+ assert.deepEqual(s.logged.map(line=>JSON.parse(line)),held.map(([intentId,runId,code])=>({event:'INTENT_HELD',code,intentId,runId})));
+ assert.deepEqual(s.audits,held.map(([intentId,,code])=>({intentId,code})));
+ assert.deepEqual(s.blocked.map(row=>row.entityId),['run-6','run-2','run-3','run-4']);
+ assert.equal(s.endpoint.heldInTick,true);
  // The settled plan run is now projected, so retention may prune it; the running one is not.
  assert.deepEqual([...s.runtime.projectedSettled],['run-5']);
+ // Only the runs of this tick are read from ac_events.
+ assert.deepEqual(s.eventReads[0],[context,['run-1','run-2','run-3','run-4','run-5']]);
+});
+
+test('a tick that held an intent does not announce a recovery',async()=>{
+ const s=endpointWith([intent(1)],async()=>{throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');});
+ s.endpoint.lastError='EVENT_SEQUENCE_CONFLICT';
+ await s.quiet(async()=>{s.endpoint.armTick();await new Promise(resolve=>setTimeout(resolve,800));s.endpoint.close();});
+ assert.ok(s.blocked.length>=1);
+ assert.equal(s.blocked.some(row=>row.reason==='recovered'),false);
+ // Once nothing is held, the recovery is announced.
+ const clean=endpointWith([intent(1)],async()=>({id:'run-1',status:'running',lastSeq:1}));
+ clean.endpoint.lastError='EVENT_SEQUENCE_CONFLICT';
+ await clean.quiet(async()=>{clean.endpoint.armTick();await new Promise(resolve=>setTimeout(resolve,800));clean.endpoint.close();});
+ assert.deepEqual(clean.blocked,[{entityId:context,reason:'recovered'}]);
 });
 
 test('a status changed without a new event is projected after the last row, never as a conflict',async()=>{
  // Projected before a restart: queued at 0 and running at 6. The restart parks the run as waiting, still at seq 6;
  // a recreated plan run starts again at seq 0 over its old rows.
  const events=new Map([['run-1@0','queued'],['run-1@6','running'],['run-2@0','queued'],['run-2@38','done']]);
- const s=endpointWith([intent(1),intent(2)],async(i)=>({id:i.run_id,status:'waiting',lastSeq:i.run_id==='run-1'?6:undefined}),events);
+ const s=endpointWith([intent(1),intent(2)],async(i)=>({id:i.run_id,status:'waiting',lastSeq:i.run_id==='run-1'?6:undefined}),{events});
  await s.tick();await s.tick();
  assert.equal(events.get('run-1@7'),'waiting');assert.equal(events.get('run-2@39'),'waiting');
  assert.equal(events.size,6);assert.deepEqual(s.logged,[]);
@@ -77,12 +108,12 @@ test('a manager-wide failure still stops the tick',async()=>{
  }
 });
 
-test('managed recovery holds one plan that cannot be recovered and recovers the plans after it',async()=>{
+test('managed recovery returns the plans it could not recover and recovers the plans after them',async()=>{
  const runtime=Object.create(CezarRuntime.prototype);
- const recovered:string[]=[],logged:string[]=[];
+ const recovered:string[]=[];
  const intents=[intent(1),intent(2),intent(3)];
  let stop:unknown;
- Object.assign(runtime,{running:true,lock:{},recovering:new Set(),recoveryAt:new Map(),recoveryHeld:new Set(),admittedWorkflows:new Map(),projectId:'p',engineering:{},
+ Object.assign(runtime,{running:true,lock:{},recovering:new Set(),recoveryAt:new Map(),recoveryHeld:new Map(),admittedWorkflows:new Map(),projectId:'p',engineering:{},
   ledger:{pool:{query:async()=>({rows:intents})}},
   store:{getRun:(id:string)=>({id,status:'waiting',error:'Managed execution awaiting authoritative reconciliation',workflowDef:{}})},
   // The workflow digest check compares the run definition with the pin.
@@ -92,12 +123,37 @@ test('managed recovery holds one plan that cannot be recovered and recovers the 
    if(i.id==='intent-1')throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');
    recovered.push(i.id);
   }});
- const original=console.error;console.error=(line:unknown)=>{logged.push(String(line));};
+ const first=await runtime.recoverManaged(authority);
+ assert.deepEqual(first.map((row:{intent:{id:string};error:Refusal})=>[row.intent.id,row.error.code]),[['intent-1','MANAGED_RECOVERY_SESSION_MISMATCH']]);
+ // A pass skipped by the rate limit still returns the plans held by the last pass.
+ assert.deepEqual((await runtime.recoverManaged(authority)).map((row:{intent:{id:string}})=>row.intent.id),['intent-1']);
+ assert.deepEqual(recovered,['intent-2','intent-3']);
+ stop=new Refusal('STALE_MANAGER',409);runtime.recoveryAt.clear();
+ await assert.rejects(runtime.recoverManaged(authority),(e:unknown)=>e===stop);
+});
+
+test('a canceled or orphaned plan run is released to retention, a plan run not yet projected is kept',async()=>{
+ const folder=await mkdtemp(join(tmpdir(),'ac-plan-retention-'));
+ const previous=process.env.CEZ_RUNS_KEEP;process.env.CEZ_RUNS_KEEP='1';
  try{
-  await runtime.recoverManaged(authority);runtime.recoveryAt.clear();await runtime.recoverManaged(authority);
-  assert.deepEqual(recovered,['intent-2','intent-3','intent-2','intent-3']);
-  assert.deepEqual(logged.map(line=>JSON.parse(line)),[{event:'MANAGED_RECOVERY_HELD',code:'MANAGED_RECOVERY_SESSION_MISMATCH',intentId:'intent-1'}]);
-  stop=new Refusal('STALE_MANAGER',409);runtime.recoveryAt.clear();
-  await assert.rejects(runtime.recoverManaged(authority),(e:unknown)=>e===stop);
- }finally{console.error=original;}
+  const store=RunStore.open(folder),projected=new Set<string>();
+  store.retainSettled=run=>planRunRetained(run,projected);
+  const plan=(status:'cancelled'|'failed')=>{const run=store.createRun({title:'plan',workflow:'w',task:'Intent '+randomUUID(),steps:[]});store.updateRun(run.id,{status});return run;};
+  const filler=()=>{const run=store.createRun({title:'filler',workflow:'w',task:'other',steps:[]});store.updateRun(run.id,{status:'done'});return run;};
+  const canceled=plan('cancelled'),orphan=plan('failed');
+  filler();filler();filler();
+  assert.ok(store.getRun(canceled.id)&&store.getRun(orphan.id),'not projected: kept past the quota');
+  // The tick marks the run of a confirmed cancellation.
+  const s=endpointWith([{...intent(1,'confirmed'),run_id:canceled.id}],async()=>{throw Error('NO_DISPATCH_EXPECTED');});
+  s.runtime.projectedSettled=projected;
+  await s.tick();
+  assert.ok(projected.has(canceled.id));
+  // The runtime marks a settled plan run whose intent is gone from the ledger.
+  const runtime=Object.create(CezarRuntime.prototype);
+  Object.assign(runtime,{store,projectedSettled:projected,orphansAt:0,ledger:{pool:{query:async()=>({rows:[]})}}});
+  await runtime.releaseOrphanSettled();
+  assert.ok(projected.has(orphan.id));
+  filler();
+  assert.equal(store.getRun(canceled.id),undefined);assert.equal(store.getRun(orphan.id),undefined);
+ }finally{if(previous===undefined)delete process.env.CEZ_RUNS_KEEP;else process.env.CEZ_RUNS_KEEP=previous;await rm(folder,{recursive:true,force:true});}
 });
