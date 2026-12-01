@@ -125,7 +125,7 @@ async function panelServes(url:string,deps:UpdateDeps){
  const probe=deps.panel??panelResponds;
  const deadline=now()+60_000;
  for(;;){
-  if(await probe(url).catch(()=>false))return true;
+  if(await probe(url).catch(()=>false/* a failed or timed-out probe is one more try, not an error */))return true;
   if(now()>=deadline)return false;
   await wait(2000);
  }
