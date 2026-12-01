@@ -27,7 +27,7 @@ function runtimeWith(children:Record<string,Child>,operations:Record<string,Op>,
   nativeImplementation:{prepareRecovery:async(intent:{id:string})=>{prepared.push(intent.id.slice(7));return true;}},
   resumeManagedRecord:async(intent:{id:string})=>{resumed.push(intent.id.slice(7));return true;},
  });
- return {recover:()=>runtime.recoverLaunchedUnits(recipe,ids,{contextId:'c',epoch:2},true) as Promise<boolean>,prepared,resumed};
+ return {recover:()=>runtime.recoverLaunchedUnits(recipe,ids,{contextId:'c',epoch:2},true) as Promise<boolean>,prepared,resumed,prune:(id:string)=>{delete children[id];}};
 }
 const started=(session:string):Op=>({state:'registered',native_session_id:session});
 
@@ -60,6 +60,14 @@ test('a unit that never left the admission wait has no session and is adopted, n
  await assert.rejects(started.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_SESSION_MISMATCH');
  const launched=runtimeWith({a:{status:'waiting',error:PARKED}},{a:{state:'registered',native_session_id:null}},['a']);
  await assert.rejects(launched.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_SESSION_MISMATCH');
+});
+
+test('a unit missing from the store refuses the plan after its sibling was recovered',async()=>{
+ const s=runtimeWith({a:{status:'waiting',error:PARKED,session:'s-a',cursor:'task'},b:{status:'done',session:'s-b'}},{a:started('s-a'),b:started('s-b')});
+ // b was pruned: only a is left in the store.
+ s.prune('b');
+ await assert.rejects(s.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_IDENTITY_MISMATCH');
+ assert.deepEqual(s.prepared,['a']);assert.deepEqual(s.resumed,['a']);
 });
 
 test('every unit done lets the parent replay the launch',async()=>{

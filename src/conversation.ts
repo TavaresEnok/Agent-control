@@ -56,8 +56,6 @@ export class ConversationEndpoint {
   private readonly replanned=new Set<string>();
   /** Runs whose status projection was refused (run|seq|status), logged once per process. */
   private readonly projectionHeld=new Set<string>();
-  /** Set when the current tick held an intent; such a tick does not announce a recovery. */
-  private heldInTick=false;
   private pendingFailure: unknown;
   lastError: string | undefined;
   recoveredCheckpoint: Checkpoint | null = null;
@@ -109,8 +107,7 @@ export class ConversationEndpoint {
     if(this.options.personalConversation){let renewing=false;this.leaseTimer=setInterval(()=>{if(renewing||this.lifecycle.signal.aborted)return;renewing=true;void this.ledger.heartbeat(this.options.authority).catch(()=>{/* a lost lease surfaces as STALE_MANAGER on the next fenced tick */}).finally(()=>{renewing=false;});},4000);this.leaseTimer.unref?.();}
     this.timer = setInterval(() => { if (this.busy) return; this.busy = true;
       void this.tick().then(async() => {
-        // A tick that held an intent is not a recovery: the owner was told about that intent and it is still held.
-        if(this.heldInTick)return;
+        // A held intent has its own blocker (per run); it does not keep the manager-wide one from being cleared.
         if(this.lastError)await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
           {entityId:this.options.authority.contextId,source:'manager',planRevision:0,seq:0,status:'recovered'});
         this.lastError = undefined;
@@ -438,7 +435,6 @@ export class ConversationEndpoint {
     await this.ledger.heartbeat(this.options.authority);
     if(this.options.transportOnly)return;
     let recoveryFailure:unknown;
-    this.heldInTick=false;
     try{await this.runtime.reconcileCancellations(this.options.authority,this.options.principal);}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure=error;}
     try{for(const held of await this.runtime.recoverManaged(this.options.authority)??[])await this.holdIntent(held.intent,'recovery',held.error);}
     catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}
@@ -631,7 +627,6 @@ export class ConversationEndpoint {
   /** An intent refused for itself alone is held and the tick goes on. Once per intent, reason and process (a restart
    * reports a held intent again once): one stderr line, a blocker for the owner and an `intent.held` audit row. */
   private async holdIntent(intent:{id:string;run_id:string;plan_revision:number},detail:string,error:unknown){
-    this.heldInTick=true;
     const code=failureCode(error),key=intent.id+'|'+detail+'|'+code;if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
     try{console.error(JSON.stringify({event:'INTENT_HELD',code,intentId:intent.id,runId:intent.run_id}));}catch{/* stderr failed */}
     await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,

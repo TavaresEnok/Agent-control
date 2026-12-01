@@ -55,9 +55,12 @@ function terminate(child:ChildProcess,signal:NodeJS.Signals){
 }
 
 /** Sole DAG owner is Cezar. This adapter admits a frozen definition and projects its state. */
-/** Retention veto: a settled plan run ("Intent <id>", no dispatch parent) stays until its final status is projected. */
-export function planRunRetained(run:{id:string;task?:string;dispatch?:{parentRunId?:string}},projected:ReadonlySet<string>){
-  return !run.dispatch?.parentRunId&&/^Intent [0-9a-f-]{36}$/.test(String(run.task??''))&&!projected.has(run.id);
+/** Retention veto. A settled plan run ("Intent <id>", no dispatch parent) stays until its final status is projected.
+ * A settled dispatch child stays while its parent is live: the parent's recovery still reads it. */
+export function planRunRetained(run:{id:string;task?:string;dispatch?:{parentRunId?:string}},projected:ReadonlySet<string>,parentStatus?:(id:string)=>string|undefined){
+  const parent=run.dispatch?.parentRunId;
+  if(parent)return ['queued','running','waiting'].includes(String(parentStatus?.(parent)??''));
+  return /^Intent [0-9a-f-]{36}$/.test(String(run.task??''))&&!projected.has(run.id);
 }
 export class CezarRuntime {
   readonly capacity: Capacity;
@@ -138,7 +141,7 @@ export class CezarRuntime {
     this.store = RunStore.open(join(repo, '.ai/cezar'), { keepLive: true });
     // A settled plan run stays in the store until the manager tick has recorded its final status (ac_events):
     // pruning it earlier would lose that status. Child runs are not projected and follow the normal quota.
-    this.store.retainSettled=run=>planRunRetained(run,this.projectedSettled);
+    this.store.retainSettled=run=>planRunRetained(run,this.projectedSettled,id=>this.store.getRun(id)?.status);
     requireManagedRunnerBoundary();
     this.manager = new RunManager(this.store, repo, { semaphore:this.semaphore,managed: {
       authorizeStart: (workflow, input, graphOwned) => {
@@ -950,7 +953,8 @@ export class CezarRuntime {
       const unit=recipe.units.find(value=>value.id===id)!;
       const child=this.store.getRun(unit.runId);
       const intent=child?(await this.ledger.pool.query<Intent>('SELECT * FROM ac_intents WHERE id=$1',[unit.intentId])).rows[0]:undefined;
-      if(!child||!intent){done=false;continue;}
+      // A unit that left the store (or the ledger) cannot be checked: the plan is refused, never left silently waiting.
+      if(!child||!intent){refusal??=new Refusal('MANAGED_RECOVERY_IDENTITY_MISMATCH');done=false;continue;}
       if(['failed','canceled','cancelled'].includes(child.status)){refusal??=new Refusal('MANAGED_RECOVERY_UNIT_FAILED');done=false;continue;}
       const parked=child.status==='waiting'&&child.error==='Managed execution awaiting authoritative reconciliation';
       if(child.status!=='done'&&!parked){done=false;continue;}

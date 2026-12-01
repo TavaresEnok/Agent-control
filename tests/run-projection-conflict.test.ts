@@ -43,7 +43,7 @@ function endpointWith(intents:ReturnType<typeof intent>[],dispatch:(i:{run_id:st
   observe:async()=>{throw new Refusal('MANAGED_AGGREGATE_INCOMPLETE');}};
  const endpoint=Object.create(ConversationEndpoint.prototype);
  Object.assign(endpoint,{ledger,runtime,options:{authority,principal:'owner',sessionId:'session'},conversation:{connectionState:()=>'connected',close:()=>{}},
-  lastPendingAt:Date.now(),announced:new Map(),projectionHeld:new Set(),heldInTick:false,lifecycle:new AbortController(),
+  lastPendingAt:Date.now(),announced:new Map(),projectionHeld:new Set(),lifecycle:new AbortController(),
   validateLink:async()=>{},receivePending:async()=>{},flushNotifications:async()=>{},
   notifications:{observe:async(_p:string,_a:unknown,_s:string,value:{entityId:string;source:string;status:string;reason:string})=>{
    if(value.source==='runtime')observed.push(value.entityId);
@@ -69,24 +69,22 @@ test('a refusal about one intent holds that intent only and is reported once; th
  assert.deepEqual(s.logged.map(line=>JSON.parse(line)),held.map(([intentId,runId,code])=>({event:'INTENT_HELD',code,intentId,runId})));
  assert.deepEqual(s.audits,held.map(([intentId,,code])=>({intentId,code})));
  assert.deepEqual(s.blocked.map(row=>row.entityId),['run-6','run-2','run-3','run-4']);
- assert.equal(s.endpoint.heldInTick,true);
  // The settled plan run is now projected, so retention may prune it; the running one is not.
  assert.deepEqual([...s.runtime.projectedSettled],['run-5']);
  // Only the runs of this tick are read from ac_events.
  assert.deepEqual(s.eventReads[0],[context,['run-1','run-2','run-3','run-4','run-5']]);
 });
 
-test('a tick that held an intent does not announce a recovery',async()=>{
- const s=endpointWith([intent(1)],async()=>{throw new Refusal('MANAGED_RECOVERY_SESSION_MISMATCH');});
- s.endpoint.lastError='EVENT_SEQUENCE_CONFLICT';
- await s.quiet(async()=>{s.endpoint.armTick();await new Promise(resolve=>setTimeout(resolve,800));s.endpoint.close();});
- assert.ok(s.blocked.length>=1);
- assert.equal(s.blocked.some(row=>row.reason==='recovered'),false);
- // Once nothing is held, the recovery is announced.
- const clean=endpointWith([intent(1)],async()=>({id:'run-1',status:'running',lastSeq:1}));
- clean.endpoint.lastError='EVENT_SEQUENCE_CONFLICT';
- await clean.quiet(async()=>{clean.endpoint.armTick();await new Promise(resolve=>setTimeout(resolve,800));clean.endpoint.close();});
- assert.deepEqual(clean.blocked,[{entityId:context,reason:'recovered'}]);
+test('a manager-wide blocker is cleared and announced as recovered even while a plan stays held',async()=>{
+ // A plan held for itself on every pass, and a disk blocker on the first tick only.
+ const s=endpointWith([intent(1)],async()=>({id:'run-1',status:'running',lastSeq:1}),{recovery:[{intent:intent(2),error:new Refusal('MANAGED_RECOVERY_UNIT_FAILED')}]});
+ let ticks=0;
+ s.runtime.reconcileCancellations=async()=>{if(++ticks===1)throw new Refusal('STORAGE_LOW_SPACE');};
+ await s.quiet(async()=>{s.endpoint.armTick();await new Promise(resolve=>setTimeout(resolve,900));s.endpoint.close();});
+ assert.ok(ticks>=2);
+ assert.equal(s.endpoint.lastError,undefined);
+ // The plan's own blocker (its run), the manager blocker, then the manager's recovery, once.
+ assert.deepEqual(s.blocked,[{entityId:'run-2',reason:'RUNTIME_UNAVAILABLE'},{entityId:context,reason:'STORAGE_LOW_SPACE'},{entityId:context,reason:'recovered'}]);
 });
 
 test('a status changed without a new event is projected after the last row, never as a conflict',async()=>{
@@ -155,5 +153,16 @@ test('a canceled or orphaned plan run is released to retention, a plan run not y
   assert.ok(projected.has(orphan.id));
   filler();
   assert.equal(store.getRun(canceled.id),undefined);assert.equal(store.getRun(orphan.id),undefined);
+  // A settled dispatch child stays while its parent plan is live, and follows the quota once the parent settled.
+  store.retainSettled=run=>planRunRetained(run,projected,id=>store.getRun(id)?.status);
+  // Both are the oldest runs, so the quota prunes them first once nothing keeps them.
+  const parent=store.createRun({title:'plan',workflow:'w',task:'Intent '+randomUUID(),steps:[]});store.updateRun(parent.id,{status:'waiting',createdAt:'2000-01-01T00:00:00.000Z'});
+  const child=store.createRun({title:'unit',workflow:'w',task:'unit',steps:[]});
+  store.updateRun(child.id,{status:'done',createdAt:'2000-01-01T00:00:01.000Z',dispatch:{parentRunId:parent.id,rootRunId:parent.id}});
+  filler();filler();
+  assert.ok(store.getRun(child.id),'child of a live parent is kept');
+  store.updateRun(parent.id,{status:'done'});projected.add(parent.id);
+  filler();filler();
+  assert.equal(store.getRun(child.id),undefined);assert.equal(store.getRun(parent.id),undefined);
  }finally{if(previous===undefined)delete process.env.CEZ_RUNS_KEEP;else process.env.CEZ_RUNS_KEEP=previous;await rm(folder,{recursive:true,force:true});}
 });
