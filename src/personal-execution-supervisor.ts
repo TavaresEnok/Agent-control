@@ -347,11 +347,13 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
   const row=await this.hostRow(id);
   if(!row)return super.retireManagedWriter(principal,authority,id);
   await this.retireTerminal(principal,authority,id);
+  // The copy may have been claimed in an earlier manager epoch than the job that used it (a restart between claim and
+  // launch). Same holder, copy and context; a writer from a later epoch than the job is never retired by it.
   const proof={isolation:'simple',jobId:id,state:'exited',...this.launcher(row)};
   await this.ledger.tx(async c=>{
    await this.ledger.fence(c,authority,true);
    const updated=await c.query(`UPDATE ac_worktree_writers w SET state='neutralized',proof_digest=$2,revocation_job_id=$1,revocation_proof=$3
-    FROM ac_intents i WHERE i.id=$4 AND i.context_id=$5 AND w.parent_intent_id=i.parent_intent_id AND w.run_id=i.run_id AND w.holder_intent_id=i.id AND w.state='held' AND w.manager_epoch=$6`,[id,digest(proof),proof,row.intent_id,authority.contextId,row.manager_epoch]);
+    FROM ac_intents i WHERE i.id=$4 AND i.context_id=$5 AND w.parent_intent_id=i.parent_intent_id AND w.run_id=i.run_id AND w.holder_intent_id=i.id AND w.state='held' AND w.manager_epoch<=$6`,[id,digest(proof),proof,row.intent_id,authority.contextId,row.manager_epoch]);
    if(!updated.rowCount&&!(await c.query("SELECT 1 FROM ac_worktree_writers WHERE revocation_job_id=$1 AND proof_digest=$2 AND state='neutralized'",[id,digest(proof)])).rowCount)
     throw new Refusal('NATIVE_RETIREMENT_UNCONFIRMED');
   });
