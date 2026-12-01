@@ -292,6 +292,7 @@
   "project-ingress.test.ts",
   "project-templates.test.ts",
   "projects.test.ts",
+  "projects-warm.test.ts",
   "prontidao-cli.test.ts",
   "prontidao-target.test.ts",
   "proposal-decision.test.ts",
