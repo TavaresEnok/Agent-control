@@ -7,6 +7,8 @@ import {test} from 'node:test';
 import {Refusal} from '../src/contracts.ts';
 import type {Installation} from '../src/installation.ts';
 import {Ledger} from '../src/ledger.ts';
+import {releasePersonalVerifyLease} from '../src/personal-verify-cli.ts';
+import {acceptSecurityVerification} from '../src/verify-intent.ts';
 import {runPersonalModuleCli} from '../src/personal-module-cli.ts';
 import {parseRoundArgs, runPersonalRoundCli} from '../src/personal-round-cli.ts';
 import {correctionState, publishRoundNotice, roundChildArgs, roundDriverDeps, roundPromotionMarker, roundStepDirectory} from '../src/verification-round-driver.ts';
@@ -673,6 +675,137 @@ test('when all enabled non-Gemini exam accounts are exhausted until a future res
       await h.driver.tick();
       assert.ok(h.launches.length > 0, 'releasing an exam account wakes pending steps immediately');
     } finally {
+      await db.close();
+    }
+  });
+
+test('roundDriverDeps.requestCorrections groups same-file findings across >20 IDs capped at 5, isolates invalid files, and keeps dependencias separate',
+  {skip: !url, timeout: 60000}, async () => {
+    const db = await database('roundbatch');
+    const area = await realpath(await mkdtemp(join(tmpdir(), 'ac-round-batch-')));
+    try {
+      const data = join(area, 'data'), repo = join(area, 'repo'), installPath = join(area, 'installation.json');
+      await mkdir(data, {mode: 0o700});
+      await mkdir(join(repo, 'src'), {recursive: true});
+      await db.ledger.pool.query("UPDATE ac_installation_activation SET mode='personal' WHERE id=1");
+      await db.ledger.pool.query('INSERT INTO ac_project_repositories(project_id,repo) VALUES($1,$2)', [db.project, repo]);
+      const mainContext = await db.ledger.createContext(db.owner, db.project, randomUUID());
+      const exam = await db.ledger.ensureExamContext(db.owner, db.project, 'qa');
+      const qaAuth = await db.ledger.acquire(db.owner, exam.contextId, randomUUID(), 'round-batch-qa', 60);
+      const intent = await acceptSecurityVerification(db.ledger, db.owner, qaAuth, {projectId: db.project, commit: 'c'.repeat(40), policyRevision: 1});
+      await releasePersonalVerifyLease(db.ledger, qaAuth);
+      const runId = randomUUID();
+      const profileId = randomUUID();
+      await db.ledger.pool.query(
+        `INSERT INTO ac_verify_runs(id,project_id,context_id,intent_id,principal_id,commit_id,status,report_dir,module)
+         VALUES($1,$2,$3,$4,$5,$6,'done','20261202-130000-qa','qa')`,
+        [runId, db.project, exam.contextId, intent.id, db.owner, 'c'.repeat(40)],
+      );
+      // Create 24 findings:
+      // - src/shared.ts: ACH-001, ACH-022, ACH-023 (spans across the old 20-ID slice!)
+      // - src/heavy.ts: 7 findings ACH-002..ACH-008 -> must split [5, 2]
+      // - src/other-01.ts..src/other-13.ts: 13 findings ACH-009..ACH-021
+      // - src/removed.ts: ACH-024 (covered in DB, missing on disk -> refused without fracturing other files)
+      const filesToCreate = [
+        'src/shared.ts',
+        'src/heavy.ts',
+        ...Array.from({length: 13}, (_, index) => `src/other-${String(index + 1).padStart(2, '0')}.ts`),
+      ];
+      for (const rel of filesToCreate) await writeFile(join(repo, rel), `export const file = ${JSON.stringify(rel)};\n`);
+      for (const rel of [...filesToCreate, 'src/removed.ts']) {
+        await db.ledger.pool.query(
+          `INSERT INTO ac_verify_coverage(run_id,file,examiner_provider,examiner_model,profile_id,checklist)
+           VALUES($1,$2,'bancada','bancada',$3,'["QA-1"]'::jsonb)`,
+          [runId, rel, profileId],
+        );
+      }
+      const entries: [string, string][] = [
+        ['ACH-001', 'src/shared.ts'],
+        ...Array.from({length: 7}, (_, index) => [`ACH-${String(index + 2).padStart(3, '0')}`, 'src/heavy.ts'] as [string, string]),
+        ...Array.from({length: 13}, (_, index) => [`ACH-${String(index + 9).padStart(3, '0')}`, `src/other-${String(index + 1).padStart(2, '0')}.ts`] as [string, string]),
+        ['ACH-022', 'src/shared.ts'],
+        ['ACH-023', 'src/shared.ts'],
+        ['ACH-024', 'src/removed.ts'],
+      ];
+      for (const [index, [id, rel]] of entries.entries()) {
+        await db.ledger.pool.query(
+          `INSERT INTO ac_verify_findings(run_id,achado_id,status,severity,file,line,payload,examiner_profile_id)
+           VALUES($1,$2,'confirmado','media',$3,$4,$5::jsonb,$6)`,
+          [runId, id, rel, index + 1, JSON.stringify({title: `Achado ${id}`, snippet: 'x'}), profileId],
+        );
+      }
+      const config: Installation = {
+        schemaVersion: 1, mode: 'administration-only', activation: 'personal', databaseUrl: db.url,
+        dataDirectory: data, project: {id: db.project, label: 'round', repo, owner: db.owner}, projects: [],
+        http: {listen: '127.0.0.1', port: 8765, publicOrigin: 'http://127.0.0.1:8765'},
+      } as unknown as Installation;
+      const deps = roundDriverDeps(config, db.ledger, installPath);
+      const round = await startRound(db.ledger.pool, {projectId: db.project, principal: db.owner});
+      const result = await deps.requestCorrections(round, {
+        module: 'qa',
+        phase: 'correcoes',
+        detail: {sourceRunId: runId},
+      } as unknown as RoundStep);
+      assert.deepEqual(result.refused, [{id: 'ACH-024', code: 'VERIFY_PATH_FORBIDDEN'}]);
+      assert.equal(result.findingIds.length, 23);
+      // 1 batch for src/shared.ts (3 findings) + 2 batches for src/heavy.ts (5 + 2) + 13 batches for src/other-* = 16 requests
+      assert.equal(result.messageLocalIds.length, 16);
+      const remediations = (await db.ledger.pool.query<{finding_ids: string[]; write_paths: string[]}>(
+        'SELECT finding_ids, write_paths FROM ac_verify_remediations WHERE run_id=$1 ORDER BY finding_ids',
+        [runId],
+      )).rows;
+      const sharedBatch = remediations.filter(row => row.write_paths.includes('src/shared.ts'));
+      assert.deepEqual(sharedBatch.map(row => row.finding_ids), [['ACH-001', 'ACH-022', 'ACH-023']]);
+      const heavyBatches = remediations.filter(row => row.write_paths.includes('src/heavy.ts'));
+      assert.deepEqual(heavyBatches.map(row => row.finding_ids), [
+        ['ACH-002', 'ACH-003', 'ACH-004', 'ACH-005', 'ACH-006'],
+        ['ACH-007', 'ACH-008'],
+      ]);
+      const mainMessages = (await db.ledger.pool.query<{text: string}>(
+        'SELECT text FROM ac_personal_messages WHERE context_id=$1 AND local_id = ANY($2::text[])',
+        [mainContext, result.messageLocalIds],
+      )).rows;
+      assert.equal(mainMessages.length, 16);
+      assert.ok(mainMessages.every(m => m.text.includes('Regra de plano: agrupe todos os achados listados para o mesmo arquivo em uma única tarefa')));
+
+      // dependencias keeps separateByFinding = true (1 request per finding even on the same manifest file).
+      const depExam = await db.ledger.ensureExamContext(db.owner, db.project, 'dependencias');
+      const depAuth = await db.ledger.acquire(db.owner, depExam.contextId, randomUUID(), 'round-batch-dep', 60);
+      const depIntent = await acceptSecurityVerification(db.ledger, db.owner, depAuth, {projectId: db.project, commit: 'c'.repeat(40), policyRevision: 1});
+      await releasePersonalVerifyLease(db.ledger, depAuth);
+      const depRunId = randomUUID();
+      await writeFile(join(repo, 'package.json'), '{"name":"round-batch"}\n');
+      await db.ledger.pool.query(
+        `INSERT INTO ac_verify_runs(id,project_id,context_id,intent_id,principal_id,commit_id,status,report_dir,module)
+         VALUES($1,$2,$3,$4,$5,$6,'done','20261202-130500-dependencias','dependencias')`,
+        [depRunId, db.project, depExam.contextId, depIntent.id, db.owner, 'c'.repeat(40)],
+      );
+      await db.ledger.pool.query(
+        `INSERT INTO ac_verify_coverage(run_id,file,examiner_provider,examiner_model,profile_id,checklist)
+         VALUES($1,'package.json','bancada','bancada',$2,'["DEP-1"]'::jsonb)`,
+        [depRunId, profileId],
+      );
+      for (const id of ['ACH-001', 'ACH-002', 'ACH-003']) {
+        await db.ledger.pool.query(
+          `INSERT INTO ac_verify_findings(run_id,achado_id,status,severity,file,line,payload,examiner_profile_id)
+           VALUES($1,$2,'confirmado','alta','package.json',1,$3::jsonb,$4)`,
+          [depRunId, id, JSON.stringify({title: `Dep ${id}`, snippet: 'pkg'}), profileId],
+        );
+      }
+      const depResult = await deps.requestCorrections(round, {
+        module: 'dependencias',
+        phase: 'correcoes',
+        detail: {sourceRunId: depRunId},
+      } as unknown as RoundStep);
+      assert.equal(depResult.refused.length, 0);
+      assert.equal(depResult.messageLocalIds.length, 3);
+      const depRemediations = (await db.ledger.pool.query<{finding_ids: string[]}>(
+        'SELECT finding_ids FROM ac_verify_remediations WHERE run_id=$1 ORDER BY finding_ids',
+        [depRunId],
+      )).rows;
+      assert.deepEqual(depRemediations.map(row => row.finding_ids), [['ACH-001'], ['ACH-002'], ['ACH-003']]);
+    } finally {
+      await rm(area, {recursive: true, force: true});
       await db.close();
     }
   });

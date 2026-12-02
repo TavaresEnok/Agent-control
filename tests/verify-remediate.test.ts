@@ -19,6 +19,7 @@ import {
   VerifyRecheckRefusal,
 } from '../src/verify-remediate.ts';
 import {REMEDIATION_ACCEPTANCE, type VerifyWorker} from '../src/verify-types.ts';
+import {groupCorrectionFindings, MAX_FINDINGS_PER_CORRECTION_PLAN} from '../src/verification-correction-requests.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 
 const execGit = promisify(execFile);
@@ -625,6 +626,100 @@ test('snippetGone exige o arquivo e o diff do commit de correção', async () =>
     await git(repo, ['commit', '-m', 'delete file']);
     const removed = await recheckFindings(db, principal, authority, {...input, achadoIds: ['ACH-103'], worker: worker('descartado', [], single)});
     assert.deepEqual(removed.results, [{id: 'ACH-103', status: 'reaberto'}]);
+  } finally {
+    if (data) await rm(data, {recursive: true, force: true});
+    if (repo) await rm(repo, {recursive: true, force: true});
+    await db.close();
+    await database.close();
+  }
+});
+
+test('groupCorrectionFindings groups same-file findings capped at 5 per batch and respects separateByFinding', () => {
+  assert.equal(MAX_FINDINGS_PER_CORRECTION_PLAN, 5);
+  const four = ['ACH-004', 'ACH-001', 'ACH-003', 'ACH-002'].map(id => ({id, file: 'src/a.ts'}));
+  const groupedFour = groupCorrectionFindings(four);
+  assert.equal(groupedFour.length, 1);
+  assert.deepEqual(groupedFour[0]!.items.map(item => item.id), ['ACH-001', 'ACH-002', 'ACH-003', 'ACH-004']);
+
+  const seven = ['ACH-007', 'ACH-002', 'ACH-006', 'ACH-001', 'ACH-005', 'ACH-003', 'ACH-004'].map(id => ({id, file: 'src/a.ts'}));
+  const groupedSeven = groupCorrectionFindings(seven);
+  assert.equal(groupedSeven.length, 2);
+  assert.deepEqual(groupedSeven.map(group => group.items.map(item => item.id)), [
+    ['ACH-001', 'ACH-002', 'ACH-003', 'ACH-004', 'ACH-005'],
+    ['ACH-006', 'ACH-007'],
+  ]);
+
+  const separated = groupCorrectionFindings(four, true);
+  assert.equal(separated.length, 4);
+  assert.deepEqual(separated.map(group => group.items.map(item => item.id)), [['ACH-001'], ['ACH-002'], ['ACH-003'], ['ACH-004']]);
+});
+
+test('requestCorrection splits 6 findings on the same file into [5, 1] batches with single-task plan guidance', async () => {
+  const url = process.env.AC_TEST_DATABASE_URL;
+  assert.ok(url);
+  const database = await isolatedDatabase(url, 'remediatebatch');
+  const db = new Ledger(database.url);
+  let repo = '';
+  let data = '';
+  try {
+    await db.migrate();
+    const principal = 'verify-batch-owner';
+    const project = randomUUID();
+    await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)', [project, 'Batch']);
+    await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')", [project, principal]);
+    await db.pool.query("UPDATE ac_installation_activation SET mode='personal' WHERE id=1");
+    const context = await db.createContext(principal, project, randomUUID());
+    const authority = await db.acquire(principal, context, randomUUID(), 'verify-batch', 60);
+    const commit = '1'.repeat(40);
+    const intent = await acceptSecurityVerification(db, principal, authority, {projectId: project, commit, policyRevision: 1});
+    const runId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO ac_verify_runs(id,project_id,context_id,intent_id,principal_id,commit_id,status,report_dir)
+       VALUES($1,$2,$3,$4,$5,$6,'done','20261202-120000-seguranca')`,
+      [runId, project, context, intent.id, principal, commit],
+    );
+    repo = await realpath(await mkdtemp(join(tmpdir(), 'ac-verify-batch-repo-')));
+    data = await mkdtemp(join(tmpdir(), 'ac-verify-batch-data-'));
+    await mkdir(join(repo, 'src'), {recursive: true});
+    const targetFile = 'src/lote.ts';
+    await writeFile(join(repo, targetFile), 'export const x = 1;\n');
+    await db.pool.query('INSERT INTO ac_project_repositories(project_id,repo) VALUES($1,$2)', [project, repo]);
+    const profile = randomUUID();
+    await db.pool.query(
+      `INSERT INTO ac_verify_coverage(run_id,file,examiner_provider,examiner_model,profile_id,checklist)
+       VALUES($1,$2,'bancada','bancada',$3,'["SEM-ITEM"]'::jsonb)`,
+      [runId, targetFile, profile],
+    );
+    const ids = ['ACH-001', 'ACH-002', 'ACH-003', 'ACH-004', 'ACH-005', 'ACH-006'];
+    for (const [index, id] of ids.entries()) {
+      await db.pool.query(
+        `INSERT INTO ac_verify_findings(run_id,achado_id,status,severity,file,line,payload,examiner_profile_id)
+         VALUES($1,$2,'confirmado','media',$3,$4,$5::jsonb,$6)`,
+        [runId, id, targetFile, index + 1, JSON.stringify({title: `Achado ${id}`}), profile],
+      );
+    }
+    const receipt = await requestCorrection(db, principal, authority, {runId, achadoIds: ids, dataDirectory: data, projectId: project});
+    assert.equal(receipt.messageLocalIds?.length, 2);
+    assert.deepEqual(receipt.writePaths, [targetFile]);
+    const rows = (await db.pool.query<{finding_ids: string[]; message_local_id: string}>(
+      'SELECT finding_ids, message_local_id FROM ac_verify_remediations WHERE run_id=$1 ORDER BY created_at, id',
+      [runId],
+    )).rows;
+    assert.deepEqual(rows.map(row => row.finding_ids), [
+      ['ACH-001', 'ACH-002', 'ACH-003', 'ACH-004', 'ACH-005'],
+      ['ACH-006'],
+    ]);
+    const messages = (await db.pool.query<{text: string}>(
+      'SELECT text FROM ac_personal_messages WHERE context_id=$1 AND local_id = ANY($2::text[])',
+      [context, receipt.messageLocalIds],
+    )).rows;
+    assert.equal(messages.length, 2);
+    for (const message of messages) {
+      assert.equal(
+        message.text.includes('Regra de plano: agrupe todos os achados listados para o mesmo arquivo em uma única tarefa'),
+        true,
+      );
+    }
   } finally {
     if (data) await rm(data, {recursive: true, force: true});
     if (repo) await rm(repo, {recursive: true, force: true});

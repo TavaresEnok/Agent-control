@@ -15,12 +15,19 @@ type CorrectionRequest = {
   acceptance: string;
 };
 
-export function groupCorrectionFindings<T extends {file: string; id: string}>(findings: readonly T[], separateByFinding = false) {
+export const MAX_FINDINGS_PER_CORRECTION_PLAN = 5;
+
+export function groupCorrectionFindings<T extends {file: string; id: string}>(
+  findings: readonly T[],
+  separateByFinding = false,
+  maxPerGroup = MAX_FINDINGS_PER_CORRECTION_PLAN,
+) {
+  const limit = separateByFinding ? 1 : Math.max(1, Math.trunc(maxPerGroup));
   const groups: {file: string; items: T[]}[] = [];
   const sorted = [...findings].sort((a, b) => a.file.localeCompare(b.file) || a.id.localeCompare(b.id));
   for (const finding of sorted) {
     const last = groups.at(-1);
-    if (!separateByFinding && last?.file === finding.file) last.items.push(finding);
+    if (!separateByFinding && last?.file === finding.file && last.items.length < limit) last.items.push(finding);
     else groups.push({file: finding.file, items: [finding]});
   }
   return groups;

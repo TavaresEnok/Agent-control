@@ -164,6 +164,8 @@ function managerText(group: {file: string; items: OpenFinding[]}, regression: st
     'Caminhos de escrita:',
     `- ${group.file}`,
     '',
+    'Regra de plano: agrupe todos os achados listados para o mesmo arquivo em uma única tarefa (nunca crie duas tarefas com o mesmo arquivo em writePaths).',
+    '',
     'Teste de regressão exigido:',
     regression,
     '',

@@ -13,6 +13,7 @@ import type {Installation} from './installation.ts';
 import type {Ledger} from './ledger.ts';
 import {releasePersonalVerifyLease} from './personal-verify-cli.ts';
 import {readVerificationProgress} from './verify-command.ts';
+import {groupCorrectionFindings, MAX_FINDINGS_PER_CORRECTION_PLAN} from './verification-correction-requests.ts';
 import {requestModuleCorrection} from './verification-modules-correction.ts';
 import {
   DEFAULT_ROUND_CORRECTION_LIMIT,
@@ -319,25 +320,26 @@ export function roundDriverDeps(config: Installation, ledger: Ledger, installati
         }
         return {messageLocalIds, findingIds: achados.map(item => item.id), refused: []};
       }
-      const rows = (await pool.query(`SELECT achado_id, status, severity FROM ac_verify_findings WHERE run_id=$1 AND status = ANY($2::text[]) ORDER BY achado_id`,
-        [runId, OPEN_STATUSES])).rows as {achado_id: string; status: string; severity: string}[];
+      const rows = (await pool.query(`SELECT achado_id, status, severity, file FROM ac_verify_findings WHERE run_id=$1 AND status = ANY($2::text[]) ORDER BY achado_id`,
+        [runId, OPEN_STATUSES])).rows as {achado_id: string; status: string; severity: string; file: string}[];
       // Confirmed first; probable ones by severity, only as many as the round's ceiling leaves.
-      const ids = [...rows.filter(row => row.status !== 'provavel'), ...bySeverity(rows.filter(row => row.status === 'provavel')).slice(0, budget)]
-        .map(row => String(row.achado_id));
+      const selected = [...rows.filter(row => row.status !== 'provavel'), ...bySeverity(rows.filter(row => row.status === 'provavel')).slice(0, budget)]
+        .map(row => ({id: String(row.achado_id), file: String(row.file ?? '')}));
+      const batches = groupCorrectionFindings(selected, step.module === 'dependencias', MAX_FINDINGS_PER_CORRECTION_PLAN)
+        .map(group => group.items.map(item => item.id));
       return withExamAuthority(round, step.module, async authority => {
         const messageLocalIds = new Set<string>(), findingIds: string[] = [], refused: {id: string; code: string}[] = [];
         const send = (achadoIds: string[]) => requestModuleCorrection(ledger, round.principal, authority, {
           runId, achadoIds, dataDirectory: config.dataDirectory, projectId: round.projectId, repoPath: project.repo, includeProbable: true,
         });
-        for (let index = 0; index < ids.length; index += 20) {
-          const chunk = ids.slice(index, index + 20);
+        for (const batch of batches) {
           try {
-            const receipt = await send(chunk);
+            const receipt = await send(batch);
             for (const id of receipt.messageLocalIds ?? [receipt.messageLocalId]) messageLocalIds.add(id);
-            findingIds.push(...chunk);
+            findingIds.push(...batch);
           } catch {
-            // One finding that cannot become a task (a removed file, a protected path) must not hold back the others.
-            for (const id of chunk) {
+            // One finding that cannot become a task (a removed file, a protected path) must not hold back the others in the batch.
+            for (const id of batch) {
               try {
                 const receipt = await send([id]);
                 for (const localId of receipt.messageLocalIds ?? [receipt.messageLocalId]) messageLocalIds.add(localId);
