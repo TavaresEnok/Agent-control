@@ -84,5 +84,12 @@ test('administrator telemetry is read-only, bounded-label aggregates and disting
   assert(!(await response.text()).includes('DO_NOT_EXPORT'));
   assert.equal((await ledger.pool.query('SELECT count(*)::int total FROM ac_audit')).rows[0].total,before);
   assert.equal((await ledger.pool.query('SELECT state FROM ac_capacity_grants WHERE id=$1',[grant.id])).rows[0].state,'uncertain');
+  // Once the parent plan ends, a leftover accepted child wait must disappear from all wait metrics (including managed_programmer_capacity_waits).
+  await ledger.pool.query("UPDATE ac_intents SET state='failed' WHERE id=$1",[intent.id]);
+  const afterEnd=await service.snapshot(principal);
+  const afterVal=(name:string,labels:Record<string,string>)=>afterEnd.metrics.find(row=>row.name==='agent_control_'+name)?.samples.find(row=>Object.entries(labels).every(([key,value])=>row.labels[key]===value))?.value;
+  assert.equal(afterVal('capacity_waits',{reason:'CAPACITY_BUSY'}),'0');
+  assert.equal(afterVal('managed_programmer_capacity_waits',{kind:'git_composition',reason:'CAPACITY_BUSY'}),'0');
+  assert.equal(afterVal('capacity_wait_oldest_seconds',{}),'0');
  }finally{await ledger.close();await database.close();await rm(path,{recursive:true,force:true});}
 });

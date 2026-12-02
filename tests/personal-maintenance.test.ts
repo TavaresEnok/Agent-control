@@ -241,6 +241,29 @@ test('retenção automática remove só esperas de capacidade mortas (intenção
   const staleLeaseWait=await makeIntentAndWait(staleExpiredCtx,'accepted');
   const liveActiveWait=await makeIntentAndWait(activeCtx,'accepted');
   const liveRecentWait=await makeIntentAndWait(recentExpiredCtx,'accepted');
+  // Child of a failed native plan (child stays 'accepted', parent is 'failed') and a wait from a superseded manager epoch (>1 h stale) must also be pruned.
+  const failedParentId=randomUUID(),childOfFailedId=randomUUID(),childOfFailedAttempt=randomUUID();
+  const cmd=(id:string)=>JSON.stringify({schemaVersion:1,intentId:id,deliveryAttemptId:randomUUID(),contextId:activeCtx,policyRevision:1,action:'plan.start',payload:{workflow:'security-verify-readonly-v1',messageRef:'test'}});
+  await ledger.pool.query(`INSERT INTO ac_intents(id,context_id,principal_id,digest,command,operation_id,run_id,manager_epoch,plan_revision,state) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,1,0,'failed')`,
+    [failedParentId,activeCtx,owner,randomUUID().replaceAll('-','')+randomUUID().replaceAll('-',''),cmd(failedParentId),randomUUID(),randomUUID()]);
+  await ledger.pool.query(`INSERT INTO ac_intents(id,context_id,principal_id,digest,command,operation_id,run_id,manager_epoch,plan_revision,state,parent_intent_id,parent_unit_id) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,1,0,'accepted',$8,'unit-1')`,
+    [childOfFailedId,activeCtx,owner,randomUUID().replaceAll('-','')+randomUUID().replaceAll('-',''),cmd(childOfFailedId),randomUUID(),randomUUID(),failedParentId]);
+  await ledger.pool.query(`INSERT INTO ac_capacity_waits(attempt_id,context_id,intent_id,role,request_digest,manager_epoch,reason,priority) VALUES($1,$2,$3,'qa',$4,1,'CAPACITY_BUSY',50)`,
+    [childOfFailedAttempt,activeCtx,childOfFailedId,'digest-'+childOfFailedAttempt]);
+  const oldEpochCtx=await makeContextWithLease("interval '30 minutes'");
+  await ledger.pool.query('UPDATE ac_managers SET epoch=5 WHERE context_id=$1',[oldEpochCtx]);
+  const oldEpochWait=await makeIntentAndWait(oldEpochCtx,'accepted');
+  await ledger.pool.query("UPDATE ac_capacity_waits SET manager_epoch=1,polled_at=clock_timestamp()-interval '2 hours' WHERE attempt_id=$1",[oldEpochWait.attemptId]);
+  // Guard cases: a canceled-plan wait is pruned; a live child (active parent) and a recently polled (<1h) superseded-epoch wait are preserved.
+  const canceledParentWait=await makeIntentAndWait(activeCtx,'accepted');
+  await ledger.pool.query('INSERT INTO ac_plan_cancellations(intent_id,context_id,requested_by,plan_revision) VALUES($1,$2,$3,0)',[canceledParentWait.intentId,activeCtx,owner]);
+  const liveChildId=randomUUID(),liveChildAttempt=randomUUID();
+  await ledger.pool.query(`INSERT INTO ac_intents(id,context_id,principal_id,digest,command,operation_id,run_id,manager_epoch,plan_revision,state,parent_intent_id,parent_unit_id) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,1,0,'accepted',$8,'task-live')`,
+    [liveChildId,activeCtx,owner,randomUUID().replaceAll('-','')+randomUUID().replaceAll('-',''),cmd(liveChildId),randomUUID(),randomUUID(),liveActiveWait.intentId]);
+  await ledger.pool.query(`INSERT INTO ac_capacity_waits(attempt_id,context_id,intent_id,role,request_digest,manager_epoch,reason,priority) VALUES($1,$2,$3,'qa',$4,1,'CAPACITY_BUSY',50)`,
+    [liveChildAttempt,activeCtx,liveChildId,'digest-'+liveChildAttempt]);
+  const recentOldEpochWait=await makeIntentAndWait(oldEpochCtx,'accepted');
+  await ledger.pool.query("UPDATE ac_capacity_waits SET manager_epoch=1,polled_at=clock_timestamp()-interval '10 minutes' WHERE attempt_id=$1",[recentOldEpochWait.attemptId]);
 
   const config:any={
    schemaVersion:1,mode:'administration-only',activation:'personal',
@@ -256,24 +279,24 @@ test('retenção automática remove só esperas de capacidade mortas (intenção
    artifactRetention:async()=>['artifacts ok'],
   };
 
-  // 1) Preview via runRetentionStages / runPersonalMaintenance reports 4 eligible and 2 live, removing nothing.
+  // 1) Preview via runRetentionStages / runPersonalMaintenance reports 7 eligible and 4 live, removing nothing.
   const previewLines=await runPersonalMaintenance([env.file,'--retencao-automatica'],stageDeps);
-  assert.match(previewLines.join('\n'),/Prévia de retenção de esperas de capacidade, nada foi apagado: 4 elegível\(is\), 2 viva\(s\) preservada\(s\)/);
-  assert.equal((await ledger.pool.query('SELECT count(*)::int AS n FROM ac_capacity_waits')).rows[0].n,6);
+  assert.match(previewLines.join('\n'),/Prévia de retenção de esperas de capacidade, nada foi apagado: 7 elegível\(is\), 4 viva\(s\) preservada\(s\)/);
+  assert.equal((await ledger.pool.query('SELECT count(*)::int AS n FROM ac_capacity_waits')).rows[0].n,11);
 
-  // 2) Apply via runPersonalMaintenance --retencao-automatica --aplicar removes only the 4 dead waits.
+  // 2) Apply via runPersonalMaintenance --retencao-automatica --aplicar removes only the 7 dead waits.
   const applyLines=await runPersonalMaintenance([env.file,'--retencao-automatica','--aplicar'],stageDeps);
-  assert.match(applyLines.join('\n'),/Retenção de esperas de capacidade: 4 apagada\(s\), 2 viva\(s\) preservada\(s\)/);
+  assert.match(applyLines.join('\n'),/Retenção de esperas de capacidade: 7 apagada\(s\), 4 viva\(s\) preservada\(s\)/);
 
   const remaining=(await ledger.pool.query<{attempt_id:string}>('SELECT attempt_id::text FROM ac_capacity_waits ORDER BY attempt_id')).rows.map(r=>r.attempt_id);
-  assert.deepEqual(remaining.sort(),[liveActiveWait.attemptId,liveRecentWait.attemptId].sort());
-  for(const dead of [doneWait,failedWait,canceledWait,staleLeaseWait]){
+  assert.deepEqual(remaining.sort(),[liveActiveWait.attemptId,liveRecentWait.attemptId,liveChildAttempt,recentOldEpochWait.attemptId].sort());
+  for(const dead of [doneWait,failedWait,canceledWait,staleLeaseWait,oldEpochWait,canceledParentWait,{attemptId:childOfFailedAttempt}]){
    assert.equal(remaining.includes(dead.attemptId),false);
   }
 
-  // 3) Second apply finds 0 eligible and keeps the 2 live waits untouched.
+  // 3) Second apply finds 0 eligible and keeps the 4 live waits untouched.
   const secondApply=await runPersonalCapacityWaitRetention(config,true);
-  assert.match(secondApply.join('\n'),/Retenção de esperas de capacidade: 0 apagada\(s\), 2 viva\(s\) preservada\(s\)/);
+  assert.match(secondApply.join('\n'),/Retenção de esperas de capacidade: 0 apagada\(s\), 4 viva\(s\) preservada\(s\)/);
  }finally{
   await ledger.close();
   await database.close();

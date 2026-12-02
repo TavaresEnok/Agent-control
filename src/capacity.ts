@@ -538,6 +538,7 @@ export class Capacity {
         AND a.eligibility='documented_supported' AND ac_profile_quota_status(a.id,p.model)='available'
         AND EXISTS(SELECT 1 FROM ac_account_access access WHERE access.account_id=a.id AND access.project_id=x.project_id)
         AND i.state NOT IN ('done','review','failed','canceled','cancelled') AND NOT x.paused AND NOT x.archived
+        AND (i.parent_intent_id IS NULL OR NOT EXISTS(SELECT 1 FROM ac_intents pi WHERE pi.id=i.parent_intent_id AND pi.state IN ('done','review','failed','canceled','cancelled')))
         AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id,i.parent_intent_id))
         AND ((COALESCE(r.snapshot->'roles'->w.role->'regular','[]'::jsonb)||COALESCE(r.snapshot->'roles'->w.role->'emergency','[]'::jsonb)) ? p.id::text) AND m.epoch=w.manager_epoch AND m.lease_until>clock_timestamp()
         AND (SELECT count(*) FROM ac_capacity_grants g WHERE g.state<>'released' AND g.context_id=w.context_id
@@ -647,6 +648,7 @@ export class Capacity {
         WHERE w.resource_kind='local_compositor' AND w.polled_at>clock_timestamp()-${WAIT_ABANDONED} AND w.role='programmer' AND NOT x.paused AND NOT x.archived
         AND i.context_id=w.context_id AND o.state='registered' AND o.manager_epoch=m.epoch
         AND i.state NOT IN ('done','review','failed','canceled','cancelled') AND m.epoch=w.manager_epoch AND m.lease_until>clock_timestamp()
+        AND (i.parent_intent_id IS NULL OR NOT EXISTS(SELECT 1 FROM ac_intents pi WHERE pi.id=i.parent_intent_id AND pi.state IN ('done','review','failed','canceled','cancelled')))
         AND (SELECT count(*) FROM ac_capacity_grants g WHERE g.context_id=w.context_id AND g.role='programmer' AND g.state<>'released') <
           CASE WHEN r.snapshot->>'maxProgrammersPerContext' ~ '^(10|[1-9])$' THEN (r.snapshot->>'maxProgrammersPerContext')::int ELSE 0 END
         AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id,i.parent_intent_id))

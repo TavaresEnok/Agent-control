@@ -56,18 +56,24 @@ export class OperationalObservability{
     operations.push(...enumerated(await states(table),metricStates.operations,'state').map(row=>({...row,labels:{...row.labels,scope}})));
    metrics.push(gauge('operations','Physical or integration records; scopes overlap and must not be added as unique jobs.',operations));
    const waits=(await c.query<CounterRow>(`SELECT COALESCE(w.reason,'other') label,count(*)::text value FROM ac_capacity_waits w
-    JOIN ac_intents i ON i.id=w.intent_id WHERE i.state NOT IN ('done','review','failed','canceled','cancelled')
-    AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id=i.id) GROUP BY w.reason`)).rows;
+    JOIN ac_intents i ON i.id=w.intent_id LEFT JOIN ac_intents p ON p.id=i.parent_intent_id
+    WHERE i.state NOT IN ('done','review','failed','canceled','cancelled')
+    AND (p.id IS NULL OR p.state NOT IN ('done','review','failed','canceled','cancelled'))
+    AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id,i.parent_intent_id)) GROUP BY w.reason`)).rows;
    metrics.push(gauge('capacity_waits','Nonterminal, noncanceled durable capacity waits.',enumerated(waits,metricStates.reasons,'reason')));
    const resourceWaits=(await c.query<{kind:string;label:string;value:string}>(`SELECT w.resource_kind kind,COALESCE(w.reason,'other') label,count(*)::text value
-    FROM ac_capacity_waits w JOIN ac_intents i ON i.id=w.intent_id WHERE i.state NOT IN ('done','review','failed','canceled','cancelled')
+    FROM ac_capacity_waits w JOIN ac_intents i ON i.id=w.intent_id LEFT JOIN ac_intents p ON p.id=i.parent_intent_id
+    WHERE i.state NOT IN ('done','review','failed','canceled','cancelled')
+    AND (p.id IS NULL OR p.state NOT IN ('done','review','failed','canceled','cancelled'))
     AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id,i.parent_intent_id)) GROUP BY w.resource_kind,w.reason`)).rows;
    metrics.push(gauge('resource_capacity_waits','Nonterminal noncanceled capacity waits by fixed resource kind and reason.',
     metricStates.resourceKinds.flatMap(kind=>enumerated(resourceWaits.filter(row=>(metricStates.resourceKinds as readonly string[]).includes(row.kind)?row.kind===kind:kind==='other'),metricStates.reasons,'reason')
      .map(row=>({...row,labels:{...row.labels,resource_kind:kind}})))));
    const age=(await c.query(`SELECT COALESCE(GREATEST(0,floor(extract(epoch FROM (current_timestamp-min(w.created_at))))),0)::text seconds
-    FROM ac_capacity_waits w JOIN ac_intents i ON i.id=w.intent_id WHERE i.state NOT IN ('done','review','failed','canceled','cancelled')
-    AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id=i.id)`)).rows[0].seconds;
+    FROM ac_capacity_waits w JOIN ac_intents i ON i.id=w.intent_id LEFT JOIN ac_intents p ON p.id=i.parent_intent_id
+    WHERE i.state NOT IN ('done','review','failed','canceled','cancelled')
+    AND (p.id IS NULL OR p.state NOT IN ('done','review','failed','canceled','cancelled'))
+    AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id,i.parent_intent_id))`)).rows[0].seconds;
    metrics.push(gauge('capacity_wait_oldest_seconds','Oldest nonterminal noncanceled wait; zero when empty.',[sample(age)]));
    // Classify only programmer grants linked to the child's physical operation.
    // The immutable recipe and child binding, not the role alone, identify the
@@ -95,7 +101,9 @@ export class OperationalObservability{
    const managedWaits=(await c.query<{kind:string;label:string;value:string}>(`${managedBindings}
     SELECT CASE WHEN b.attempt_id=w.attempt_id::text THEN b.kind ELSE 'unclassified' END kind,COALESCE(w.reason,'other') label,count(*)::text value
     FROM bindings b JOIN ac_capacity_waits w ON w.intent_id=b.intent_id JOIN ac_intents i ON i.id=b.intent_id
+    LEFT JOIN ac_intents p ON p.id=i.parent_intent_id
     WHERE w.role='programmer' AND i.state NOT IN ('done','review','failed','canceled','cancelled')
+     AND (p.id IS NULL OR p.state NOT IN ('done','review','failed','canceled','cancelled'))
      AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id,i.parent_intent_id)) GROUP BY 1,2`)).rows;
    metrics.push(gauge('managed_programmer_capacity_waits','Nonterminal noncanceled managed programmer waits by frozen unit kind; no inference or token usage is implied.',
     byKind(managedWaits,metricStates.reasons,'reason')));

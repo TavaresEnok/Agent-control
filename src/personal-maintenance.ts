@@ -66,29 +66,28 @@ export class RetentionIncomplete extends Error {
 /** A scheduled maintenance stage failed. Every stage still ran; `lines` holds what each one reported. */
 export class MaintenanceIncomplete extends RetentionIncomplete{}
 
-/** Automatic retention of dead `ac_capacity_waits` rows whose intent already ended (`done`, `failed`, `canceled`)
- * or whose context manager lease expired more than 1 hour ago, without touching waits of live intents. */
+/** Automatic retention of dead `ac_capacity_waits` rows whose intent (or parent plan) already ended (`done`, `failed`,
+ * `canceled`), was canceled, belongs to a superseded manager epoch unpolled for >1 h, or whose context manager lease
+ * expired more than 1 hour ago, without touching waits of live intents. */
 export async function runPersonalCapacityWaitRetention(config:Installation,apply:boolean):Promise<string[]>{
  if(typeof apply!=='boolean')throw new Refusal('MAINTENANCE_USAGE');
  const ledger=new Ledger(config.databaseUrl,config.installationAuthority?.token);
  try{
+  const liveCondition=`i.id IS NOT NULL
+           AND i.state NOT IN ('done','review','failed','canceled','cancelled')
+           AND (p.id IS NULL OR p.state NOT IN ('done','review','failed','canceled','cancelled'))
+           AND NOT EXISTS (SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id IN (i.id, i.parent_intent_id))
+           AND m.context_id IS NOT NULL
+           AND m.lease_until > clock_timestamp() - interval '1 hour'
+           AND (w.manager_epoch >= m.epoch OR w.polled_at > clock_timestamp() - interval '1 hour')`;
   if(!apply){
    const row=(await ledger.pool.query<{eligible:number;active:number}>(
     `SELECT
-       count(*) FILTER (
-         WHERE i.id IS NULL
-            OR i.state IN ('done','failed','canceled','cancelled')
-            OR m.context_id IS NULL
-            OR m.lease_until <= clock_timestamp() - interval '1 hour'
-       )::int AS eligible,
-       count(*) FILTER (
-         WHERE i.id IS NOT NULL
-           AND i.state NOT IN ('done','failed','canceled','cancelled')
-           AND m.context_id IS NOT NULL
-           AND m.lease_until > clock_timestamp() - interval '1 hour'
-       )::int AS active
+       count(*) FILTER (WHERE NOT (${liveCondition}))::int AS eligible,
+       count(*) FILTER (WHERE ${liveCondition})::int AS active
      FROM ac_capacity_waits w
      LEFT JOIN ac_intents i ON i.id = w.intent_id AND i.context_id = w.context_id
+     LEFT JOIN ac_intents p ON p.id = i.parent_intent_id AND p.context_id = i.context_id
      LEFT JOIN ac_managers m ON m.context_id = w.context_id`,
    )).rows[0]??{eligible:0,active:0};
    return [`Prévia de retenção de esperas de capacidade, nada foi apagado: ${row.eligible} elegível(is), ${row.active} viva(s) preservada(s). Use --aplicar para apagar.`];
@@ -99,11 +98,11 @@ export async function runPersonalCapacityWaitRetention(config:Installation,apply
       WHERE NOT EXISTS (
         SELECT 1
         FROM ac_intents i
+        LEFT JOIN ac_intents p ON p.id = i.parent_intent_id AND p.context_id = i.context_id
         JOIN ac_managers m ON m.context_id = w.context_id
         WHERE i.id = w.intent_id
           AND i.context_id = w.context_id
-          AND i.state NOT IN ('done','failed','canceled','cancelled')
-          AND m.lease_until > clock_timestamp() - interval '1 hour'
+          AND ${liveCondition}
       )
       RETURNING w.attempt_id
     )
