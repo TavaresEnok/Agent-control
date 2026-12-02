@@ -84,9 +84,18 @@ export const GrantRequest = z.object({ attemptId: Id, intentId: Id, contextId: I
   /** Profiles excluded for this reservation (never fallen back to). */
   avoidProfiles: z.array(Id).max(20).optional(),
   /** Restrict selection to profiles on this provider (never fallen back to another). */
-  provider: z.string().min(1).max(80).optional() }).strict().refine(
+  provider: z.string().min(1).max(80).optional(),
+  /** Deterministic review risk tier computed by fixed rules (never by a model). Only valid for role='reviewer'. */
+  reviewRisk: z.enum(['common', 'high']).optional(),
+  /** Provider that authored the artifact under review; reviewer prefers a different provider family when available. Only valid for role='reviewer'. */
+  avoidAuthorProvider: z.string().min(1).max(80).optional(),
+  /** Account that authored the artifact under review; reviewer prefers a different account even within the same family. Only valid for role='reviewer'. */
+  avoidAuthorAccount: Id.optional() }).strict().refine(
     request => !request.examReviewer || (request.role === 'specialist' && request.provider === 'claude'),
     {path: ['examReviewer'], message: 'EXAM_REVIEWER_REQUIRES_CLAUDE_SPECIALIST'},
+  ).refine(
+    request => (!request.reviewRisk && !request.avoidAuthorProvider && !request.avoidAuthorAccount) || request.role === 'reviewer',
+    {path: ['reviewRisk'], message: 'REVIEW_SELECTION_REQUIRES_REVIEWER'},
   );
 /** Basic tasks use the combo's basic profiles and delicate tasks its delicate profiles, when that list exists. Every other
  * programmer task uses standard. Policies without tiers keep the full chain.
@@ -374,7 +383,8 @@ export class Capacity {
         [request.contextId,request.role,context.capacity_policy_revision])).rows[0]?.profile_id;
       // Combo programmers are balanced across accounts below, so the sticky selection does not reorder them.
       const balanced = request.role === 'programmer' && Boolean(policy.programmerTiers) && !request.requiredProfileId && !request.preferredProfileId;
-      const regular = !balanced && preferred && chain.regular.includes(preferred) ? [preferred,...chain.regular.filter(p=>p!==preferred)] : chain.regular;
+      const reviewRouted = request.role === 'reviewer' && Boolean(request.reviewRisk || request.avoidAuthorProvider || request.avoidAuthorAccount) && !request.examReviewer && !request.requiredProfileId && !request.preferredProfileId;
+      const regular = !balanced && !reviewRouted && preferred && chain.regular.includes(preferred) ? [preferred,...chain.regular.filter(p=>p!==preferred)] : chain.regular;
       const baseIds = [...regular,...chain.emergency];
       const priorityOrder = [
         ...(request.preferredProfileId ? [request.preferredProfileId] : []),
@@ -467,6 +477,36 @@ export class Capacity {
             const compare = (a: LoadedProfile, b: LoadedProfile) => { const x = rank(a), y = rank(b); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i]! - y[i]!; return 0; };
             choice = [...titulars].sort(compare)[0];
           } else choice = titulars[0];
+        }
+        if (reviewRouted) {
+          const eligible = loaded.filter(usable);
+          const isOpus = (row: LoadedProfile) => /\bopus\b/i.test(row.model ?? '');
+          const nonGemini = (row: LoadedProfile) => row.provider !== 'gemini';
+          const otherFamily = (row: LoadedProfile) => !request.avoidAuthorProvider || row.provider !== request.avoidAuthorProvider;
+          const otherAccount = (row: LoadedProfile) => !request.avoidAuthorAccount || row.accountId !== request.avoidAuthorAccount;
+          const inRegular = (row: LoadedProfile) => chain.regular.includes(row.profileId);
+          const pickCommon = (pool: LoadedProfile[]) =>
+            pool.find(row => !isOpus(row) && nonGemini(row) && otherFamily(row) && otherAccount(row))
+            ?? pool.find(row => !isOpus(row) && nonGemini(row) && otherAccount(row))
+            ?? pool.find(row => !isOpus(row) && nonGemini(row))
+            ?? pool.find(row => !isOpus(row) && otherFamily(row) && otherAccount(row))
+            ?? pool.find(row => !isOpus(row) && otherAccount(row))
+            ?? pool.find(row => !isOpus(row))
+            ?? pool.find(row => otherFamily(row) && otherAccount(row))
+            ?? pool.find(otherAccount)
+            ?? pool[0];
+          const pickHigh = (pool: LoadedProfile[]) =>
+            pool.find(row => inRegular(row) && otherFamily(row) && otherAccount(row))
+            ?? pool.find(row => inRegular(row) && otherAccount(row))
+            ?? pool.find(inRegular)
+            ?? pool.find(row => isOpus(row) && otherAccount(row))
+            ?? pool.find(isOpus)
+            ?? pool.find(row => otherFamily(row) && otherAccount(row))
+            ?? pool.find(otherAccount)
+            ?? pool[0];
+          const preferredPool = eligible.filter(notAvoidedAccount);
+          const pick = request.reviewRisk === 'common' ? pickCommon : pickHigh;
+          choice = pick(preferredPool) ?? pick(eligible);
         }
         choice ??=
           loaded.find(row => usable(row) && notAvoidedAccount(row))
@@ -570,13 +610,16 @@ export class Capacity {
       if (request.designPurpose) selection.designPurpose = request.designPurpose;
       if (request.designEffort) selection.designEffort = request.designEffort;
       if (request.projectAllowedAccounts) selection.projectAllowedAccounts = request.projectAllowedAccounts;
+      if (request.reviewRisk) selection.reviewRisk = request.reviewRisk;
+      if (request.avoidAuthorProvider) selection.authorProvider = request.avoidAuthorProvider;
+      if (request.avoidAuthorAccount) selection.authorAccountId = request.avoidAuthorAccount;
       if (skippedCandidates.length === pos) selection.skippedCandidates = skippedCandidates;
       const grant = (await c.query<Grant>(`INSERT INTO ac_capacity_grants
         (id,attempt_id,intent_id,context_id,manager_epoch,account_id,profile_id,role,project_id,policy_revision,config_revision,request_digest,emergency,state,selection)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'reserved',$14::jsonb) RETURNING *`,
         [randomUUID(),request.attemptId,request.intentId,request.contextId,authority.epoch,selected.account_id,selected.id,request.role,
           context.project_id,context.capacity_policy_revision,config.revision,hash,emergency,JSON.stringify(selection)])).rows[0];
-      if (!emergency && !request.preferredProfileId && !request.requiredProfileId && !request.examReviewer && !request.avoidProfiles?.length) await c.query(`INSERT INTO ac_regular_selections VALUES($1,$2,$3,$4)
+      if (!emergency && !request.preferredProfileId && !request.requiredProfileId && !request.examReviewer && !request.avoidProfiles?.length && !request.reviewRisk && !request.avoidAuthorProvider && !request.avoidAuthorAccount) await c.query(`INSERT INTO ac_regular_selections VALUES($1,$2,$3,$4)
         ON CONFLICT(context_id,role) DO UPDATE SET profile_id=excluded.profile_id,policy_revision=excluded.policy_revision`,
         [request.contextId,request.role,selected.id,context.capacity_policy_revision]);
       await c.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'capacity.reserved',$2)", [request.contextId,{grantId:grant.id,attemptId:request.attemptId,profileId:selected.id,emergency}]);

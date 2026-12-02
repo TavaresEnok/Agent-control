@@ -22,6 +22,8 @@ import {IsolatedAdvice} from './isolated-advice.ts';
 import {assertPreimplementationAdvice,signPreimplementationAdvice,PreimplementationAdviceReceipt} from './preimplementation-advice.ts';
 import {backoffMs} from './manager-discipline.ts';
 import {managedId,readManagedInput,readManagedUnit,type ManagedUnit} from './managed-plan.ts';
+import {frontEndScopeOf} from './planning.ts';
+import {classifyReviewRisk,type ReviewRisk} from './review-risk.ts';
 import type { AgentRunSpec, AgentSession, AgentEvent } from '../upstream/cezar/packages/cezar/dist/core/agent-runner.js';
 export type EngineeringOptions={nativeQa?:NativeQa;nativeVerification?:NativeVerification;quality:Quality;git:GitArtifacts;qualityRevision?:number;targetRef?:string;allowedTargets?:readonly string[];verifierKey:Uint8Array;isolatedVerification?:IsolatedVerification;isolatedAdvice?:IsolatedAdvice;
  onAdmissionWait?:(runId:string,key:string,reason:string|null)=>void;syntheticVerifierPath?:string};
@@ -831,8 +833,68 @@ export class EngineeringStages{
     const avoidAccounts=verdictRetry>=2?(await this.ledger.pool.query(`SELECT g.account_id FROM ac_stage_operations s JOIN ac_capacity_grants g ON g.id=s.grant_id
      WHERE s.intent_id=$1 AND s.node_id=$2 AND s.session_id=ANY($3::uuid[]) AND s.state='completed' AND s.receipt->>'invalidVerdict'='true' AND g.account_id IS NOT NULL
      GROUP BY g.account_id ORDER BY min(s.finished_at) LIMIT 8`,[intent.id,node,verdictChain])).rows.map(row=>String(row.account_id)):[];
+    let reviewSelection:{reviewRisk:ReviewRisk;avoidAuthorProvider?:string;avoidAuthorAccount?:string}|undefined;
+    if(node==='review'){
+     const authorRow=(await this.ledger.pool.query<{provider:string;account_id:string}>(
+      'SELECT a.provider,g.account_id::text AS account_id FROM ac_capacity_grants g JOIN ac_accounts a ON a.id=g.account_id WHERE g.id=$1',
+      [artifact.implementation_grant_id],
+     )).rows[0];
+     const authorProvider=authorRow?.provider;
+     const authorAccountId=authorRow?.account_id;
+     const writePaths=await declaredWritePaths();
+     let changedFiles:string[]|undefined;
+     let diffIncomplete=false;
+     if(typeof this.options.git.diff==='function'){
+      try{
+       const diff=await this.options.git.diff(artifact.commit_id,artifact.base_id);
+       if(Array.isArray(diff.files)){
+        changedFiles=diff.files.map(file=>file.path);
+        if(typeof diff.filesTotal==='number'&&diff.filesTotal>diff.files.length)diffIncomplete=true;
+       }else diffIncomplete=true;
+      }catch{diffIncomplete=true;}
+     }else diffIncomplete=true;
+     let protectedGatePaths:readonly string[]|undefined;
+     let frontEndScope:ReturnType<typeof frontEndScopeOf>|undefined;
+     const qualityRow=(await this.ledger.pool.query('SELECT snapshot,digest FROM ac_quality_policies WHERE project_id=$1 AND revision=$2',
+      [this.projectId,contract.quality_revision])).rows[0];
+     const parsedPolicy=qualityRow?QualityPolicy.safeParse(qualityRow.snapshot):null;
+     if(parsedPolicy?.success&&digest(parsedPolicy.data)===qualityRow.digest){
+      protectedGatePaths=parsedPolicy.data.protectedGatePaths;
+      frontEndScope=frontEndScopeOf(parsedPolicy.data);
+     }else diffIncomplete=true;
+     let sourceLocalId:string|null=null;
+     if(managed){
+      let revision:number|undefined=managed.recipe.proposalRevision;
+      for(let depth=0;depth<5&&revision!==undefined;depth++){
+       const srcRow=(await this.ledger.pool.query(
+        `SELECT i.command FROM ac_semantic_planning_calls s JOIN ac_intents i ON i.id=s.intent_id
+         WHERE s.context_id=$1 AND s.state='published' AND (s.result->>'revision')::int=$2 LIMIT 1`,
+        [authority.contextId,revision],
+       )).rows[0];
+       const localId=typeof srcRow?.command?.payload?.localId==='string'?srcRow.command.payload.localId:null;
+       if(!localId)break;
+       sourceLocalId=localId;
+       const replanMatch=/^replan-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(localId);
+       if(!replanMatch)break;
+       const prevParent=(await this.ledger.pool.query(
+        'SELECT command FROM ac_intents WHERE id=$1 AND context_id=$2',
+        [replanMatch[1],authority.contextId],
+       )).rows[0];
+       const prevRev=Number(prevParent?.command?.payload?.proposalRevision);
+       revision=Number.isSafeInteger(prevRev)?prevRev:undefined;
+      }
+     }else if(typeof (intent.command as {payload?:{localId?:unknown}}|undefined)?.payload?.localId==='string'){
+      sourceLocalId=String((intent.command as {payload:{localId:string}}).payload.localId);
+     }
+     const unitTaskLevel=managed?.unit.taskLevel==='delicate'||(managed?.unit.kind==='composition'&&managed.recipe.units.some(u=>u.taskLevel==='delicate'))
+      ?'delicate':(managed?.unit.taskLevel??null);
+     const reviewRisk=classifyReviewRisk({
+      sourceLocalId,taskLevel:unitTaskLevel,writePaths,changedFiles,diffIncomplete,protectedGatePaths,frontEndScope,
+     });
+     reviewSelection={reviewRisk,...(authorProvider?{avoidAuthorProvider:authorProvider}:{}),...(authorAccountId?{avoidAuthorAccount:authorAccountId}:{})};
+    }
     const reserve=()=>new Capacity(this.ledger).reserve(principal,{attemptId:stage.attempt_id,intentId:intent.id,contextId:intent.context_id,
-     role:node==='qa'?'qa':node==='judge'?'judge':'reviewer',...(avoidAccounts.length?{avoidAccounts}:{})},authority);
+     role:node==='qa'?'qa':node==='judge'?'judge':'reviewer',...(avoidAccounts.length?{avoidAccounts}:{}),...(reviewSelection??{})},authority);
     // Capacity exhaustion is an admission wait in this same native session,
     // not failed verification. Reuse the persisted stage/attempt on every poll.
     let grant:Awaited<ReturnType<typeof reserve>>;let waitReason:string|undefined;let capacityWaits=0;

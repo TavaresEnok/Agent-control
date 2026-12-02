@@ -21,6 +21,7 @@ import {readWorkflowVersionSnapshot} from './workflow-versions.ts';
 const SelectionEvidence=z.object({accountId:Id,profileId:Id,policyRevision:z.number().int().positive(),
  configRevision:z.number().int().positive(),chain:z.enum(['regular','emergency']),position:z.number().int().min(1).max(40),
  reason:z.enum(['sticky','first_eligible','fallback']),preferredProfileId:Id.nullable().optional(),
+ reviewRisk:z.enum(['common','high']).optional(),authorProvider:z.string().min(1).max(80).optional(),authorAccountId:Id.optional(),
  skippedCandidates:z.array(z.object({profileId:Id,reason:z.enum(CAPACITY_EXCLUSION_REASONS)}).strict()).max(39).optional()}).strict();
 export function projectCapacitySelection(row:{selection:unknown;resource_kind:string;account_id:string|null;profile_id:string|null;policy_revision:number;config_revision:number;emergency:boolean}) {
  const parsed=SelectionEvidence.safeParse(row.selection);

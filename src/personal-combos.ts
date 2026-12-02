@@ -80,7 +80,7 @@ export const builtinCombos:PersonalCombo[]=[
  }},
  {name:'equilibrado',roles:{
   manager:slot('claude','claude-opus-5-5','medium',1,[],{account:'@reserva'}),
-  reviewer:slot('claude','claude-opus-5-5','medium',1,[sonnet('high','@claude'),gemini],{account:'@reserva'}),
+  reviewer:slot('claude','claude-opus-5-5','medium',1,[sonnet('high','@claude'),{provider:'codex',model:'gpt-6.2-sol',effort:'medium',account:'@codex'},gemini],{account:'@reserva'}),
   programmer:{
    standard:[
     slot('claude','claude-sonnet-5-5','high',1,[gemini,sonnet('medium','@reserva')],{account:'@claude'}),

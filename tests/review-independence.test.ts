@@ -10,6 +10,7 @@ import {assertEvaluatorReadRules, evaluatorReadRules} from '../src/claude-harden
 import {personalFailureText} from '../src/personal-conversation.ts';
 import type {AgentRunSpec} from '../upstream/cezar/packages/cezar/dist/core/agent-runner.js';
 import {changedFilesSummary, reviewDiffDocument} from '../src/review-diff.ts';
+import {classifyReviewRisk, HIGH_RISK_SOURCE_PREFIXES} from '../src/review-risk.ts';
 
 const fresh = () => {
   const writer = {jobId: randomUUID(), grantId: randomUUID(), sessionIds: [randomUUID()]};
@@ -182,4 +183,55 @@ test('new programmer jobs get the habits and, in a correction, the recorded fail
   assert.match(source, /const task=existing\?\(await supervisor\.storedRequest\(owner,authority,intent\.operation_id\)\)\.task:fresh;/);
   assert.match(source, /\.\.\.\(failure\?\{previousFailure:failure\}:\{\}\)/);
   assert.match(source, /if\(!existing&&correction\)/);
+});
+
+test('classifyReviewRisk deterministically classifies common vs high risk and fails closed', () => {
+  // Fail closed on missing paths or incomplete diff
+  assert.equal(classifyReviewRisk({}), 'high');
+  assert.equal(classifyReviewRisk({writePaths: [], changedFiles: []}), 'high');
+  assert.equal(classifyReviewRisk({writePaths: ['src/utils/format.ts'], diffIncomplete: true}), 'high');
+
+  // Delicate tasks are always high risk
+  assert.equal(classifyReviewRisk({writePaths: ['src/utils/format.ts'], taskLevel: 'delicate'}), 'high');
+
+  // High-risk module fix prefixes and design round fixes are always high risk
+  for (const prefix of HIGH_RISK_SOURCE_PREFIXES) {
+    assert.equal(classifyReviewRisk({sourceLocalId: `${prefix}run1-abcd`, writePaths: ['src/utils/format.ts']}), 'high', prefix);
+  }
+  assert.equal(classifyReviewRisk({sourceLocalId: 'rodada-abc123-design-fix-0123456789ab', writePaths: ['src/utils/format.ts']}), 'high');
+  assert.equal(classifyReviewRisk({sourceLocalId: 'rodada-550e8400-e29b-41d4-a716-446655440000-design-fix-0123456789ab', writePaths: ['src/utils/format.ts']}), 'high');
+
+  // Non-high module fixes (QA, documentation) on ordinary files stay common
+  assert.equal(classifyReviewRisk({sourceLocalId: 'module-qa-fix-run1-abcd', writePaths: ['src/utils/format.ts'], changedFiles: ['src/utils/format.ts', 'tests/qa/ach-001.test.ts']}), 'common');
+  assert.equal(classifyReviewRisk({sourceLocalId: 'module-documentacao-fix-run1-abcd', writePaths: ['docs/guide.md']}), 'common');
+
+  // Ordinary backend/test/docs files -> common
+  assert.equal(classifyReviewRisk({writePaths: ['src/utils/date-format.ts', 'tests/date-format.test.ts']}), 'common');
+  assert.equal(classifyReviewRisk({changedFiles: ['README.md']}), 'common');
+
+  // Front-end paths (default and custom frontEndScope) -> high
+  assert.equal(classifyReviewRisk({writePaths: ['web/src/App.tsx']}), 'high');
+  assert.equal(classifyReviewRisk({writePaths: ['src/components/Card.tsx']}), 'high');
+  assert.equal(classifyReviewRisk({writePaths: ['painel/index.ts'], frontEndScope: {frontEndRoots: ['painel']}}), 'high');
+
+  // Protected gate paths -> high
+  assert.equal(classifyReviewRisk({writePaths: ['src/utils/format.ts'], protectedGatePaths: ['src/utils/']}), 'high');
+  assert.equal(classifyReviewRisk({writePaths: ['src/utils/format.ts'], protectedGatePaths: ['src/other/']}), 'common');
+
+  // SQL, migrations, security/auth, infra/deploy, sandbox, capacity, secrets -> high
+  for (const path of [
+    'db/migrations/127.sql',
+    'prisma/schema.prisma',
+    'src/auth/login.ts',
+    'src/security/csrf.ts',
+    'src/crypto/hash.ts',
+    'src/sandbox-broker.ts',
+    'src/capacity.ts',
+    'deploy/docker-compose.yml',
+    '.github/workflows/ci.yml',
+    'certs/server.pem',
+    '.env.example',
+  ]) {
+    assert.equal(classifyReviewRisk({writePaths: ['src/utils/format.ts'], changedFiles: ['src/utils/format.ts', path]}), 'high', path);
+  }
 });

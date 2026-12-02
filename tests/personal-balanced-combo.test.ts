@@ -18,6 +18,8 @@ import {Ledger} from '../src/ledger.ts';
 import {compileManagerPlan,frontEndChangeRefusal,frontEndPath,frontEndPlanNotes,frontEndPlanRefusal,parseManagerPlan,writePathReachesFrontEnd} from '../src/planning.ts';
 import {formatListedCombo} from '../src/personal-combo-cli.ts';
 import {applyPersonalCombo,assertPanelComboSave,builtinCombos,describeAppliedCombo,GEMINI_MODEL,panelComboView,PersonalCombo,writeOwnerCombo} from '../src/personal-combos.ts';
+import {projectCapacitySelection} from '../src/control.ts';
+import {reserveAssumptionNotices} from '../src/personal-team-feed.ts';
 import {personalComboRefusal,personalFailureText} from '../src/personal-conversation.ts';
 import {PersonalManagerChat} from '../src/personal-manager-chat.ts';
 import {personalFirstCombo,publishFirstPersonalPolicies} from '../src/personal-policies.ts';
@@ -69,7 +71,7 @@ test('equilibrado puts each role on its account, Gemini before the big account, 
  const brief=(item:{provider:string;model:string;effort:string;account?:string})=>`${item.model} ${item.effort} ${item.account}`;
  assert.equal(brief(combo.roles.manager),'claude-opus-5-5 medium @reserva');
  assert.deepEqual(combo.roles.manager.reserves,[]);
- assert.deepEqual(combo.roles.reviewer.reserves.map(brief),['claude-sonnet-5-5 high @claude',`${GEMINI_MODEL} high @gemini`]);
+ assert.deepEqual(combo.roles.reviewer.reserves.map(brief),['claude-sonnet-5-5 high @claude','gpt-6.2-sol medium @codex',`${GEMINI_MODEL} high @gemini`]);
  assert.deepEqual(combo.roles.programmer.standard.map(item=>[brief(item),item.count,item.optional??false,item.reserves.map(brief)]),[
   ['claude-sonnet-5-5 high @claude',1,false,[`${GEMINI_MODEL} high @gemini`,'claude-sonnet-5-5 medium @reserva']],
   ['gpt-6.2-sol medium @codex',1,false,[`${GEMINI_MODEL} high @gemini`,'claude-sonnet-5-5 medium @reserva']],
@@ -95,7 +97,7 @@ test('personal:combo list shows the accounts and the whole reserve chain',()=>{
  const text=formatListedCombo(combo,true,roles);
  assert.match(text,/^equilibrado \(em uso\)\n/);
  assert.match(text,/Gerente: 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\)\n/);
- assert.match(text,/Revisor: 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\); reservas: claude · claude-sonnet-5-5 · high · conta @claude \(Claude\) → gemini · gemini-4-neon · high · conta @gemini \(sem conta mapeada\)/);
+ assert.match(text,/Revisor: 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\); reservas: claude · claude-sonnet-5-5 · high · conta @claude \(Claude\) → codex · gpt-6\.2-sol · medium · conta @codex \(codex-titular\) → gemini · gemini-4-neon · high · conta @gemini \(sem conta mapeada\)/);
  assert.match(text,/codex · gpt-6\.2-sol · medium · conta @codex \(codex-titular\)/);
  assert.match(text,/gemini · gemini-4-neon · high · conta @gemini \(sem conta mapeada\) \(opcional\)/);
  assert.match(text,/Programadores delicados \(difíceis e front-end\): 1 × claude · claude-opus-5-5 · medium · conta @reserva \(Enok Max\)/);
@@ -137,7 +139,7 @@ async function fixture(label:string){
  await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')",[project,principal]);
  await db.pool.query('INSERT INTO ac_control_admins VALUES($1)',[principal]);
  await capacity.configure(principal,{programmingLimit:10,evaluationLimit:4});
- const add=async(provider:'claude'|'codex',label:string,maxConcurrent=4)=>{
+ const add=async(provider:'claude'|'codex'|'gemini',label:string,maxConcurrent=4)=>{
   const id=randomUUID();
   await capacity.addAccount(principal,project,{id,provider,label,resourceIdentity:provider+':'+id,mode:'synthetic',eligibility:'documented_supported',eligibilitySource:'synthetic://balanced',maxConcurrent});
   await capacity.observeQuota(principal,id,{status:'available',source:'synthetic://balanced',ttlSeconds:3600});
@@ -169,7 +171,7 @@ test('equilibrado with two Claude accounts on @claude and @reserva creates each 
   assert.deepEqual(await all(snapshot.roles.manager!.regular),['Max claude-opus-5-5 medium']);
   assert.deepEqual(snapshot.roles.manager!.emergency,[]);
   assert.deepEqual(await all(snapshot.roles.reviewer!.regular),['Max claude-opus-5-5 medium']);
-  assert.deepEqual(await all(snapshot.roles.reviewer!.emergency),['Claude claude-sonnet-5-5 high']);
+  assert.deepEqual(await all(snapshot.roles.reviewer!.emergency),['Claude claude-sonnet-5-5 high','Codex gpt-6.2-sol medium']);
   assert.deepEqual(await all(snapshot.programmerTiers!.standard),['Claude claude-sonnet-5-5 high','Codex gpt-6.2-sol medium','Max claude-sonnet-5-5 medium']);
   // Every programmer reserve is already a titular of the standard tier, which the chain walks first.
   assert.equal(snapshot.programmerTiers!.standardReserve,undefined);
@@ -189,7 +191,7 @@ test('equilibrado with two Claude accounts on @claude and @reserva creates each 
   assert.ok(applied.skippedReserves.every(item=>item.provider==='gemini'&&item.account==='@gemini'));
   const text=describeAppliedCombo(applied);
   assert.match(text,/Combo equilibrado em uso\./);
-  assert.match(text,/Revisor: .*conta @reserva \(Enok Max\); reservas: .*conta @claude \(Claude\) → gemini/);
+  assert.match(text,/Revisor: .*conta @reserva \(Enok Max\); reservas: .*conta @claude \(Claude\) → codex · gpt-6\.2-sol · medium · conta @codex \(codex-titular\) → gemini/);
   assert.match(text,/Reserva do revisor \(Gemini, @gemini\) sem conta mapeada, pulada\./);
   assert.match(text,/Vaga opcional de programador \(Gemini, @gemini\) sem conta mapeada, pulada\./);
   // A front-end task reserves the delicate tier: Opus on the Max account.
@@ -477,5 +479,121 @@ test('manager reserve on @claude (Opus 5.5 medium) is published to emergency and
   await f.db.pool.query("UPDATE ac_accounts SET exhausted_until=clock_timestamp()+interval '1 hour' WHERE id=$1",[regularAccountId]);
   const afterExhaustion=await (chat as unknown as {profiles:()=>Promise<{accountId:string;model:string}[]>}).profiles();
   assert.deepEqual(afterExhaustion.map(p=>p.accountId),[reserveAccountId]);
+ }finally{await f.close();}
+});
+
+test('risk-based reviewer routing picks cross-family non-Opus on common risk, keeps Opus on high risk, avoids sticky leaks and false reserve notices',{skip},async()=>{
+ const f=await fixture('reviewrisk');
+ try{
+  const ajust=await f.add('claude','Claude'),max=await f.add('claude','Enok Max'),codex=await f.add('codex','codex-titular');
+  const applied=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{accountRoles:roles});
+  const where=async(id:string)=>{const row=(await f.db.pool.query('SELECT account_id,model,effort FROM ac_profiles WHERE id=$1',[id])).rows[0];return `${row.account_id===ajust?'Claude':row.account_id===max?'Max':row.account_id===codex?'Codex':'?'} ${row.model} ${row.effort}`;};
+  const context=await f.db.createContext(f.principal,f.project,randomUUID());
+  await f.capacity.assignPolicy(f.principal,context,applied.revision);
+  const authority=await f.db.acquire(f.principal,context,randomUUID(),'review-risk',60);
+  const command:Command={schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:applied.revision,action:'plan.start',payload:{workflow:'baseline-synthetic-v1',messageRef:'encrypted:review-risk'}};
+  const intent=(await f.db.accept(f.principal,command,authority,'api')).id;
+  const release=(grantId:string)=>f.capacity.transition(f.principal,grantId,authority,'released',{processId:'p',state:'not_started'});
+
+  // Non-reviewer role with reviewRisk or avoidAuthorProvider is rejected.
+  await assert.rejects(()=>f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'programmer',reviewRisk:'common'},authority));
+  await assert.rejects(()=>f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'qa',avoidAuthorProvider:'claude'},authority));
+
+  // Common risk + Claude author -> Codex (cross-family non-Opus), no skippedCandidates, no false reserve notice, valid projection, no sticky write.
+  const commonFromClaude=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await where(commonFromClaude.profile_id),'Codex gpt-6.2-sol medium');
+  const grantRow=(await f.db.pool.query('SELECT selection,resource_kind,account_id,profile_id,policy_revision,config_revision,emergency FROM ac_capacity_grants WHERE id=$1',[commonFromClaude.id])).rows[0];
+  assert.equal(grantRow.selection.reviewRisk,'common');
+  assert.equal(grantRow.selection.authorProvider,'claude');
+  assert.equal(grantRow.selection.skippedCandidates,undefined);
+  assert.ok(projectCapacitySelection(grantRow));
+  assert.deepEqual(await reserveAssumptionNotices(f.db.pool,context),[]);
+  assert.equal((await f.db.pool.query("SELECT 1 FROM ac_regular_selections WHERE context_id=$1 AND role='reviewer'",[context])).rowCount,0);
+  await release(commonFromClaude.id);
+
+  // Common risk + Codex author -> Sonnet @claude (cross-family non-Opus).
+  const commonFromCodex=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'codex'},authority);
+  assert.equal(await where(commonFromCodex.profile_id),'Claude claude-sonnet-5-5 high');
+  await release(commonFromCodex.id);
+
+  // Common risk + Claude author when Codex is exhausted -> Sonnet @claude (still avoids Opus).
+  await f.capacity.observeQuota(f.principal,codex,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const commonNoCodex=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await where(commonNoCodex.profile_id),'Claude claude-sonnet-5-5 high');
+  await release(commonNoCodex.id);
+
+  // Common risk + Claude author when BOTH Codex and Sonnet are exhausted -> graceful fallback to Opus.
+  await f.capacity.observeQuota(f.principal,ajust,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const commonFallbackOpus=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await where(commonFallbackOpus.profile_id),'Max claude-opus-5-5 medium');
+  await release(commonFallbackOpus.id);
+
+  // Restore all quotas.
+  await f.capacity.observeQuota(f.principal,codex,{status:'available',source:'synthetic://test',ttlSeconds:3600});
+  await f.capacity.observeQuota(f.principal,ajust,{status:'available',source:'synthetic://test',ttlSeconds:3600});
+
+  // High risk + Claude author -> Opus stays primary (never downgraded on high risk).
+  const highFromClaude=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'high',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await where(highFromClaude.profile_id),'Max claude-opus-5-5 medium');
+  assert.equal((await f.db.pool.query("SELECT 1 FROM ac_regular_selections WHERE context_id=$1 AND role='reviewer'",[context])).rowCount,0);
+  await release(highFromClaude.id);
+
+  // High risk + Claude author when Opus (@reserva) is exhausted -> cross-family fallback to Codex ahead of Sonnet.
+  await f.capacity.observeQuota(f.principal,max,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const highNoOpus=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'high',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await where(highNoOpus.profile_id),'Codex gpt-6.2-sol medium');
+  await release(highNoOpus.id);
+
+  // With Gemini mapped and available: on common risk with Claude author and Codex exhausted, Sonnet (@claude) wins ahead of Gemini;
+  // Gemini is used only when both Codex and Sonnet are exhausted, and Opus only when Gemini is also exhausted.
+  const gem=await f.add('gemini','Gemini');
+  await f.capacity.observeQuota(f.principal,max,{status:'available',source:'synthetic://test',ttlSeconds:3600});
+  const appliedWithGem=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{accountRoles:{...roles,gemini:'Gemini'}});
+  await f.capacity.assignPolicy(f.principal,context,appliedWithGem.revision);
+  const whereGem=async(id:string)=>{const row=(await f.db.pool.query('SELECT account_id,model,effort FROM ac_profiles WHERE id=$1',[id])).rows[0];return `${row.account_id===ajust?'Claude':row.account_id===max?'Max':row.account_id===codex?'Codex':row.account_id===gem?'Gemini':'?'} ${row.model} ${row.effort}`;};
+  await f.capacity.observeQuota(f.principal,codex,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const commonPreferSonnetOverGemini=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await whereGem(commonPreferSonnetOverGemini.profile_id),'Claude claude-sonnet-5-5 high');
+  await release(commonPreferSonnetOverGemini.id);
+  await f.capacity.observeQuota(f.principal,ajust,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const commonFallbackGemini=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await whereGem(commonFallbackGemini.profile_id),`Gemini ${GEMINI_MODEL} high`);
+  await release(commonFallbackGemini.id);
+  await f.capacity.observeQuota(f.principal,gem,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const commonFallbackOpusAfterGemini=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'claude'},authority);
+  assert.equal(await whereGem(commonFallbackOpusAfterGemini.profile_id),'Max claude-opus-5-5 medium');
+  await release(commonFallbackOpusAfterGemini.id);
+
+  // Two Gemini accounts + Opus on @claude reserve:
+  // 1) When @gemini (Neon) authored and non-Gemini non-Opus are exhausted, reviewer prefers @geminiplus (Hydrogen) over the author's Gemini account.
+  // 2) On high risk when @reserva (Max) Opus is exhausted and Opus @claude is in reserves, Opus @claude runs high-risk review ahead of non-Opus.
+  const gemPlus=await f.add('gemini','Gemini Plus');
+  await f.capacity.observeQuota(f.principal,codex,{status:'available',source:'synthetic://test',ttlSeconds:3600});
+  await f.capacity.observeQuota(f.principal,ajust,{status:'available',source:'synthetic://test',ttlSeconds:3600});
+  await f.capacity.observeQuota(f.principal,gem,{status:'available',source:'synthetic://test',ttlSeconds:3600});
+  await writeOwnerCombo(f.dir,{name:'equilibrado',roles:{
+   manager:{provider:'claude',model:'claude-opus-5-5',effort:'medium',count:1,account:'@reserva',reserves:[{provider:'claude',model:'claude-opus-5-5',effort:'medium',account:'@claude'}]},
+   reviewer:{provider:'claude',model:'claude-opus-5-5',effort:'medium',count:1,account:'@reserva',reserves:[
+    {provider:'claude',model:'claude-opus-5-5',effort:'medium',account:'@claude'},
+    {provider:'codex',model:'gpt-6.2-sol',effort:'medium',account:'@codex'},
+    {provider:'gemini',model:GEMINI_MODEL,effort:'high',account:'@gemini'},
+    {provider:'gemini',model:'gemini-4-hydrogen',effort:'high',account:'@geminiplus'},
+   ]},
+   programmer:{standard:[{provider:'claude',model:'claude-sonnet-5-5',effort:'medium',count:1,account:'@claude'}]},
+  }});
+  const caps2={'@claude':{models:['claude-sonnet-5-5','claude-opus-5-5'],maxEffort:'high' as const},'@codex':{models:['gpt-6.2-sol'],maxEffort:'medium' as const},
+   '@reserva':{models:['claude-opus-5-5'],maxEffort:'medium' as const},'@gemini':{models:[GEMINI_MODEL],maxEffort:'high' as const},'@geminiplus':{models:['gemini-4-hydrogen'],maxEffort:'high' as const}};
+  const applied2=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{accountRoles:{...roles,gemini:'Gemini',geminiplus:'Gemini Plus'},accountCaps:caps2});
+  await f.capacity.assignPolicy(f.principal,context,applied2.revision);
+  const where2=async(id:string)=>{const row=(await f.db.pool.query('SELECT account_id,model,effort FROM ac_profiles WHERE id=$1',[id])).rows[0];return `${row.account_id===ajust?'Claude':row.account_id===max?'Max':row.account_id===codex?'Codex':row.account_id===gem?'Gemini':row.account_id===gemPlus?'GeminiPlus':'?'} ${row.model} ${row.effort}`;};
+  await f.capacity.observeQuota(f.principal,max,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const highOpusFallback=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'high',avoidAuthorProvider:'codex',avoidAuthorAccount:codex},authority);
+  assert.equal(await where2(highOpusFallback.profile_id),'Claude claude-opus-5-5 medium');
+  await release(highOpusFallback.id);
+  await f.capacity.observeQuota(f.principal,ajust,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  await f.capacity.observeQuota(f.principal,codex,{status:'exhausted',source:'synthetic://test',ttlSeconds:3600});
+  const commonOtherGem=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'reviewer',reviewRisk:'common',avoidAuthorProvider:'gemini',avoidAuthorAccount:gem},authority);
+  assert.equal(await where2(commonOtherGem.profile_id),'GeminiPlus gemini-4-hydrogen high');
+  await release(commonOtherGem.id);
  }finally{await f.close();}
 });
