@@ -55,6 +55,38 @@ test('writers publish the candidate in the original object database then release
  }finally{await rm(f.root,{recursive:true,force:true});}
 });
 
+test('correction jobs in simple isolation start from priorCommit and finalize a clean distinct commit over input.base',async()=>{
+ const f=await fixture();
+ try{
+  // First attempt writes partial fix into original; finalized commit becomes priorCommit.
+  await runSimpleWorker(f.job,f.spec,async(_job,cwd)=>{
+   await writeFile(join(cwd,'original'),'attempt-1-line-1\nattempt-1-bug\n');
+   return {output:'tentativa 1',usageCounters:null,normalizedTokensUsed:null};
+  });
+  const priorArtifact=JSON.parse(await readFile(join(f.job,'output','artifact.json'),'utf8'));
+  const job2=join(f.data,'native',randomUUID());
+  await mkdir(join(job2,'output'),{recursive:true});
+  const spec2:HostJob={
+   ...f.spec,
+   correctionPriorCommit:priorArtifact.commit,
+   input:NativeExecutionRequest.parse({...f.spec.input,jobId:randomUUID(),sessionId:randomUUID(),grantId:randomUUID()}),
+  };
+  let sawPriorContent='';
+  await runSimpleWorker(job2,spec2,async(_job,cwd)=>{
+   sawPriorContent=await readFile(join(cwd,'original'),'utf8');
+   await writeFile(join(cwd,'original'),sawPriorContent.replace('attempt-1-bug','attempt-2-fixed'));
+   return {output:'corrigido no mesmo ramo',usageCounters:null,normalizedTokensUsed:null};
+  });
+  assert.equal(sawPriorContent,'attempt-1-line-1\nattempt-1-bug\n','correction worktree must start from priorCommit');
+  const nextArtifact=JSON.parse(await readFile(join(job2,'output','artifact.json'),'utf8'));
+  assert.notEqual(nextArtifact.commit,priorArtifact.commit);
+  assert.notEqual(nextArtifact.tree,priorArtifact.tree);
+  assert.equal(nextArtifact.base,f.commit,'final commit must keep original base as parent');
+  assert.equal((await worktreeGit(f.repo,['rev-parse',`${nextArtifact.commit}^`])).trim(),f.commit);
+  assert.equal((await worktreeGit(f.repo,['show',`${nextArtifact.commit}:original`])).trim(),'attempt-1-line-1\nattempt-2-fixed');
+ }finally{await rm(f.root,{recursive:true,force:true});}
+});
+
 test('failed or canceled jobs release the checkout and keep their result',async()=>{
  const f=await fixture();
  try{

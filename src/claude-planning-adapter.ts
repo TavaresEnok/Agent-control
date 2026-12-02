@@ -43,7 +43,7 @@ export function coerceClaudePlan(value:unknown,sourceMessageRef:string,c:Constra
    const outputs=(Array.isArray(t.outputRefs)?t.outputRefs:[]).filter((item):item is string=>typeof item==='string').map(item=>item.startsWith('output:')?item:'output:'+item.replace(/[^\w./-]/g,'-'));
    return {id:t.id,objectiveRef:ref(t.objectiveRef),acceptanceRefs:refs(t.acceptanceRefs,true),inputRefs:Array.isArray(t.inputRefs)?t.inputRefs:[],
     outputRefs:outputs.length?outputs:['output:'+String(t.id??'task')],dependsOn:Array.isArray(t.dependsOn)?t.dependsOn:[],writePaths:t.writePaths,
-    qualityRevision:c.qualityRevision,targetRef:c.targetRef,maxCorrections:typeof t.maxCorrections==='number'?t.maxCorrections:1,
+    qualityRevision:c.qualityRevision,targetRef:c.targetRef,maxCorrections:typeof t.maxCorrections==='number'&&Number.isFinite(t.maxCorrections)?Math.min(2,Math.max(1,Math.trunc(t.maxCorrections))):1,
     ...planLevel(t)};})};
  const produced=new Set(result.tasks.flatMap(task=>task.outputRefs));
  for(const task of result.tasks)task.inputRefs=task.inputRefs.filter((item:unknown)=>typeof item==='string'&&(known.has(item)||produced.has(item)));

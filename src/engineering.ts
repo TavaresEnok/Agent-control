@@ -42,15 +42,21 @@ function rebaseAttemptSessions(parent:string,attempt:number,requiredReviews:numb
 }
 function stop(child:ChildProcess|undefined){if(!child||child.exitCode!==null||child.signalCode!==null)return;try{if(child.pid)process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}}
 type CorrectionClient=Parameters<Quality['assertCorrectionFailures']>[0];
-/** A finished reviewer turn may reject. Container exit other than zero is infrastructure, not a verdict, and must not open a correction. Judge output never does. */
+/** A finished reviewer turn may reject. Container/host exit other than zero is infrastructure, not a verdict, and must not open a correction. Judge output never does. */
 export function nativeReviewCorrectionEvidenceAccepted(input:{kind:string;sessionId:string;grantId:string;intentId:string;stageId:string;physical:unknown;payload:unknown;executionSignature:unknown}){
  const physical=input.physical as Record<string,unknown>|null,payload=input.payload as Record<string,unknown>|null;
- return input.kind==='review'&&!!payload&&!!physical&&digest(physical)===payload.physicalDigest&&
+ const common=input.kind==='review'&&!!payload&&!!physical&&digest(physical)===payload.physicalDigest&&
   payload.sessionId===input.sessionId&&payload.grantId===input.grantId&&payload.intentId===input.intentId&&payload.jobId===input.stageId&&
-  payload.exitCode===0&&payload.workerExitCode===0&&physical.exitCode===0&&physical.workerExitCode===0&&physical.synthetic===false&&physical.jobId===input.stageId&&
-  /^[a-f0-9]{64}$/.test(String(physical.containerId??''))&&/^[a-f0-9]{64}$/.test(String(physical.toolsContainerId??''))&&
-  Number.isFinite(Date.parse(String(physical.finishedAt)))&&!String(physical.finishedAt).startsWith('0001-')&&
+  payload.exitCode===0&&payload.workerExitCode===0&&physical.exitCode===0&&physical.workerExitCode===0&&physical.jobId===input.stageId&&
   typeof input.executionSignature==='string'&&/^[a-f0-9]{128}$/.test(input.executionSignature);
+ if(!common)return false;
+ const strictDocker=physical.synthetic===false&&
+  /^[a-f0-9]{64}$/.test(String(physical.containerId??''))&&/^[a-f0-9]{64}$/.test(String(physical.toolsContainerId??''))&&
+  Number.isFinite(Date.parse(String(physical.finishedAt)))&&!String(physical.finishedAt).startsWith('0001-');
+ const simpleHost=physical.isolation==='simple'&&payload.isolation==='simple'&&physical.synthetic!==true&&payload.synthetic!==true&&
+  physical.state==='exited'&&physical.failureCode===null&&
+  ((physical.unit===`ac-simple-${input.stageId}.service`&&physical.launcher===undefined)||(physical.launcher==='child'&&physical.unit===undefined));
+ return strictDocker||simpleHost;
 }
 const nativeReviewGate=new WeakSet<Quality>();
 function installNativeReviewCorrectionGate(quality:Quality,verifierKey:Buffer){

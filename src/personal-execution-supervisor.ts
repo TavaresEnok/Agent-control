@@ -166,6 +166,10 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
    const repo=await this.jobRepository(this.ledger.pool,g.project_id);
    const reviewBase=input.artifactId&&!input.moduleExam&&input.role!=='programmer'
     ?(await this.ledger.pool.query('SELECT base_id FROM ac_artifacts WHERE id=$1 AND commit_id=$2',[input.artifactId,input.base])).rows[0]?.base_id:undefined;
+   const correctionPriorCommit=input.role==='programmer'
+    ?(await this.ledger.pool.query<{prior_commit:string}>(`SELECT d.prior_commit FROM ac_managed_correction_decisions d
+      JOIN ac_managed_delivery_inputs m ON m.intent_id=d.next_intent_id
+      WHERE d.next_intent_id=$1 AND d.context_id=$2 AND d.base_id=$3 AND m.base_id=$3`,[input.intentId,authority.contextId,input.base])).rows[0]?.prior_commit:undefined;
    const systemd=await exec('systemd-run',['--user','--quiet','--wait','--collect','--','/bin/true'],{timeout:5000}).then(()=>true,()=>false);
    await this.directory(this.config.hostRoot);
    await mkdir(p.root,{mode:0o700});
@@ -173,7 +177,7 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
     await mkdir(p.output,{mode:0o700});
     await writeFile(join(p.root,'request.json'),JSON.stringify(input),{mode:0o600,flag:'wx'});
     const home=join(this.config.accountRoot,g.account_id);
-    await writeFile(join(p.root,'host-job.json'),JSON.stringify({input,repo,home,reviewBase,provider:this.config.provider,model:g.model,effort:g.effort,dataDirectory:this.config.dataDirectory}),{mode:0o600,flag:'wx'});
+    await writeFile(join(p.root,'host-job.json'),JSON.stringify({input,repo,home,reviewBase,...(correctionPriorCommit?{correctionPriorCommit}:{}),provider:this.config.provider,model:g.model,effort:g.effort,dataDirectory:this.config.dataDirectory}),{mode:0o600,flag:'wx'});
     await this.ledger.tx(async c=>{
      const current=await this.identity(c,principal,authority,input);
      if(this.profileDigest(current)!==this.profileDigest(g))throw new Refusal('NATIVE_EXECUTION_GRANT_MISMATCH');

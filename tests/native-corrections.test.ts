@@ -84,6 +84,25 @@ test('native correction recipe gives each rejection a new identity and stops at 
  const stale={...physical,finishedAt:'0001-01-01T00:00:00.000Z'};
  assert.equal(nativeReviewCorrectionEvidenceAccepted({...accepted,physical:stale,payload:{...payload,physicalDigest:digest(stale)}}),false);
  assert.equal(nativeReviewCorrectionEvidenceAccepted({...accepted,executionSignature:'ab'.repeat(32)}),false);
+ // Simple-isolation host review receipts (systemd unit or direct child) must also be accepted for in-branch corrections.
+ const simplePhysical={isolation:'simple',jobId:stageId,unit:`ac-simple-${stageId}.service`,state:'exited',exitCode:0,workerExitCode:0,normalizedTokensUsed:1200,failureCode:null};
+ const simplePayload={isolation:'simple',sessionId,grantId,intentId,jobId:stageId,exitCode:0,workerExitCode:0,physicalDigest:digest(simplePhysical)};
+ const simpleAccepted={kind:'review',sessionId,grantId,intentId,stageId,physical:simplePhysical,payload:simplePayload,executionSignature:'cd'.repeat(64)};
+ assert.equal(nativeReviewCorrectionEvidenceAccepted(simpleAccepted),true);
+ const simpleChildPhysical={isolation:'simple',jobId:stageId,launcher:'child',state:'exited',exitCode:0,workerExitCode:0,normalizedTokensUsed:null,failureCode:null};
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,physical:simpleChildPhysical,payload:{...simplePayload,physicalDigest:digest(simpleChildPhysical)}}),true);
+ const simpleWrongUnit={...simplePhysical,unit:`ac-simple-${randomUUID()}.service`};
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,physical:simpleWrongUnit,payload:{...simplePayload,physicalDigest:digest(simpleWrongUnit)}}),false);
+ const simpleWithFailure={...simplePhysical,failureCode:'EXECUTION_NATIVE_FAILED'};
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,physical:simpleWithFailure,payload:{...simplePayload,physicalDigest:digest(simpleWithFailure)}}),false);
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,payload:{...simplePayload,isolation:'strict'}}),false);
+ const simpleSyntheticPhysical={...simplePhysical,synthetic:true};
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,physical:simpleSyntheticPhysical,payload:{...simplePayload,physicalDigest:digest(simpleSyntheticPhysical)}}),false);
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,payload:{...simplePayload,synthetic:true}}),false);
+ const simpleMixedLauncher={...simplePhysical,launcher:'child'};
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,physical:simpleMixedLauncher,payload:{...simplePayload,physicalDigest:digest(simpleMixedLauncher)}}),false);
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,kind:'judge'}),false);
+ assert.equal(nativeReviewCorrectionEvidenceAccepted({...simpleAccepted,kind:'qa'}),false);
 });
 
 test('authenticated native rejection corrects once, an exhausted limit stops, and infrastructure does not consume an attempt',{timeout:300000,skip:labSkip},async()=>{

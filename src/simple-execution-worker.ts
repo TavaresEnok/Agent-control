@@ -20,7 +20,7 @@ import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_CLI_ENV,geminiCliArgs
 import {basename} from 'node:path';
 import {redactText,redactUnknownSecrets} from './verify-redact.ts';
 
-export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;provider:'codex'|'claude'|'grok'|'gemini';model:string;effort:string};
+export type HostJob={input:Input;repo:string;dataDirectory:string;home:string;reviewBase?:string;correctionPriorCommit?:string;provider:'codex'|'claude'|'grok'|'gemini';model:string;effort:string};
 
 /** Every CLI run is a new conversation that is never saved: no resume, continue or fixed session id, so a reviewer on the
  * programmer's provider and account still cannot read or extend the programmer's conversation. Refuses otherwise. */
@@ -173,7 +173,9 @@ export async function runSimpleWorker(root:string,job:HostJob,invoke=runCli){
   assertNoNativeTaskSecrets(input.task,secrets);
   let cwd=work;
   if(input.role==='programmer'){
-   worktree=await addSimpleWorktree(job.repo,input.base,work);
+   const priorCommit=job.correctionPriorCommit;
+   if(priorCommit!==undefined&&!/^[a-f0-9]{40}$/.test(priorCommit))throw new Refusal('MANAGED_CORRECTION_MISMATCH');
+   worktree=await addSimpleWorktree(job.repo,priorCommit??input.base,work);
    release=()=>removeSimpleWorktree(job.repo,work);
   }else{
    const shared=await sharedSimpleWorktree(job.dataDirectory,job.repo,input.base);

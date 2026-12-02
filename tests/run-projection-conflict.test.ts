@@ -357,3 +357,96 @@ test('personal sweep hydrates published manager local_ids once per process, thro
  assert.deepEqual(published,['progress-child-q1-na fila'],'multiple queued children must emit at most one queue notice in memory');
  assert.equal(s.logged.filter(l=>l.includes('PERSONAL_NOTICE_SUPPRESSED')).length,0,'no PERSONAL_NOTICE_SUPPRESSED storm');
 });
+
+test('a failed managed plan that exhausted its in-branch correction cap parks and notifies owner without replanning',async()=>{
+ const published:{localId:string;text:string}[]=[],replans:string[]=[],audits:{kind:string;detail:unknown}[]=[];
+ const s=endpointWith([],async()=>({id:'run-cap',status:'failed',lastSeq:1}));
+ const origQuery=s.endpoint.ledger.pool.query;
+ const parentId='11111111-1111-4111-8111-111111111111';
+ const corrIntentId='22222222-2222-4222-8222-222222222222';
+ s.endpoint.ledger.pool.query=async(sql:string,params:unknown[])=>{
+  const text=String(sql);
+  if(text.includes('SELECT paused FROM ac_contexts'))return {rows:[{paused:false}]};
+  if(text.includes('SELECT local_id FROM ac_personal_messages'))return {rows:[]};
+  if(text.includes('parent_intent_id IS NOT NULL'))return {rows:[]};
+  if(text.includes("i.state='failed'"))return {rows:[{id:parentId}]};
+  if(text.includes('FROM ac_managed_executions'))return {rows:[{recipe:{units:[
+   {kind:'task',taskId:'fix-auth',correctionRevision:0,intentId:'00000000-0000-4000-8000-000000000000'},
+   {kind:'task',taskId:'fix-auth',correctionRevision:1,intentId:corrIntentId},
+  ]}}]};
+  if(text.includes('FROM ac_managed_correction_decisions'))return {rows:[{task_id:'fix-auth',revision:1,next_intent_id:corrIntentId}]};
+  if(text.includes('FROM ac_verification_evidence'))return {rowCount:1,rows:[{1:1}]};
+  if(text.includes("INSERT INTO ac_audit")&&text.includes('correction.cap_parked')){
+   audits.push({kind:'correction.cap_parked',detail:JSON.parse(String(params[1]))});
+   return {rowCount:1,rows:[]};
+  }
+  if(text.includes('FROM ac_accounts'))return {rows:[]};
+  if(text.includes('FROM ac_personal_messages')&&text.includes('age_ms'))return {rows:[]};
+  return origQuery(sql,params);
+ };
+ Object.assign(s.endpoint.ledger,{authorize:async()=>{}});
+ Object.assign(s.runtime,{projectId:'p',store:{listRuns:()=>[],getRun:()=>undefined}});
+ Object.assign(s.endpoint,{
+  options:{...s.endpoint.options,personalConversation:true},
+  replanned:new Set<string>(),
+  titled:new Set<string>(),
+  conversation:{...s.endpoint.conversation,publishManagerText:async(localId:string,text:string)=>{published.push({localId,text});}},
+  replanAlreadyRequested:async()=>false,
+  replan:async(id:string)=>{replans.push(id);},
+  recoverProposalStarts:async()=>{},
+ });
+ await s.tick();
+ assert.deepEqual(replans,[],'must not replan from scratch after exhausting in-branch correction cap');
+ assert.equal(audits.length,1);
+ assert.deepEqual(audits[0]!.detail,{intentId:parentId,taskId:'fix-auth',attempts:1});
+ assert.equal(published.length,1);
+ assert.equal(published[0]!.localId,'correction-cap-'+parentId);
+ assert.match(published[0]!.text,/^Atenção — .*fix-auth.*teto de 1 tentativa\(s\).*estacionada.*não foi descartado/);
+
+ // Transient DB error in exhaustedCorrectionSummary must defer without setting announced or failing open into replan().
+ const published2:{localId:string;text:string}[]=[],replans2:string[]=[],audits2:number[]=[];
+ let dbFails=true;
+ const s2=endpointWith([],async()=>({id:'run-cap-2',status:'failed',lastSeq:1}));
+ const origQuery2=s2.endpoint.ledger.pool.query;
+ s2.endpoint.ledger.pool.query=async(sql:string,params:unknown[])=>{
+  const text=String(sql);
+  if(text.includes('SELECT paused FROM ac_contexts'))return {rows:[{paused:false}]};
+  if(text.includes('SELECT local_id FROM ac_personal_messages'))return {rows:[]};
+  if(text.includes('parent_intent_id IS NOT NULL'))return {rows:[]};
+  if(text.includes("i.state='failed'"))return {rows:[{id:parentId}]};
+  if(text.includes('FROM ac_managed_executions')){
+   if(dbFails)throw new Error('ECONNRESET');
+   return {rows:[{recipe:{units:[
+    {kind:'task',taskId:'fix-auth',correctionRevision:0,intentId:'00000000-0000-4000-8000-000000000000'},
+    {kind:'task',taskId:'fix-auth',correctionRevision:1,intentId:corrIntentId},
+   ]}}]};
+  }
+  if(text.includes('FROM ac_managed_correction_decisions'))return {rows:[{task_id:'fix-auth',revision:1,next_intent_id:corrIntentId}]};
+  if(text.includes('FROM ac_verification_evidence'))return {rowCount:1,rows:[{1:1}]};
+  if(text.includes('INSERT INTO ac_audit')&&text.includes('correction.cap_parked')){audits2.push(1);return {rowCount:1,rows:[]};}
+  if(text.includes('FROM ac_accounts'))return {rows:[]};
+  if(text.includes('FROM ac_personal_messages')&&text.includes('age_ms'))return {rows:[]};
+  return origQuery2(sql,params);
+ };
+ Object.assign(s2.endpoint.ledger,{authorize:async()=>{}});
+ Object.assign(s2.runtime,{projectId:'p',store:{listRuns:()=>[],getRun:()=>undefined}});
+ Object.assign(s2.endpoint,{
+  options:{...s2.endpoint.options,personalConversation:true},
+  replanned:new Set<string>(),
+  titled:new Set<string>(),
+  conversation:{...s2.endpoint.conversation,publishManagerText:async(localId:string,text:string)=>{published2.push({localId,text});}},
+  replanAlreadyRequested:async()=>false,
+  replan:async(id:string)=>{replans2.push(id);},
+  recoverProposalStarts:async()=>{},
+ });
+ await s2.tick();
+ assert.deepEqual(replans2,[],'transient DB failure must NOT fail open into replan()');
+ assert.equal(published2.length,0,'transient DB failure must defer notice until next tick');
+ // Once DB recovers, the next personal sweep tick parks and notifies cleanly.
+ dbFails=false;
+ (s2.endpoint as {lastPersonalSweepAt?:number}).lastPersonalSweepAt=0;
+ await s2.tick();
+ assert.deepEqual(replans2,[]);
+ assert.equal(published2.length,1);
+ assert.equal(audits2.length,1);
+});

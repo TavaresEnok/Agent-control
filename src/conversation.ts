@@ -399,6 +399,40 @@ export class ConversationEndpoint {
    }
    return {text:original,revision};
   }
+  /** Returns the task and attempt count when a failed managed plan exhausted its in-branch correction cap (maxCorrections >= 1)
+   * with an authenticated QA/review failure on its final correction revision, so the manager parks and notifies instead of replanning.
+   * Returns 'unavailable' on transient DB failure so the sweep defers instead of failing open into replan(). */
+  private async exhaustedCorrectionSummary(parentIntentId:string):Promise<{taskId:string;attempts:number}|'unavailable'|null>{
+   const UNAVAILABLE=Symbol('unavailable');
+   const execResult=await this.ledger.pool.query(`SELECT m.recipe FROM ac_managed_executions m WHERE m.parent_intent_id=$1 AND m.context_id=$2`,
+    [parentIntentId,this.options.authority.contextId]).catch(containFailure('CORRECTION_CAP_CHECK_UNAVAILABLE',UNAVAILABLE));
+   if(execResult===UNAVAILABLE)return 'unavailable';
+   const row=execResult.rows[0];
+   const units=Array.isArray(row?.recipe?.units)?row.recipe.units as Array<{kind?:string;taskId?:string;correctionRevision?:number;intentId?:string}>:[];
+   if(!units.length)return null;
+   const maxByTask=new Map<string,{revision:number;intentId:string}>();
+   for(const unit of units){
+    if(unit.kind!=='task'||!unit.taskId||!unit.intentId)continue;
+    const rev=Number(unit.correctionRevision??0);
+    const prev=maxByTask.get(unit.taskId);
+    if(!prev||rev>prev.revision)maxByTask.set(unit.taskId,{revision:rev,intentId:unit.intentId});
+   }
+   const decResult=await this.ledger.pool.query<{task_id:string;revision:number;next_intent_id:string}>(
+    `SELECT task_id,revision,next_intent_id FROM ac_managed_correction_decisions WHERE parent_intent_id=$1 AND context_id=$2 ORDER BY revision DESC`,
+    [parentIntentId,this.options.authority.contextId]).catch(containFailure('CORRECTION_CAP_DECISIONS_UNAVAILABLE',UNAVAILABLE));
+   if(decResult===UNAVAILABLE)return 'unavailable';
+   for(const decision of decResult.rows){
+    const max=maxByTask.get(decision.task_id);
+    if(!max||max.revision<1||Number(decision.revision)<max.revision||decision.next_intent_id!==max.intentId)continue;
+    const evResult=await this.ledger.pool.query(
+     `SELECT 1 FROM ac_verification_evidence e JOIN ac_artifacts a ON a.id=e.artifact_id
+      WHERE a.intent_id=$1 AND e.status='failed' LIMIT 1`,[max.intentId])
+     .catch(containFailure('CORRECTION_CAP_EVIDENCE_UNAVAILABLE',UNAVAILABLE));
+    if(evResult===UNAVAILABLE)return 'unavailable';
+    if(evResult.rowCount)return {taskId:decision.task_id,attempts:max.revision};
+   }
+   return null;
+  }
   private async replan(parentIntentId:string,unitId:string){
    const {text:original,revision}=await this.originalRequest(parentIntentId);
    // The cause travels with the request: the failed QA tail, the reviewer's findings, the programmer's failure code.
@@ -786,7 +820,25 @@ export class ConversationEndpoint {
       for(const plan of failedPlans){
        const id=String(plan.id);
        if(this.announced.get(id)==='falhou')continue;
+       const capped=await this.exhaustedCorrectionSummary(id);
+       if(capped==='unavailable')continue;
        this.announced.set(id,'falhou');
+       if(capped){
+        const capLocalId='correction-cap-'+id;
+        if(published.has(capLocalId))continue;
+        let facts='';
+        if(this.options.teamFeedRoot){
+         const children=(await this.ledger.pool.query('SELECT id FROM ac_intents WHERE parent_intent_id=$1',[id]).catch(containFailure('CORRECTION_CAP_CHILDREN_UNAVAILABLE',{rows:[]}))).rows.map(row=>String(row.id));
+         facts=await failureFacts(this.ledger.pool,this.options.authority.contextId,[id,...children],{executionHost:this.options.teamFeedRoot,pool:this.ledger.pool}).catch(containFailure('CORRECTION_CAP_FACTS_UNAVAILABLE',''));
+        }
+        await this.ledger.pool.query(
+         `INSERT INTO ac_audit(context_id,kind,detail) SELECT $1,'correction.cap_parked',$2::jsonb
+          WHERE NOT EXISTS(SELECT 1 FROM ac_audit WHERE context_id=$1 AND kind='correction.cap_parked' AND detail->>'intentId'=$3)`,
+         [this.options.authority.contextId,JSON.stringify({intentId:id,taskId:capped.taskId,attempts:capped.attempts}),id]
+        ).catch(containFailure('CORRECTION_CAP_AUDIT_NOT_RECORDED',undefined));
+        await this.sayOnce(capLocalId,`Atenção — a tarefa "${capped.taskId}" atingiu o teto de ${capped.attempts} tentativa(s) de correção no mesmo ramo e foi estacionada para sua decisão (o achado não foi descartado).`+(facts?`\n\nÚltima recusa:\n${facts}`:''),published);
+        continue;
+       }
        const failedId='plan-failed-'+id;
        const already=this.replanned.size>0||published.has('replan-failed-'+id)||await this.replanAlreadyRequested();
        if(already){await this.sayOnce(failedId,'O plano falhou de novo depois do replanejamento. Veja o diagnóstico no painel.',published);continue;}

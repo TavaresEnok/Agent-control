@@ -244,7 +244,11 @@ export class NativeExecutionSupervisor extends NativeExecutionTerminalWork{
      if(await pinReadonlyCheckout(checkout.path,p.work))sharedWork=checkout.path;
     }finally{await checkout.release();}
    }
-   if(repository&&!sharedWork)await new GitArtifacts(repository).snapshot(input.base,input.base,p.work);
+   const correctionPriorCommit=repository&&!sharedWork&&input.role==='programmer'
+    ?(await this.ledger.pool.query<{prior_commit:string}>(`SELECT d.prior_commit FROM ac_managed_correction_decisions d
+      JOIN ac_managed_delivery_inputs m ON m.intent_id=d.next_intent_id
+      WHERE d.next_intent_id=$1 AND d.context_id=$2 AND d.base_id=$3 AND m.base_id=$3`,[input.intentId,authority.contextId,input.base])).rows[0]?.prior_commit:undefined;
+   if(repository&&!sharedWork)await new GitArtifacts(repository).snapshot(correctionPriorCommit??input.base,input.base,p.work);
    if(repository&&!sharedWork&&input.role!=='programmer')await this.writeCheckoutIdentity(repository,input.jobId,input.base,p.work);
    if(repository&&dataDirectory&&(input.role==='programmer'||(input.role==='reviewer'&&!isolateExam))){
     // Optional context travels in the signed launch. The original request remains the replay identity.
