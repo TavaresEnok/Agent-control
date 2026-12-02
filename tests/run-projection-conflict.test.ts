@@ -255,3 +255,55 @@ test('automated product work orders bypass managerChat.decide and serializePlans
   assert.equal(acceptedCount,1);
  }finally{await rm(tempRepo,{recursive:true,force:true});}
 });
+
+test('serializePlans prioritizes owner requests over automated verify-fix orders, notifies queued waits, and resets admission notices across pause/unpause',async()=>{
+ const admissionEvents:{entityId:string;status:string;reason?:string}[]=[];
+ const autoFix={...intent(20),state:'accepted',command:{action:'plan.propose',payload:{workflow:'semantic-proposal-v1',localId:'verify-fix-older'}}};
+ const ownerReq={...intent(21),state:'accepted',command:{action:'plan.propose',payload:{workflow:'semantic-proposal-v1',localId:'owner-manual-request'}}};
+ const processed:string[]=[];
+ const s=endpointWith([autoFix,ownerReq],async i=>({id:i.run_id,status:'running',lastSeq:1}));
+ Object.assign(s.runtime,{serializePlans:true,hasActiveExecutionPlan:()=>false,store:{getRun:()=>undefined,listRuns:()=>[]}});
+ Object.assign(s.endpoint,{
+  processSemanticProposal:async(row:{id:string})=>{processed.push(row.id);},
+  notifications:{observe:async(_p:string,_a:unknown,_s:string,value:{entityId:string;source:string;status:string;reason?:string})=>{
+   if(value.source==='admission')admissionEvents.push({entityId:value.entityId,status:value.status,reason:value.reason});
+  }},
+ });
+ // Even though verify-fix-older is earlier in created_at, owner-manual-request runs first and autoFix emits a waiting notice instead of stalling silently.
+ await s.tick();
+ assert.deepEqual(processed,['intent-21'],'manual owner request must run ahead of queued verify-fix-* orders');
+ assert.deepEqual(admissionEvents,[{entityId:'intent-20',status:'waiting',reason:'CAPACITY_QUEUED'}]);
+
+ // Pause -> unpause -> pause cycle on an execution plan must always re-emit recovered on unpause and waiting on a later pause.
+ let paused=false;
+ const execPlan={...intent(22),state:'accepted'};
+ const runs=new Map<string,{id:string;status:string;lastSeq:number}>();
+ const pauseEvents:{status:string;reason?:string}[]=[];
+ const s2=endpointWith([execPlan],async i=>{const r={id:i.run_id,status:'running',lastSeq:1};runs.set(i.run_id,r);return r;});
+ const origQuery=s2.endpoint.ledger.pool.query;
+ s2.endpoint.ledger.pool.query=async(sql:string,params:unknown[])=>{
+  if(String(sql).includes('SELECT paused FROM ac_contexts'))return {rows:[{paused}]};
+  return origQuery(sql,params);
+ };
+ Object.assign(s2.runtime,{serializePlans:true,store:{getRun:(id:string)=>runs.get(id),listRuns:()=>[...runs.values()]},hasActiveExecutionPlan:()=>false});
+ Object.assign(s2.endpoint,{
+  notifications:{observe:async(_p:string,_a:unknown,_s:string,value:{entityId:string;source:string;status:string;reason?:string})=>{
+   if(value.source==='admission'&&value.entityId==='run-22')pauseEvents.push({status:value.status,reason:value.reason});
+  }},
+ });
+ await s2.tick(); // dispatch succeeds -> recovered
+ runs.clear(); // simulate restart/unstarted while paused
+ paused=true;
+ await s2.tick(); // paused -> waiting (HUMAN_PAUSED), clears admission-ok
+ paused=false;
+ await s2.tick(); // unpaused -> dispatch succeeds -> MUST emit recovered again!
+ runs.clear();
+ paused=true;
+ await s2.tick(); // second pause -> MUST emit waiting again!
+ assert.deepEqual(pauseEvents,[
+  {status:'recovered',reason:undefined},
+  {status:'waiting',reason:'HUMAN_PAUSED'},
+  {status:'recovered',reason:undefined},
+  {status:'waiting',reason:'HUMAN_PAUSED'},
+ ]);
+});

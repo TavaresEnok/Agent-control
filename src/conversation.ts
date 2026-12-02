@@ -40,6 +40,14 @@ export function stableId(value: string) {
 }
 const UserRequest = z.object({ text: z.string().min(1).max(100000), localId: z.string().min(1).max(200), meta: z.unknown().optional() });
 
+const AUTOMATED_WORK_ORDER=/^(?:replan-|verify-fix-|module-|rodada-)/;
+function isAutomatedWorkOrderIntent(intent:{command?:{payload?:{localId?:unknown;messageRef?:unknown}}}):boolean{
+  const localId=typeof intent.command?.payload?.localId==='string'?intent.command.payload.localId:'';
+  if(localId)return AUTOMATED_WORK_ORDER.test(localId);
+  const messageRef=typeof intent.command?.payload?.messageRef==='string'?intent.command.payload.messageRef:'';
+  return AUTOMATED_WORK_ORDER.test(messageRef);
+}
+
 export class ConversationEndpoint {
   readonly notifications:Notifications;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -182,7 +190,7 @@ export class ConversationEndpoint {
      if(word==='team'){await this.say('team-status-'+q.localId,this.options.teamFeedRoot?await teamStatus(this.ledger.pool,this.options.authority.contextId,{executionHost:this.options.teamFeedRoot,repo:this.runtime.repo}):'O painel da equipe não está configurado nesta instalação.');return {handled:true,result:{ok:true}};}
      if(word==='stop'){await this.stopLatest();return {handled:true,result:{ok:true,canceled:true}};}
      if(word==='approve'||word==='discard'){await this.resolveLatestProposal(word==='approve');return {handled:true,result:{ok:true}};}
-     if(!/^(?:replan-|verify-fix-|module-|rodada-)/.test(q.localId)){
+     if(!AUTOMATED_WORK_ORDER.test(q.localId)){
       // The manager model decides; keywords are only a fallback when no manager account answers.
       // Automated product work orders (replan, security/module/round fixes) bypass chat classification.
       // The manager also knows its own team, so "who is the reviewer?" gets the real answer.
@@ -492,8 +500,19 @@ export class ConversationEndpoint {
       WHERE context_id=$1 AND run_id=ANY($2::uuid[]) ORDER BY run_id,seq DESC`,[this.options.authority.contextId,tickRuns])).rows??[])
       projected.set(String(row.run_id),{seq:Number(row.seq),status:String(row.status)});
     const terminalStates=new Set(['done','failed','canceled','cancelled']);
-    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||intents.rows.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state))):false;
-    for (const intent of intents.rows) {
+    // Under serializePlans, keep running/existing plans first (so they finish and project), then prioritize manual
+    // owner requests ahead of automated product work orders (verify-fix-*, module-*, rodada-*, replan-*) so an owner
+    // request never gets stuck behind hundreds of queued automated fixes.
+    const orderedIntents=this.runtime.serializePlans?[...intents.rows].sort((a,b)=>{
+      const rank=(row:typeof a)=>{
+        if(row.cancellation_state||terminalStates.has(row.state))return 0;
+        if(this.runtime.store?.getRun?.(row.run_id))return 1;
+        return isAutomatedWorkOrderIntent(row)?3:2;
+      };
+      return rank(a)-rank(b);
+    }):intents.rows;
+    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||orderedIntents.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state))):false;
+    for (const intent of orderedIntents) {
       if(intent.cancellation_state){
         // A confirmed cancellation is the plan's final state: its run no longer needs to wait for a projection.
         if(intent.cancellation_state==='confirmed'){
@@ -514,6 +533,7 @@ export class ConversationEndpoint {
       }
       if(intent.command.payload.workflow==='design-readonly-v1'||intent.command.payload.workflow==='security-verify-readonly-v1')continue;
       if(contextPaused){
+        this.announced.delete('admission-ok|'+intent.run_id);
         if(intent.command.payload.workflow==='semantic-proposal-v1'){
           const inFlight=(await this.ledger.pool.query("SELECT 1 FROM ac_semantic_planning_calls WHERE intent_id=$1 AND state IN ('uncertain','running','ready') LIMIT 1",[intent.id])).rowCount;
           if(!inFlight){
@@ -537,15 +557,26 @@ export class ConversationEndpoint {
           }
           if(intent.state===existingRun.status&&projected.get(existingRun.id)?.status===existingRun.status)continue;
         }
+      }else{
+        this.announced.delete('paused-wait|'+intent.id);
       }
       // A retained build can be absent while unrelated new admissions remain
       // runnable. Route checks precede planning as well as graph dispatch.
       try{await this.ledger.tx(async c=>{await this.ledger.fence(c,this.options.authority,true);await this.ledger.assertRuntimeRoute(c,intent.id);});}
       catch(error){if(!workflowRuntimeParkingReason(error))throw error;
         this.heldIntents.add(intent.id);
+        this.announced.delete('admission-ok|'+intent.run_id);
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RUNTIME_UNAVAILABLE'});continue;}
       if(intent.command.payload.workflow==='semantic-proposal-v1'){
-        if(this.runtime.serializePlans&&serializedExecutionBusy)continue;
+        if(this.runtime.serializePlans&&serializedExecutionBusy){
+          if(this.announced.get('serialized-wait|'+intent.id)!=='1'){
+            await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+              {entityId:intent.id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'CAPACITY_QUEUED'});
+            this.announced.set('serialized-wait|'+intent.id,'1');
+          }
+          continue;
+        }
+        this.announced.delete('serialized-wait|'+intent.id);
         if(!terminal)try{tickActive=true;await this.processSemanticProposal(intent);if(this.runtime.serializePlans)serializedExecutionBusy=true;}catch(error){
           if(workflowRuntimeParkingReason(error)){await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.id,source:'manager',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
           if(error instanceof Refusal&&['CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED','HUMAN_PAUSED','ADMISSION_CLOSED','PROVIDER_USAGE_LIMIT'].includes(error.code)){capacityWait??=error;continue;}
@@ -577,7 +608,16 @@ export class ConversationEndpoint {
       }
       // A refusal about this intent alone holds this intent; only a manager-wide failure stops the tick.
       try{
-      if(this.runtime.serializePlans&&!this.runtime.store?.getRun?.(intent.run_id)&&this.runtime.hasActiveExecutionPlan?.(intent.run_id))continue;
+      if(this.runtime.serializePlans&&!this.runtime.store?.getRun?.(intent.run_id)&&this.runtime.hasActiveExecutionPlan?.(intent.run_id)){
+        this.announced.delete('admission-ok|'+intent.run_id);
+        if(this.announced.get('serialized-wait|'+intent.id)!=='1'){
+          await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
+            {entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'CAPACITY_QUEUED'});
+          this.announced.set('serialized-wait|'+intent.id,'1');
+        }
+        continue;
+      }
+      this.announced.delete('serialized-wait|'+intent.id);
       let run;
       try{
         run=await this.runtime.dispatch(intent,this.options.authority);
@@ -589,7 +629,7 @@ export class ConversationEndpoint {
         }
       }
       catch(error){
-        if(workflowRuntimeParkingReason(error)){this.heldIntents.add(intent.id);await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
+        if(workflowRuntimeParkingReason(error)){this.heldIntents.add(intent.id);this.announced.delete('admission-ok|'+intent.run_id);await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RECONCILIATION_REQUIRED'});continue;}
         if(!(error instanceof Refusal)||!['PLAN_CANCELLATION_REQUESTED','HUMAN_PAUSED','ADMISSION_CLOSED','CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED','PROVIDER_USAGE_LIMIT'].includes(error.code))throw error;
         if(['CAPACITY_BUSY','CAPACITY_QUEUED','NO_ELIGIBLE_CAPACITY','ORIGINAL_RESERVE_NOT_NEEDED'].includes(error.code))capacityWait??=error;
         this.announced.delete('admission-ok|'+intent.run_id);
