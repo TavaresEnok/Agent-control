@@ -864,18 +864,23 @@ export class ConversationEndpoint {
     if (recoveryFailure !== undefined) throw recoveryFailure;
     if (capacityWait) throw capacityWait;
   }
-  /** An intent refused for itself alone is held and the tick goes on. Once per intent, reason and process (a restart
-   * reports a held intent again once): one stderr line, a blocker for the owner and an `intent.held` audit row. */
+  /** An intent refused for itself alone is held and the tick goes on. Once per intent and code (even across gateway
+   * restarts): one `intent.held` audit row, one stderr line, and one blocker notification for the owner. */
   private async holdIntent(intent:{id:string;run_id:string;plan_revision:number},detail:string,error:unknown){
     this.heldIntents??=new Set<string>();
     this.heldIntents.add(intent.id);
     const code=failureCode(error),key=intent.id+'|'+detail+'|'+code;if(this.projectionHeld.has(key))return;this.projectionHeld.add(key);
+    const recorded=await this.ledger.pool.query(
+      `INSERT INTO ac_audit(context_id,kind,detail) SELECT $1,'intent.held',$2::jsonb
+       WHERE NOT EXISTS(SELECT 1 FROM ac_audit WHERE context_id=$1 AND kind='intent.held' AND detail->>'intentId'=$3 AND detail->>'code'=$4)
+       RETURNING id`,
+      [this.options.authority.contextId,{intentId:intent.id,code},intent.id,code],
+    ).catch(containFailure('INTENT_HELD_AUDIT_NOT_RECORDED',{rowCount:1}));
+    if(!recorded.rowCount)return;
     try{console.error(JSON.stringify({event:'INTENT_HELD',code,intentId:intent.id,runId:intent.run_id}));}catch{/* stderr failed */}
     await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,
       {entityId:intent.run_id,source:'manager',planRevision:intent.plan_revision,seq:0,status:'blocked',reason:notificationReason(error)})
       .catch(containFailure('INTENT_HELD_NOTICE_DEFERRED',undefined));
-    await this.ledger.pool.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'intent.held',$2)",[this.options.authority.contextId,{intentId:intent.id,code}])
-      .catch(containFailure('INTENT_HELD_AUDIT_NOT_RECORDED',undefined));
   }
   private async receivePending(): Promise<boolean> {
     const claimed=await this.conversation.claimOwnerMessage();

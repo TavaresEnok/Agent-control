@@ -450,3 +450,43 @@ test('a failed managed plan that exhausted its in-branch correction cap parks an
  assert.equal(published2.length,1);
  assert.equal(audits2.length,1);
 });
+
+test('holdIntent deduplicates intent.held audit, stderr, and blocker notice across restarts per (intentId, code)',async()=>{
+ const persisted=new Set<string>();
+ const recordedAudits:unknown[]=[];
+ const makeInstance=(errorCode:string)=>{
+  const s=endpointWith([intent(99)],async()=>{throw new Refusal(errorCode);});
+  const origQuery=s.endpoint.ledger.pool.query;
+  s.endpoint.ledger.pool.query=async(sql:string,params:unknown[])=>{
+   const text=String(sql);
+   if(text.includes("'intent.held'")){
+    assert.match(text,/WHERE NOT EXISTS.*detail->>'intentId'=\$3 AND detail->>'code'=\$4/s);
+    const key=`${String(params[2])}|${String(params[3])}`;
+    if(persisted.has(key))return {rows:[],rowCount:0};
+    persisted.add(key);
+    recordedAudits.push(params[1]);
+    return {rows:[{id:1}],rowCount:1};
+   }
+   return origQuery(sql,params);
+  };
+  return s;
+ };
+ // First process holds intent-99 with MANAGED_RECOVERY_UNIT_FAILED -> emits once.
+ const first=makeInstance('MANAGED_RECOVERY_UNIT_FAILED');
+ await first.tick();
+ assert.equal(recordedAudits.length,1);
+ assert.equal(first.blocked.length,1);
+ assert.equal(first.logged.filter(line=>line.includes('INTENT_HELD')).length,1);
+ // Simulated gateway restart (fresh ConversationEndpoint with empty projectionHeld) holding the same intent+code -> silent.
+ const afterRestart=makeInstance('MANAGED_RECOVERY_UNIT_FAILED');
+ await afterRestart.tick();
+ assert.equal(recordedAudits.length,1,'must not insert duplicate intent.held audit across restart');
+ assert.equal(afterRestart.blocked.length,0,'must not emit duplicate blocker notice across restart');
+ assert.equal(afterRestart.logged.filter(line=>line.includes('INTENT_HELD')).length,0,'must not emit duplicate stderr line across restart');
+ // A different error code on the same intent still emits once.
+ const differentCode=makeInstance('PARTIAL_LAUNCH');
+ await differentCode.tick();
+ assert.equal(recordedAudits.length,2);
+ assert.equal(differentCode.blocked.length,1);
+ assert.equal(differentCode.logged.filter(line=>line.includes('INTENT_HELD')).length,1);
+});
