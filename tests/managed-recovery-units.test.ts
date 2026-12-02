@@ -7,13 +7,13 @@ import {CezarRuntime} from '../src/cezar.ts';
 // implementation are in-memory shells: what is checked is which units are prepared or resumed, and when the plan
 // is refused for itself.
 const PARKED='Managed execution awaiting authoritative reconciliation';
-type Child={status:string;error?:string;session?:string;cursor?:string};
+type Child={status:string;error?:string;session?:string;cursor?:string;refuse?:boolean};
 type Op={state:string;native_session_id:string|null};
 
 function runtimeWith(children:Record<string,Child>,operations:Record<string,Op>,jobs:string[]=[]){
  const ids=Object.keys(children);
  const recipe={units:ids.map(id=>({id,kind:'task',runId:'run-'+id,intentId:'intent-'+id,operationId:'op-'+id}))};
- const prepared:string[]=[],resumed:string[]=[];
+ const prepared:string[]=[],resumed:string[]=[],requeued:string[]=[];
  const runtime=Object.create(CezarRuntime.prototype);
  Object.assign(runtime,{
   store:{getRun:(runId:string)=>{const child=children[runId.slice(4)];return child&&{id:runId,status:child.status,error:child.error,
@@ -26,8 +26,9 @@ function runtimeWith(children:Record<string,Child>,operations:Record<string,Op>,
   }}},
   nativeImplementation:{prepareRecovery:async(intent:{id:string})=>{prepared.push(intent.id.slice(7));return true;}},
   resumeManagedRecord:async(intent:{id:string})=>{resumed.push(intent.id.slice(7));return true;},
+  requeueUnstartedRecord:async(intent:{id:string})=>{const id=intent.id.slice(7);if(children[id]?.refuse)throw new Refusal('MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');requeued.push(id);return true;},
  });
- return {recover:()=>runtime.recoverLaunchedUnits(recipe,ids,{contextId:'c',epoch:2},true) as Promise<boolean>,prepared,resumed,prune:(id:string)=>{delete children[id];}};
+ return {recover:()=>runtime.recoverLaunchedUnits(recipe,ids,{contextId:'c',epoch:2},true) as Promise<boolean>,prepared,resumed,requeued,prune:(id:string)=>{delete children[id];}};
 }
 const started=(session:string):Op=>({state:'registered',native_session_id:session});
 
@@ -53,8 +54,8 @@ test('a unit that never left the admission wait has no session and is adopted, n
  const s=runtimeWith({a:{status:'waiting',error:PARKED}},{a:{state:'registered',native_session_id:null}});
  assert.equal(await s.recover(),false);
  assert.deepEqual(s.prepared,['a']);
- // Without a cursor on the child there is nothing to resume yet.
- assert.deepEqual(s.resumed,[]);
+ // Without a cursor the child never began its walk: it is queued again (not resumed at a node), never left parked.
+ assert.deepEqual(s.resumed,[]);assert.deepEqual(s.requeued,['a']);
  // A session recorded on the operation (or a job) without one on the child is still a mismatch.
  const started=runtimeWith({a:{status:'waiting',error:PARKED}},{a:{state:'registered',native_session_id:'s-a'}});
  await assert.rejects(started.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_SESSION_MISMATCH');
@@ -74,4 +75,51 @@ test('every unit done lets the parent replay the launch',async()=>{
  const s=runtimeWith({a:{status:'done',session:'s-a'},b:{status:'done',session:'s-b'}},{a:started('s-a'),b:started('s-b')});
  assert.equal(await s.recover(),true);
  assert.deepEqual(s.prepared,['a','b']);assert.deepEqual(s.resumed,[]);
+});
+
+test('an unstarted unit that cannot be proven unstarted refuses the plan after its siblings were handled',async()=>{
+ const s=runtimeWith({a:{status:'waiting',error:PARKED,refuse:true},b:{status:'waiting',error:PARKED}},
+  {a:{state:'registered',native_session_id:null},b:{state:'registered',native_session_id:null}});
+ await assert.rejects(s.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
+ assert.deepEqual(s.prepared,['a','b']);assert.deepEqual(s.requeued,['b']);
+});
+
+// requeueUnstartedRecord itself: store, manager and ledger shells.
+function requeueWith(run:Record<string,unknown>,options:{active?:boolean;identity?:boolean}={}){
+ const record:Record<string,unknown>={id:'run-a',workflowDef:{name:'(planned)'},status:'waiting',error:PARKED,steps:[{id:'task',status:'pending'}],...run};
+ const calls={rescued:0,flushed:0,fenced:0};
+ const intent={id:'intent-a',run_id:'run-a',context_id:'c',operation_id:'op-a',command:{payload:{workflow:'engineering-native-v1'}}};
+ const runtime=Object.create(CezarRuntime.prototype);
+ Object.assign(runtime,{
+  store:{getRun:()=>record,updateRun:(_id:string,patch:Record<string,unknown>)=>Object.assign(record,patch),flush:()=>{calls.flushed++;}},
+  manager:{isActive:()=>Boolean(options.active),rescueStalledQueue:async()=>{calls.rescued++;}},
+  ledger:{
+   tx:async(fn:(c:unknown)=>Promise<unknown>)=>fn({query:async()=>({rows:[{principal_id:'p',context_id:'c',run_id:'run-a',operation_id:options.identity===false?'other':'op-a',command:intent.command}]})}),
+   fence:async()=>{calls.fenced++;},assertIntentActive:async()=>{},authorize:async()=>{},
+  },
+ });
+ return {requeue:()=>runtime.requeueUnstartedRecord(intent,{contextId:'c',epoch:2}) as Promise<boolean>,record,calls};
+}
+
+test('a parked record that never began its walk is queued again through the engine watchdog, under the fence',async()=>{
+ const s=requeueWith({});
+ assert.equal(await s.requeue(),true);
+ assert.equal(s.record.status,'queued');assert.equal(s.record.error,undefined);
+ assert.deepEqual(s.calls,{rescued:1,flushed:1,fenced:1});
+});
+
+test('a record with a cursor, an active record or a ledger identity mismatch is not queued again',async()=>{
+ for(const [label,s] of [['cursor',requeueWith({graphState:{cursor:'task'}})],['active',requeueWith({},{active:true})],['identity',requeueWith({},{identity:false})],
+  ['not parked',requeueWith({status:'queued',error:undefined})]] as const){
+  const before=s.record.status;
+  assert.equal(await s.requeue(),false,label);assert.equal(s.record.status,before,label);assert.equal(s.calls.rescued,0,label);
+ }
+});
+
+test('a parked record without a cursor whose step left pending or has a session is refused, never re-run',async()=>{
+ for(const steps of [[{id:'task',status:'running'}],[{id:'task',status:'pending',sessionId:'s-a'}]]){
+  const s=requeueWith({steps});
+  await assert.rejects(s.requeue(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
+  assert.equal(s.record.status,'waiting');assert.equal(s.calls.rescued,0);
+ }
 });

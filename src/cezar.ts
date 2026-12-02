@@ -42,6 +42,8 @@ import {assertNativeBootstrapAttachment,type NativeBootstrapAttachment} from './
 import {ManagedExecutionInput,readManagedInput,readManagedUnit,readManagedRecipe,syntheticManagedCorrectionsAuthorized,syntheticSpecialistAdviceAuthorized,type ManagedRecipe} from './managed-plan.ts';
 export { baselineWorkflow } from './workflows.ts';
 
+/** The error a managed run carries while it is parked for authoritative reconciliation (set by the engine at restart). */
+export const MANAGED_PARKED='Managed execution awaiting authoritative reconciliation';
 const SyntheticReceipt = z.object({ operationId: z.uuid(), base: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
   commit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/), tree: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
   exitCode: z.literal(0), synthetic: z.literal(true) }).strict();
@@ -266,10 +268,11 @@ export class CezarRuntime {
   }
   get nativeExecutionReady(){return this.executionEnabled&&Boolean(this.nativeImplementation&&this.engineering?.options.nativeQa&&this.engineering?.options.nativeVerification);}
   get executionMode():'administration-only'|'execution'{return this.executionEnabled?'execution':'administration-only';}
-  /** True when another root execution plan in this repo is actively queued or running. */
+  /** True when another root execution plan in this repo is actively queued or running. A plan whose root is parked
+   * while one of its units was re-queued by recovery is active as well (the unit runs on the plan's behalf). */
   hasActiveExecutionPlan(excludeRunId?:string):boolean{
     for(const run of this.store.listRuns()){
-      if(run.id===excludeRunId||run.dispatch?.parentRunId)continue;
+      if(run.id===excludeRunId||(excludeRunId&&run.dispatch?.rootRunId===excludeRunId))continue;
       if(run.status==='running'||run.status==='queued')return true;
     }
     return false;
@@ -939,6 +942,33 @@ export class CezarRuntime {
     try{return await this.invocation.run({intent,authority},()=>system?this.manager.resumeConfirmedGraphNode(run.id):this.manager.resumeConfirmedNode(run.id));}
     finally{this.managedRecoveryPermits.delete(run.id);}
   }
+  /** A parked record whose graph walk never began re-enters the queue, the way a queued run does at restart. The walk
+   * persists its cursor before the first node's admission, so a record without a cursor, with every step pending and
+   * no session, ran no node and launched no effect; its first node still passes awaitNodeAdmission (capacity). */
+  private async requeueUnstartedRecord(intent:Intent,authority:Authority){
+    const unstarted=(run:ReturnType<RunStore['getRun']>)=>Boolean(run?.workflowDef&&run.status==='waiting'&&run.error===MANAGED_PARKED&&
+      !run.askParked&&!run.attentionRequest&&!run.graphState?.cursor&&run.steps.every(step=>step.status==='pending'&&!step.sessionId));
+    const run=this.store.getRun(intent.run_id);
+    if(!run?.workflowDef||run.status!=='waiting'||run.error!==MANAGED_PARKED||run.askParked||run.attentionRequest||run.graphState?.cursor)return false;
+    // Without a cursor but with a step that left pending (or a session), the record is not provably unstarted:
+    // the plan is refused for itself rather than re-run or left waiting forever.
+    if(!unstarted(run))throw new Refusal('MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
+    if(this.manager.isActive(intent.run_id))return false;
+    const permitted=await this.ledger.tx(async c=>{
+      await this.ledger.fence(c,authority);await this.ledger.assertIntentActive(c,authority.contextId,intent.id);
+      const row=(await c.query('SELECT principal_id,context_id,run_id,operation_id,command FROM ac_intents WHERE id=$1',[intent.id])).rows[0];
+      if(!row||row.context_id!==authority.contextId||row.run_id!==intent.run_id||row.operation_id!==intent.operation_id||
+        digest(row.command)!==digest(intent.command))return false;
+      await this.ledger.authorize(c,row.principal_id,authority.contextId);return true;
+    });
+    // The store may have moved while the ledger was checked.
+    if(!permitted||!unstarted(this.store.getRun(intent.run_id))||this.manager.isActive(intent.run_id))return false;
+    this.store.updateRun(intent.run_id,{status:'queued',error:undefined,currentStepId:undefined,startedAt:undefined,finishedAt:undefined,activity:undefined});
+    this.store.flush({throwOnError:true});
+    // The engine's own queue watchdog re-adopts a queued record it does not hold; run it now instead of in a minute.
+    await this.manager.rescueStalledQueue();
+    return true;
+  }
   private async adoptUnstartedManagedOperation(intent:Intent,authority:Authority){
     await this.ledger.tx(async c=>{
       await this.ledger.fence(c,authority);await this.ledger.assertIntentActive(c,authority.contextId,intent.id);
@@ -979,7 +1009,7 @@ export class CezarRuntime {
       // A unit that left the store (or the ledger) cannot be checked: the plan is refused, never left silently waiting.
       if(!child||!intent){refusal??=new Refusal('MANAGED_RECOVERY_IDENTITY_MISMATCH');done=false;continue;}
       if(['failed','canceled','cancelled'].includes(child.status)){refusal??=new Refusal('MANAGED_RECOVERY_UNIT_FAILED');done=false;continue;}
-      const parked=child.status==='waiting'&&child.error==='Managed execution awaiting authoritative reconciliation';
+      const parked=child.status==='waiting'&&child.error===MANAGED_PARKED;
       if(child.status!=='done'&&!parked){done=false;continue;}
       const session=child.steps.find(step=>step.id==='task')?.sessionId;
       const operation=(await this.ledger.pool.query('SELECT state,native_session_id FROM ac_operations WHERE id=$1 AND intent_id=$2',[unit.operationId,intent.id])).rows[0];
@@ -1000,6 +1030,11 @@ export class CezarRuntime {
       if(parked){
         done=false;
         if(child.graphState?.cursor==='task')await this.resumeManagedRecord(intent,authority,false);
+        // A unit that never began its walk (queued when the gateway stopped) is queued again, never left parked.
+        else if(!child.graphState?.cursor){
+          try{await this.requeueUnstartedRecord(intent,authority);}
+          catch(error){if(!(error instanceof Refusal))throw error;refusal??=error;}
+        }
       }
     }
     if(refusal)throw refusal;
@@ -1010,7 +1045,7 @@ export class CezarRuntime {
     const native=recipe.mode==='native';
     if(native){if(!this.nativeImplementation||!this.engineering)return;}
     else if(!this.isolated||!this.engineering)return;
-    const run=this.store.getRun(parent.run_id);if(!run?.workflowDef||!run.graphState?.cursor)return;
+    const run=this.store.getRun(parent.run_id);if(!run?.workflowDef)return;
     if(recipe.schemaVersion===3&&!syntheticSpecialistAdviceAuthorized(this.ledger))return;
     if(recipe.mode!=='native'&&recipe.units.some(unit=>(unit.correctionRevision??0)>0)&&!syntheticManagedCorrectionsAuthorized(this.ledger))return;
     await this.ledger.tx(async c=>{
@@ -1029,22 +1064,27 @@ export class CezarRuntime {
       const launch=Object.entries(recipe.launches).find(([,ids])=>ids.includes(unit.id));
       const workflow={name:(launch?.[1].length??0)>1?'(fork branch)':'(planned)',source:'built-in',steps:[{id:'task',name:unit.id,prompt:'{{task}}'}]};
       if(!launch||!child.workflowDef||digest(child.workflowDef)!==digest(workflow))throw new Refusal('MANAGED_RECOVERY_IDENTITY_MISMATCH');
-      const output=run.graphState.outputs?.[launch[0]],raw=launch[1].length>1?output?.runIds:output?.runId;
+      const output=run.graphState?.outputs?.[launch[0]],raw=launch[1].length>1?output?.runIds:output?.runId;
       const persisted=typeof raw==='string'?(launch[1].length>1?raw.split(','):[raw]):[];
-      if(persisted[launch[1].indexOf(unit.id)]!==unit.runId)return;
+      // A unit run the parent never recorded (a launch persisted only in part, or an orphan) is not repaired: the
+      // parked plan cannot progress, so it is refused for itself instead of waiting forever.
+      if(persisted[launch[1].indexOf(unit.id)]!==unit.runId)throw new Refusal('MANAGED_RECOVERY_PARTIAL_LAUNCH');
       const intent=(await this.ledger.pool.query<Intent>('SELECT * FROM ac_intents WHERE id=$1',[unit.intentId])).rows[0];
       if(!intent||!await readManagedUnit(this.ledger,intent))throw new Refusal('MANAGED_RECOVERY_IDENTITY_MISMATCH');
       used.add(unit.id);this.authorities.set(unit.runId,authority);
     }
     this.managedPlans.set(run.id,{recipe,used});this.authorities.set(run.id,authority);
-    const cursor=run.graphState.cursor,ids=recipe.launches[cursor];
+    const cursor=run.graphState?.cursor;
+    // A plan queued when the gateway stopped never began its walk (no unit run exists, checked above).
+    if(!cursor){if(used.size)throw new Refusal('MANAGED_RECOVERY_PARTIAL_LAUNCH');await this.requeueUnstartedRecord(parent,authority);return;}
+    const ids=recipe.launches[cursor];
     if(ids){
-      const output=run.graphState.outputs?.[cursor];
+      const output=run.graphState?.outputs?.[cursor];
       const raw=ids.length>1?output?.runIds:output?.runId;
       const saved=typeof raw==='string'?(ids.length>1?raw.split(','):[raw]):[];
       const expected=ids.map(id=>recipe.units.find(unit=>unit.id===id)?.runId);
-      // A partially persisted fork or orphan is intentionally not repaired.
-      if(saved.length!==expected.length||saved.some((id,index)=>!id||id!==expected[index]))return;
+      // A partially persisted fork or orphan is not repaired; the plan is refused for itself, never left waiting.
+      if(saved.length!==expected.length||saved.some((id,index)=>!id||id!==expected[index]))throw new Refusal('MANAGED_RECOVERY_PARTIAL_LAUNCH');
       if(!await this.recoverLaunchedUnits(recipe,ids,authority,native))return;
       this.managedReplayLaunches.set(`${run.id}:${cursor}`,authority.epoch);
       if(!await this.resumeManagedRecord(parent,authority,true))this.managedReplayLaunches.delete(`${run.id}:${cursor}`);
@@ -1089,7 +1129,7 @@ export class CezarRuntime {
         WHERE i.context_id=$1 AND x.project_id=$2 AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations k WHERE k.intent_id=i.id) ORDER BY i.created_at`,[authority.contextId,this.projectId])).rows;
       for(const intent of intents){
         const run=this.store.getRun(intent.run_id);
-        if(run?.status!=='waiting'||run.error!=='Managed execution awaiting authoritative reconciliation'||run.askParked||run.attentionRequest)continue;
+        if(run?.status!=='waiting'||run.error!==MANAGED_PARKED||run.askParked||run.attentionRequest)continue;
         if(this.serializePlans&&!intent.parent_intent_id&&this.hasActiveExecutionPlan(intent.run_id))continue;
         try{
           const pinned=await this.reconcileWorkflowVersion(intent,authority);

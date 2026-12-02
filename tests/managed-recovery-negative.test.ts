@@ -34,7 +34,8 @@ test('a partial persisted fork with an orphan cannot resume, including while pau
    isolated:{reconcileManagedTask:()=>{reconciles++;}},engineering:{replayManagedComposition:()=>{reconciles++;}},
    managedPlans:new Map(),authorities:new Map(),resumeManagedRecord:()=>{resumes++;}};
   const recover=(CezarRuntime.prototype as unknown as {recoverManagedGraph:(this:unknown,intent:typeof parent,a:typeof authority)=>Promise<void>}).recoverManagedGraph;
-  await recover.call(boundary,parent,authority);
+  // Not repaired, and not left waiting forever either: the plan is refused for itself (the owner is told).
+  await assert.rejects(recover.call(boundary,parent,authority),/MANAGED_RECOVERY_PARTIAL_LAUNCH/);
   assert.equal(reconciles,0,'unrecorded orphan must not be applied');assert.equal(resumes,0,'partial fork must not be redispatched');
   await db.pause(principal,contextId,true);
   await assert.rejects(recover.call(boundary,parent,authority),/HUMAN_PAUSED/);

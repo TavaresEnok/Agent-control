@@ -38,6 +38,8 @@ export function stableId(value: string) {
   const h = createHash('sha256').update(value).digest('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
+/** The error of a managed run parked for authoritative reconciliation (MANAGED_PARKED in cezar.ts; only its type is imported here). */
+const MANAGED_PARKED='Managed execution awaiting authoritative reconciliation';
 const UserRequest = z.object({ text: z.string().min(1).max(100000), localId: z.string().min(1).max(200), meta: z.unknown().optional() });
 
 const AUTOMATED_WORK_ORDER=/^(?:replan-|verify-fix-|module-|rodada-)/;
@@ -529,7 +531,11 @@ export class ConversationEndpoint {
       };
       return rank(a)-rank(b);
     }):intents.rows;
-    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||orderedIntents.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state))):false;
+    // A plan parked for reconciliation that this tick's recovery did not re-queue cannot progress now: it must not keep
+    // the serial queue occupied forever. One whose unit recovery re-queued counts through hasActiveExecutionPlan.
+    const parkedRun=(runId:string)=>{const run=this.runtime.store?.getRun?.(runId) as {status?:string;error?:string;askParked?:unknown;attentionRequest?:unknown}|undefined;
+      return run?.status==='waiting'&&run.error===MANAGED_PARKED&&!run.askParked&&!run.attentionRequest;};
+    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||orderedIntents.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state)&&!parkedRun(row.run_id))):false;
     for (const intent of orderedIntents) {
       if(intent.cancellation_state){
         // A confirmed cancellation is the plan's final state: its run no longer needs to wait for a projection.

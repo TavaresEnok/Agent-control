@@ -60,6 +60,60 @@ test('unstarted managed native task adopts the successor only with intact frozen
  }finally{await db.close();await fixture.close();await rm(area,{recursive:true,force:true});}
 });
 
+test('a parked plan or unit that never began its walk is queued again; a launch the parent never recorded refuses the plan',async()=>{
+ const url=process.env.AC_TEST_DATABASE_URL;if(!url)throw Error('ISOLATED_DATABASE_REQUIRED');
+ const fixture=await isolatedDatabase(url,'nativeunstarted'),db=new Ledger(fixture.url),area=await mkdtemp(join(tmpdir(),'ac-unstarted-'));
+ try{
+  await db.migrate();const repo=join(area,'repo');execFileSync('git',['init','-q','-b','main',repo]);
+  const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{encoding:'utf8'}).trim();
+  git('config','user.name','fixture');git('config','user.email','fixture@invalid');await writeFile(join(repo,'README'),'fixture');git('add','.');git('commit','-qm','base');git('branch','protected');const base=git('rev-parse','HEAD');
+  const project=randomUUID(),principal='unstarted-'+randomUUID();await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)',[project,'unstarted']);await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')",[project,principal]);await db.pool.query('INSERT INTO ac_project_repositories(project_id,repo) VALUES($1,$2)',[project,repo]);
+  const {revision,options}=await provisionEngineering(db,principal,project,repo);const context=await db.createContext(principal,project,randomUUID());await new Capacity(db).assignPolicy(principal,context,revision);
+  await new Templates(db).publish(principal,context,0,{workflow:'engineering-native-v1',qualityRevision:1,targetRef:'refs/heads/protected',writePaths:['src'],execution:'plan'});
+  const authority=await db.acquire(principal,context,randomUUID(),'fixture-manager',60);
+  const task={id:'one',objectiveRef:'message:one',acceptanceRefs:['acceptance:one'],inputRefs:[],outputRefs:['output:one'],dependsOn:[],writePaths:['src/one'],qualityRevision:1,targetRef:'refs/heads/protected',maxCorrections:0};
+  const plan={schemaVersion:1 as const,contextId:context,objectiveRef:'message:objective',sourceMessageRef:'message:request',constraintRefs:[],tasks:[task]};const proposal=await new ManagerPlans(db).publish(principal,authority,0,plan);
+  const parent=await db.accept(principal,{schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:1,action:'plan.start',payload:{workflow:'managed-synthetic-v1',messageRef:'encrypted:fixture',proposalRevision:proposal.revision,proposalDigest:proposal.digest,native:true}},authority,'api');
+  const recipe=await readManagedRecipe(db,parent.id),unit=recipe.units.find(u=>u.kind==='task')!;const intent=(await db.pool.query('SELECT * FROM ac_intents WHERE id=$1',[unit.intentId])).rows[0];
+  const input={parentIntentId:parent.id,unitId:unit.id,kind:unit.kind,base,writePaths:unit.writePaths,acceptanceRefs:unit.acceptanceRefs,sources:unit.sources};await db.pool.query('INSERT INTO ac_managed_delivery_inputs VALUES($1,$2,$3,$4)',[intent.id,base,input,digest(input)]);
+  const account=(await db.pool.query('SELECT account_id FROM ac_account_access WHERE project_id=$1',[project])).rows[0].account_id;
+  const spool=join(area,'spool'),accounts=join(area,'accounts');await mkdir(spool);await mkdir(accounts);const keys=generateKeyPairSync('ed25519');
+  const supervisor=new NativeExecutionSupervisor(db,{id:'fixture-native',workerImage:'sha256:'+'a'.repeat(64),toolsImage:'sha256:'+'a'.repeat(64),hostRoot:spool,accountRoot:accounts,repository:repo,protectedRepositories:[],signingKeyPem:keys.privateKey.export({format:'pem',type:'pkcs8'}).toString(),providerNetworkId:'b'.repeat(64),accountSubjects:[{accountId:account,subjectDigest:'c'.repeat(64)}],workerEnv:[],toolsEnv:[]});
+  const native=new NativeImplementation(db,repo,options.quality,[supervisor]);
+  const [cursor]=Object.entries(recipe.launches).find(([,members])=>members.includes(unit.id))!;
+  const pending=(steps:{id:string}[])=>steps.map(step=>({id:step.id,status:'pending'}));
+  const run:Record<string,unknown>={id:parent.run_id,workflowDef:recipe.workflow,status:'waiting',error:'Managed execution awaiting authoritative reconciliation',steps:pending(recipe.workflow.steps)};
+  const child:Record<string,unknown>={id:unit.runId,workflowDef:{name:'(planned)',source:'built-in',steps:[{id:'task',name:unit.id,prompt:'{{task}}'}]},dispatch:{parentRunId:parent.run_id,rootRunId:parent.run_id},
+   status:'waiting',error:'Managed execution awaiting authoritative reconciliation',steps:[{id:'task',status:'pending'}]};
+  const store=new Map<string,Record<string,unknown>>([[parent.run_id,run]]);
+  const requeued:string[]=[];let resumes=0;
+  const boundary={ledger:db,projectId:project,store:{getRun:(id:string)=>store.get(id)},nativeImplementation:native,engineering:{},managedPlans:new Map<string,{used:Set<string>}>(),authorities:new Map(),
+   resumeManagedRecord:async()=>{resumes++;return true;},requeueUnstartedRecord:async(i:{id:string})=>{requeued.push(i.id);return true;},
+   recoverLaunchedUnits:(CezarRuntime.prototype as unknown as {recoverLaunchedUnits:unknown}).recoverLaunchedUnits};
+  const recover=(CezarRuntime.prototype as unknown as {recoverManagedGraph:(this:unknown,i:typeof parent,a:typeof authority)=>Promise<void>}).recoverManagedGraph;
+  // 1. The plan never began its walk (no cursor, no unit run): it is queued again with every unit still unused.
+  await recover.call(boundary,parent,authority);
+  assert.deepEqual(requeued,[parent.id]);assert.equal(boundary.managedPlans.get(parent.run_id)?.used.size,0);
+  // 2. A unit run exists although the parent recorded no launch: refused for this plan, never re-run nor left parked.
+  store.set(unit.runId,child);
+  await assert.rejects(recover.call(boundary,parent,authority),/MANAGED_RECOVERY_PARTIAL_LAUNCH/);
+  run.graphState={cursor,outputs:{}};
+  await assert.rejects(recover.call(boundary,parent,authority),/MANAGED_RECOVERY_PARTIAL_LAUNCH/);
+  store.delete(unit.runId);
+  await assert.rejects(recover.call(boundary,parent,authority),/MANAGED_RECOVERY_PARTIAL_LAUNCH/,'a launch persisted only in part is refused');
+  assert.deepEqual(requeued,[parent.id]);
+  // 3. The parent recorded the launch and the unit never began its walk: the unit is adopted and queued again.
+  run.graphState={cursor,outputs:{[cursor]:{runId:unit.runId}}};store.set(unit.runId,child);
+  await recover.call(boundary,parent,authority);
+  assert.deepEqual(requeued,[parent.id,intent.id]);assert.equal(resumes,0,'the parent waits for its unit');
+  assert.equal(Number((await db.pool.query('SELECT manager_epoch FROM ac_operations WHERE id=$1',[intent.operation_id])).rows[0].manager_epoch),authority.epoch);
+  // A launch recorded for the unit means it may have started: it is not adopted as unstarted.
+  await db.pool.query('INSERT INTO ac_execution_launches(operation_id,context_id,manager_epoch,snapshot,digest) VALUES($1,$2,$3,$4,$5)',[intent.operation_id,context,authority.epoch,{},digest({})]);
+  await recover.call(boundary,parent,authority);
+  assert.deepEqual(requeued,[parent.id,intent.id]);
+ }finally{await db.close();await fixture.close();await rm(area,{recursive:true,force:true});}
+});
+
 test('retirement retries a lost network removal acknowledgement once',async()=>{
  let calls=0;const supervisor={retireManagedWriter:async()=>{if(++calls===1)throw new Refusal('DOCKER_NETWORK_UNCERTAIN');return {state:'neutralized'};}};
  const retire=(NativeImplementation.prototype as unknown as {retire:(this:unknown,s:unknown,p:string,a:unknown,id:string)=>Promise<unknown>}).retire;
