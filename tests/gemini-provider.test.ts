@@ -381,14 +381,30 @@ test('account-add gemini --adotar-home moves the login (same inode, no copy), pi
  const good=await f.login('.gemini-ajust');
  await assert.rejects(add(good,{accountCaps:{Gemini:{maxEffort:'medium'}}}),refused('COMBO_ACCOUNT_CAP_EXCEEDED'));
  assert.equal(await f.accounts(),0);
- // A login with user-level configuration moves back to where it was and its account stays disabled.
+ // A login with user-level configuration moves back to where it was and leaves no disabled orphan account or ac_account_homes row.
  const planted=await f.login('.gemini-plantada');
  await writeFile(join(planted,'.gemini','GEMINI.md'),'x');
  const plantedInode=(await lstat(planted)).ino;
  await assert.rejects(add(planted),refused('GEMINI_ACCOUNT_CONFIG_PRESENT'));
  assert.equal((await lstat(planted)).ino,plantedInode);
- assert.deepEqual((await f.ledger.pool.query('SELECT enabled FROM ac_accounts')).rows,[{enabled:false}]);
+ assert.equal((await f.ledger.pool.query('SELECT 1 FROM ac_accounts')).rowCount,0);
+ assert.equal((await f.ledger.pool.query('SELECT 1 FROM ac_account_homes')).rowCount,0);
  await rm(planted,{recursive:true,force:true});
+ // An adopted login whose settings.json only lists the adopted login folder itself in trustedWorkspaces is cleaned and succeeds.
+ const selfTrusted=await f.login('.gemini-self-trusted');
+ await writeFile(join(selfTrusted,'.gemini','antigravity-cli','settings.json'),JSON.stringify({trustedWorkspaces:[selfTrusted]}),{mode:0o600});
+ const selfTrustedAdded=await addProviderAccount(f.config({accountCaps:{'Gemini SelfTrusted':{models:[GEMINI_MODEL],maxEffort:'high'}}}),f.ledger,{provider:'gemini',label:'Gemini SelfTrusted'},{adoptHome:selfTrusted});
+ assert.equal(selfTrustedAdded.state,'active');
+ assert.deepEqual(JSON.parse(await readFile(join(f.homes,selfTrustedAdded.accountId,'.gemini','antigravity-cli','settings.json'),'utf8')),{});
+ // Any other trustedWorkspace entry is NOT stripped and still refuses without leaving orphan rows.
+ const otherTrusted=await f.login('.gemini-other-trusted');
+ await writeFile(join(otherTrusted,'.gemini','antigravity-cli','settings.json'),JSON.stringify({trustedWorkspaces:[otherTrusted,'/etc']}),{mode:0o600});
+ const otherInode=(await lstat(otherTrusted)).ino;
+ await assert.rejects(add(otherTrusted),refused('GEMINI_ACCOUNT_CONFIG_PRESENT'));
+ assert.equal((await lstat(otherTrusted)).ino,otherInode);
+ assert.equal((await f.ledger.pool.query('SELECT 1 FROM ac_accounts')).rowCount,1);
+ assert.equal((await f.ledger.pool.query('SELECT 1 FROM ac_account_homes')).rowCount,1);
+ await rm(otherTrusted,{recursive:true,force:true});
  const before=await lstat(good);
  const added=await add(good,{accountCaps:{Gemini:{models:[GEMINI_MODEL],maxEffort:'high'}}});
  assert.equal(added.state,'active');
@@ -435,6 +451,56 @@ test('account-add gemini logs in through agy in a terminal with auto-update off,
  const before=await f.accounts();
  await assert.rejects(addProviderAccount(f.config({accountCaps:{'Gemini Plus':{models:['gemini-4-hydrogen'],maxEffort:'medium'}}}),f.ledger,{provider:'gemini',label:'Gemini Plus'},{interactive:true}),refused('COMBO_ACCOUNT_CAP_EXCEEDED'));
  assert.equal(await f.accounts(),before);
+
+ // agy 1.5.22 writes its own staging login folder into trustedWorkspaces on open: strip ONLY that entry so login succeeds.
+ await writeFile(join(f.bin,'agy'),['#!/bin/sh',
+  `mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.config/antigravity"`,
+  `printf 'tok' > "$HOME/${GEMINI_TOKEN_FILE}"`,
+  `chmod 600 "$HOME/${GEMINI_TOKEN_FILE}"`,
+  `printf '{"trustedWorkspaces":["%s"]}\\n' "$HOME" > "$HOME/.gemini/antigravity-cli/settings.json"`,
+  `chmod 600 "$HOME/.gemini/antigravity-cli/settings.json"`].join('\n')+'\n',{mode:0o700});
+ const selfCleaned=await addProviderAccount(f.config(),f.ledger,{provider:'gemini',label:'Gemini Self'},{interactive:true});
+ assert.equal(selfCleaned.state,'active');
+ assert.deepEqual(JSON.parse(await readFile(join(f.homes,selfCleaned.accountId,'.gemini','antigravity-cli','settings.json'),'utf8')),{});
+
+ // External trustedWorkspaces alongside the login folder MUST still refuse and leave 0 orphan accounts, 0 ac_account_homes rows, and 0 .login-* dirs.
+ const countBefore=await f.accounts();
+ const homesBefore=(await f.ledger.pool.query('SELECT count(*)::int n FROM ac_account_homes')).rows[0].n;
+ await writeFile(join(f.bin,'agy'),['#!/bin/sh',
+  `mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.config/antigravity"`,
+  `printf 'tok' > "$HOME/${GEMINI_TOKEN_FILE}"`,
+  `chmod 600 "$HOME/${GEMINI_TOKEN_FILE}"`,
+  `printf '{"trustedWorkspaces":["%s","/etc"]}\\n' "$HOME" > "$HOME/.gemini/antigravity-cli/settings.json"`,
+  `chmod 600 "$HOME/.gemini/antigravity-cli/settings.json"`].join('\n')+'\n',{mode:0o700});
+ await assert.rejects(addProviderAccount(f.config(),f.ledger,{provider:'gemini',label:'Gemini Bad'},{interactive:true}),refused('GEMINI_ACCOUNT_CONFIG_PRESENT'));
+ assert.equal(await f.accounts(),countBefore);
+ assert.equal((await f.ledger.pool.query('SELECT count(*)::int n FROM ac_account_homes')).rows[0].n,homesBefore);
+ assert.deepEqual((await readdir(f.homes)).filter(name=>name.startsWith('.login-')),[]);
+
+ // Relative trustedWorkspaces entries (like ".") are NEVER stripped and still refuse.
+ await writeFile(join(f.bin,'agy'),['#!/bin/sh',
+  `mkdir -p "$HOME/.gemini/antigravity-cli" "$HOME/.config/antigravity"`,
+  `printf 'tok' > "$HOME/${GEMINI_TOKEN_FILE}"`,
+  `chmod 600 "$HOME/${GEMINI_TOKEN_FILE}"`,
+  `printf '{"trustedWorkspaces":["."]}\n' > "$HOME/.gemini/antigravity-cli/settings.json"`,
+  `chmod 600 "$HOME/.gemini/antigravity-cli/settings.json"`].join('\n')+'\n',{mode:0o700});
+ await assert.rejects(addProviderAccount(f.config(),f.ledger,{provider:'gemini',label:'Gemini Rel'},{interactive:true}),refused('GEMINI_ACCOUNT_CONFIG_PRESENT'));
+ assert.equal(await f.accounts(),countBefore);
+
+ // A symlinked .gemini/antigravity-cli directory is NEVER followed/mutated and still refuses with GEMINI_ACCOUNT_CONFIG_PRESENT.
+ const outsideCfg=join(f.area,'outside-agy-cfg');
+ await mkdir(outsideCfg,{recursive:true,mode:0o700});
+ const outsideSettings=join(outsideCfg,'settings.json');
+ const originalOutside=JSON.stringify({trustedWorkspaces:['/outside-untouched']});
+ await writeFile(outsideSettings,originalOutside,{mode:0o600});
+ await writeFile(join(f.bin,'agy'),['#!/bin/sh',
+  `mkdir -p "$HOME/.gemini" "$HOME/.config/antigravity"`,
+  `ln -s "${outsideCfg}" "$HOME/.gemini/antigravity-cli"`,
+  `printf 'tok' > "${outsideCfg}/antigravity-oauth-token"`,
+  `chmod 600 "${outsideCfg}/antigravity-oauth-token"`].join('\n')+'\n',{mode:0o700});
+ await assert.rejects(addProviderAccount(f.config(),f.ledger,{provider:'gemini',label:'Gemini Sym'},{interactive:true}),refused('GEMINI_ACCOUNT_CONFIG_PRESENT'));
+ assert.equal(await readFile(outsideSettings,'utf8'),originalOutside,'symlinked directory settings.json must never be mutated');
+ assert.equal(await f.accounts(),countBefore);
 });
 
 test('combo: a Gemini reserve and slot on @geminiplus run Hydrogen on that account; Neon there is skipped by the cap',{skip},async t=>{

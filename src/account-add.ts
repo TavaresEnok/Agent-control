@@ -1,12 +1,12 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm} from 'node:fs/promises';
-import {basename, dirname, join, resolve} from 'node:path';
+import {chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile} from 'node:fs/promises';
+import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
 import {Capacity} from './capacity.ts';
 import {assertAccountCap,GEMINI_MODEL,geminiModelFor} from './account-roles.ts';
-import {GEMINI_BIN,GEMINI_CLI_ENV,GEMINI_TOKEN_FILE,pinGeminiAccount} from './gemini-cli.ts';
+import {GEMINI_BIN,GEMINI_CLI_ENV,GEMINI_TOKEN_FILE,geminiConfigState,geminiSourceBinary,pinGeminiAccount} from './gemini-cli.ts';
 import {Refusal} from './contracts.ts';
 import {syncInstallationActivation, type Installation} from './installation.ts';
 import type {Ledger} from './ledger.ts';
@@ -208,6 +208,47 @@ async function sweepStaleStaging(root:string,now=Date.now()){
  }
 }
 
+/** agy >= 1.5.22 writes its own login cwd into `trustedWorkspaces` in `.gemini/antigravity-cli/settings.json` on startup.
+ * Strip ONLY entries pointing to the login folder itself before pinning; every other trusted workspace or risky key stays
+ * untouched so `pinGeminiAccount` still refuses with GEMINI_ACCOUNT_CONFIG_PRESENT. */
+export async function stripLoginFolderTrustedWorkspaces(home:string,loginDirs:readonly string[]){
+ // Verify every parent directory component is a real non-symlink directory before touching settings.json.
+ for(const dir of [home,join(home,'.gemini'),join(home,'.gemini','antigravity-cli')]){
+  const dirInfo=await lstat(dir).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
+  if(!dirInfo||dirInfo.isSymbolicLink()||!dirInfo.isDirectory())return;
+ }
+ const settingsPath=join(home,'.gemini','antigravity-cli','settings.json');
+ const info=await lstat(settingsPath).catch((error:NodeJS.ErrnoException)=>{if(error?.code==='ENOENT'||error?.code==='ENOTDIR')return undefined;throw error;});
+ if(!info||info.isSymbolicLink()||!info.isFile())return;
+ const raw=await readFile(settingsPath,'utf8');
+ let parsed:unknown;
+ try{parsed=JSON.parse(raw);}catch{return /* invalid JSON stays for pinGeminiAccount to refuse */;}
+ if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return;
+ const record=parsed as Record<string,unknown>;
+ if(!Array.isArray(record.trustedWorkspaces))return;
+ const normalize=(value:string)=>{const resolved=resolve(value);return resolved.length>1?resolved.replace(/\/+$/,''):resolved;};
+ const allowed=new Set<string>();
+ for(const dir of [...loginDirs,home]){
+  if(!dir)continue;
+  allowed.add(normalize(dir));
+  const real=await realpath(dir).catch(()=>undefined /* folder may not exist or already moved */);
+  if(real)allowed.add(normalize(real));
+ }
+ const kept=record.trustedWorkspaces.filter(entry=>typeof entry!=='string'||!isAbsolute(entry)||!allowed.has(normalize(entry)));
+ if(kept.length===record.trustedWorkspaces.length)return;
+ if(kept.length===0)delete record.trustedWorkspaces;
+ else record.trustedWorkspaces=kept;
+ const tmp=`${settingsPath}.${randomUUID()}.tmp`;
+ try{
+  await writeFile(tmp,`${JSON.stringify(record,null,2)}\n`,{mode:0o600,flag:'wx'});
+  await chmod(tmp,0o600);
+  await rename(tmp,settingsPath);
+ }catch(error){
+  await rm(tmp,{force:true}).catch(()=>{/* best-effort temp cleanup on write failure */});
+  throw error;
+ }
+}
+
 /** An account registered by an add that did not finish (or whose login ended in error) stays, but disabled. */
 async function disableAccount(ledger:Ledger,accountId:string){
  await ledger.pool.query('UPDATE ac_accounts SET enabled=false,revision=revision+1 WHERE id=$1 AND enabled',[accountId]);
@@ -253,6 +294,9 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
    if(dirname(source)!==resolve(root))throw new Refusal('ACCOUNT_ADOPT_OUTSIDE_HOMES',400);
    adoptName=basename(source);
    await homes.checkAdoptable(adoptName,GEMINI_TOKEN_FILE);
+   await geminiSourceBinary();
+   await stripLoginFolderTrustedWorkspaces(source,[source]);
+   if((await geminiConfigState(source)).present.length)throw new Refusal('GEMINI_ACCOUNT_CONFIG_PRESENT');
   }
   // The Claude login runs before any ledger write: a login that saves nothing leaves no account behind.
   if(provider==='claude'){
@@ -261,9 +305,12 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
    await runClaudeLogin(staging,options);
   }
   if(provider==='gemini'&&adoptName===undefined){
+   await geminiSourceBinary();
    staging=await mkdtemp(join(root,'.login-'));
    await chmod(staging,0o700);
    await runGeminiLogin(staging,options);
+   await stripLoginFolderTrustedWorkspaces(staging,[staging]);
+   if((await geminiConfigState(staging)).present.length)throw new Refusal('GEMINI_ACCOUNT_CONFIG_PRESENT');
   }
   await syncInstallationActivation(ledger,config.activation);
   const owner=config.project.owner,projectId=config.project.id;
@@ -281,12 +328,16 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   await capacity.observeQuota(owner,accountId,{status:'available',source:'personal://account-add',ttlSeconds:3600});
   const login:ProviderLogin={accountId,provider,label,state:'pending'};
   if(adoptName!==undefined){
+   const adoptSource=join(resolve(root),adoptName);
    await homes.adopt(owner,projectId,accountId,adoptName,GEMINI_TOKEN_FILE);
    const home=resolve(root,accountId);
-   // The pin (agy binary and account configuration) is what every later run is checked against. If it cannot be recorded,
-   // the login goes back to the folder the owner named and the account stays disabled.
-   try{await assertGeminiLoginSaved(home);await pinGeminiAccount(config.dataDirectory,accountId,home);}
-   catch(error){await homes.unadopt(home,join(resolve(root),adoptName));throw error;}
+   // The pin (agy binary and account configuration) is what every later run is checked against. If it cannot be recorded
+   // after adoption, the login goes back to the folder the owner named and the account stays disabled.
+   try{
+    await stripLoginFolderTrustedWorkspaces(home,[adoptSource,home]);
+    await assertGeminiLoginSaved(home);
+    await pinGeminiAccount(config.dataDirectory,accountId,home);
+   }catch(error){await homes.unadopt(home,adoptSource);throw error;}
    finished=true;
    rememberTerminal(login,'active');
    return sessions.get(accountId)!;
