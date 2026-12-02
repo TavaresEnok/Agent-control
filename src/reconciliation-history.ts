@@ -56,12 +56,16 @@ export class ReconciliationHistory{
    // Rows changed while effects were running stay dirty. Eligible uncertain rows
    // stay dirty too. Every sixteenth sweep audits all membership, covering
    // eligibility changes caused solely by related tables.
-   await c.query(`INSERT INTO ac_reconciliation_visits(context_id,lane,seq,revision,active)
-    SELECT e.context_id,$5,e.seq,p.revision,(e.row_id=ANY($3::uuid[]) OR e.revision<>p.revision)
-    FROM ac_reconciliation_entries e JOIN jsonb_to_recordset($2::jsonb) AS p(row_id uuid,revision bigint) ON e.row_id=p.row_id
-    WHERE e.context_id=$1 AND e.source=$4
-    ON CONFLICT(context_id,lane,seq) DO UPDATE SET revision=excluded.revision,active=excluded.active`,
-    [authority.contextId,JSON.stringify(page.entries),page.retain,page.source,page.lane]);
+   if(page.entries.length){
+    await c.query(`INSERT INTO ac_reconciliation_visits(context_id,lane,seq,revision,active)
+     SELECT e.context_id,$5,e.seq,p.revision,(e.row_id=ANY($3::uuid[]) OR e.revision<>p.revision)
+     FROM ac_reconciliation_entries e JOIN jsonb_to_recordset($2::jsonb) AS p(row_id uuid,revision bigint) ON e.row_id=p.row_id
+     WHERE e.context_id=$1 AND e.source=$4
+     ON CONFLICT(context_id,lane,seq) DO UPDATE SET revision=excluded.revision,active=excluded.active
+     WHERE ac_reconciliation_visits.revision IS DISTINCT FROM excluded.revision
+        OR ac_reconciliation_visits.active IS DISTINCT FROM excluded.active`,
+     [authority.contextId,JSON.stringify(page.entries),page.retain,page.source,page.lane]);
+   }
   });
  }
 }

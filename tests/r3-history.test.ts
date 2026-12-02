@@ -124,6 +124,11 @@ test('normal page uses indexed active/fresh sets across 20000 inactive membershi
   assert.equal(scans.some(node=>node['Node Type']==='Seq Scan'),false,JSON.stringify(plan));
   assert.ok((plan['Shared Hit Blocks']??0)+(plan['Shared Read Blocks']??0)<300,JSON.stringify(plan));
   const page=await new ReconciliationHistory(db).page(a,'index','ac_intents');assert.equal(page.ids.length,1);assert.equal(page.cursor,ceiling);
+  // Re-acknowledging an unchanged retained row must not rewrite the ac_reconciliation_visits tuple (ctid unchanged).
+  const beforeCtid=(await db.pool.query("SELECT ctid::text FROM ac_reconciliation_visits WHERE context_id=$1 AND lane='index' AND seq=$2",[context,ceiling])).rows[0].ctid;
+  await new ReconciliationHistory(db).run(a,'index','ac_intents',async(ids,retain)=>{retain(ids);});
+  const afterCtid=(await db.pool.query("SELECT ctid::text FROM ac_reconciliation_visits WHERE context_id=$1 AND lane='index' AND seq=$2",[context,ceiling])).rows[0].ctid;
+  assert.equal(afterCtid,beforeCtid,'unchanged ac_reconciliation_visits row must not be rewritten on re-acknowledge');
   console.log(JSON.stringify({proof:'r3-history-indexed-inactive',inactiveMemberships:19999,returned:page.ids.length,sharedBlocks:(plan['Shared Hit Blocks']??0)+(plan['Shared Read Blocks']??0)}));
  }finally{await db.pool.end();}
 });
