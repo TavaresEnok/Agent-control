@@ -227,6 +227,87 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
     await runStage(planC.intent, 'review');
     await assert.rejects(() => runStage(planC.intent, 'integrate'), (e: unknown) => e instanceof Refusal && e.code === 'INTEGRATION_REBASE_CONFLICT');
     assert.equal(git(repo, 'rev-parse', 'refs/heads/lab'), tipAfterB);
+
+    // Plan D: simulate a crash/restart (new manager epoch) right in the middle of a rebase after QA completed and before review ran.
+    const planD = await makeIntent('d.txt', 'd-from-D\n');
+    await runStage(planD.intent, 'qa');
+    await runStage(planD.intent, 'review');
+    const integrateSessionD = randomUUID();
+    const realRebase = gitArtifacts.rebase.bind(gitArtifacts);
+    let failOnReview = true;
+    const origStart = engineering.start.bind(engineering);
+    const wrappedStart = ((intent: Intent, auth: typeof authority, nodeId: string, spec: {cwd: string; userPrompt: string; sessionId: string}, ...rest: unknown[]) => {
+      if (failOnReview && intent.id === planD.intent.id && nodeId === 'review' && rest[4]) {
+        failOnReview = false;
+        // Register the review stage as unstarted on epoch 1 and simulate process crash before review runs.
+        const result = (async () => {
+          await db.pool.query(`INSERT INTO ac_stage_operations(id,intent_id,node_id,session_id,attempt_id,manager_epoch,state)
+            VALUES($1,$2,'review',$3,$4,$5,'registered') ON CONFLICT(intent_id,node_id,session_id) DO NOTHING`,
+            [randomUUID(), intent.id, spec.sessionId, randomUUID(), auth.epoch]);
+          throw new Refusal('STAGE_CANCELED');
+        })();
+        return {result, open: false, sendMessage: () => false, end() {}, interrupt() {}, hardStop() {}};
+      }
+      return (origStart as (...args: unknown[]) => ReturnType<typeof origStart>)(intent, auth, nodeId, spec, ...rest);
+    }) as typeof engineering.start;
+    engineering.start = wrappedStart;
+    await assert.rejects(() => runStage(planD.intent, 'integrate', integrateSessionD), (e: unknown) => e instanceof Refusal && e.code === 'STAGE_CANCELED');
+    engineering.start = origStart;
+    gitArtifacts.rebase = realRebase;
+
+    // Confirm integrate stage is uncertain on epoch 1 and rebased artifact A1 exists with QA completed and no integration intent yet.
+    const stuckStage = (await db.pool.query("SELECT state, manager_epoch FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planD.intent.id])).rows[0];
+    assert.equal(stuckStage.state, 'uncertain');
+    const rebaseD = (await db.pool.query('SELECT artifact_id, attempt FROM ac_artifact_rebases WHERE intent_id=$1', [planD.intent.id])).rows[0];
+    assert.equal(rebaseD.attempt, 1);
+
+    // Expire epoch 1 lease and acquire new manager epoch (simulates gateway restart / promotion).
+    await db.pool.query("UPDATE ac_managers SET lease_until = clock_timestamp() - interval '1 second' WHERE context_id=$1", [contextId]);
+    const authority2 = await db.acquire(owner, contextId, randomUUID(), 'rebase-manager-2', 60);
+    // 1. reconcileIntegrationResult MUST NOT prematurely close the integrate stage with A0's BASE_MOVED rejection.
+    await engineering.reconcileIntegrationResult(planD.intent, authority2);
+    assert.equal((await db.pool.query("SELECT state FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planD.intent.id])).rows[0].state, 'uncertain');
+    // 2. While a rebase child stage is still physically uncertain, prepareUnstartedNode fails closed.
+    await db.pool.query("UPDATE ac_stage_operations SET state='uncertain' WHERE intent_id=$1 AND node_id='review' AND state='registered'", [planD.intent.id]);
+    assert.equal(await engineering.prepareUnstartedNode(planD.intent, authority2, 'integrate', integrateSessionD), false);
+    // 3. Once the child stage is unstarted ('registered'), prepareUnstartedNode adopts both integrate and child review to epoch 2.
+    await db.pool.query("UPDATE ac_stage_operations SET state='registered' WHERE intent_id=$1 AND node_id='review' AND state='uncertain'", [planD.intent.id]);
+    assert.equal(await engineering.prepareUnstartedNode(planD.intent, authority2, 'integrate', integrateSessionD), true);
+    // 4. Resuming integrate on epoch 2 replays QA, completes review on A1, and integrates cleanly without redoing rebase.
+    const resumedSession = engineering.start(planD.intent, authority2, 'integrate', {cwd: repo, userPrompt: 'integrate', sessionId: integrateSessionD});
+    await resumedSession.result;
+    const tipAfterD = git(repo, 'rev-parse', 'refs/heads/lab');
+    assert.equal(tipAfterD, (await db.pool.query('SELECT commit_id FROM ac_artifacts WHERE id=$1', [rebaseD.artifact_id])).rows[0].commit_id);
+    assert.equal(git(repo, 'show', `${tipAfterD}:d.txt`), 'd-from-D');
+    assert.equal(await engineering.canReplayCompleted(planD.intent, authority2, 'integrate', integrateSessionD), true);
+
+    // Non-rebase reconciliation: an unrelated old uncertain stage row on the same intent must NOT block reconciling a non-rebased integration.
+    const runStage2 = async (intent: Intent, node: 'qa' | 'review' | 'integrate', sessionId = randomUUID()) =>
+      engineering!.start(intent, authority2, node, {cwd: repo, userPrompt: node, sessionId}).result;
+    const planF = await makeIntent('f.txt', 'f-from-F\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planF.intent.id, authority2.epoch]);
+    const fBase = git(repo, 'rev-parse', 'refs/heads/lab');
+    git(repo, 'checkout', '-q', '--detach', fBase);
+    await writeFile(join(repo, 'f.txt'), 'f-on-latest\n');
+    await writeFile(join(repo, `synthetic-${planF.intent.operation_id}.txt`), `Synthetic isolated effect ${planF.intent.operation_id}\n`);
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'f on latest');
+    const fCommit = git(repo, 'rev-parse', 'HEAD');
+    const fTree = git(repo, 'rev-parse', 'HEAD^{tree}');
+    await db.pool.query("UPDATE ac_operations SET receipt=$2 WHERE intent_id=$1", [planF.intent.id, {operationId: planF.intent.operation_id, commit: fCommit, tree: fTree, base: fBase, exitCode: 0}]);
+    await runStage2(planF.intent, 'qa');
+    await runStage2(planF.intent, 'review');
+    const integrateSessionF = randomUUID();
+    const realCas = gitArtifacts.cas.bind(gitArtifacts);
+    gitArtifacts.cas = async (...args: Parameters<typeof realCas>) => { await realCas(...args); throw new Refusal('GIT_HELPER_TIMEOUT'); };
+    await assert.rejects(() => runStage2(planF.intent, 'integrate', integrateSessionF), (e: unknown) => e instanceof Refusal && e.code === 'GIT_HELPER_TIMEOUT');
+    gitArtifacts.cas = realCas;
+    // Plant an unrelated uncertain review stage row on planF to verify it does not block non-rebased integration reconciliation.
+    await db.pool.query(`INSERT INTO ac_stage_operations(id,intent_id,node_id,session_id,attempt_id,manager_epoch,state)
+      VALUES($1,$2,'review',$3,$4,$5,'uncertain')`, [randomUUID(), planF.intent.id, randomUUID(), randomUUID(), authority2.epoch]);
+    await engineering.reconcileIntegrationResult(planF.intent, authority2);
+    assert.equal((await db.pool.query("SELECT state FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planF.intent.id])).rows[0].state, 'completed');
+    assert.equal(await engineering.canReplayCompleted(planF.intent, authority2, 'integrate', integrateSessionF), true);
   } finally {
     engineering?.close();
     await db.close();
