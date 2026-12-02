@@ -63,7 +63,7 @@ export const InstallationObject=z.object({schemaVersion:z.literal(1),mode:z.lite
  storage:StorageConfig.default(StorageConfig.parse({})),
  /** Provider egress for personal workers (src/personal-egress.ts). Absent means off. */
  egress:EgressConfig.optional(),
- /** Accounts behind the combo aliases @reserva, @claude, @codex and @gemini, and per-account model caps (src/account-roles.ts). */
+ /** Accounts behind the combo aliases @reserva, @claude, @codex, @gemini and @geminiplus, and per-account model caps (src/account-roles.ts). */
  accountRoles:AccountRoles.optional(),accountCaps:AccountCaps.optional(),
  /** Examiner, confirmer and reserves per verification module (src/exam-team.ts). Absent uses the built-in team when accountRoles maps @claude, @codex and @reserva. */
  examTeam:ExamTeam.optional(),
