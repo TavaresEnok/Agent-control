@@ -184,10 +184,19 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
       return session.result;
     };
 
-    // Plan A, Plan B (disjoint) and Plan C (conflicts with Plan A) all start from the same base.
+    // Plan A, Plan B (disjoint), Plan C (conflicts with Plan A) and Plan D all start from the same base.
+    // Run QA and review for B, C and D while refs/heads/lab is still at `base` so they exercise post-verification BASE_MOVED rebase.
     const planA = await makeIntent('a.txt', 'a-from-A\n');
     const planB = await makeIntent('b.txt', 'b-from-B\n');
     const planC = await makeIntent('a.txt', 'a-from-C-conflict\n');
+    const planD = await makeIntent('d.txt', 'd-from-D\n');
+
+    await runStage(planB.intent, 'qa');
+    await runStage(planB.intent, 'review');
+    await runStage(planC.intent, 'qa');
+    await runStage(planC.intent, 'review');
+    await runStage(planD.intent, 'qa');
+    await runStage(planD.intent, 'review');
 
     // Plan A passes QA, review, and integrates onto refs/heads/lab.
     await runStage(planA.intent, 'qa');
@@ -196,8 +205,6 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
     assert.equal(git(repo, 'rev-parse', 'refs/heads/lab'), planA.commit);
 
     // Plan B already passed QA & review on the old base; integration hits BASE_MOVED, rebases onto Plan A, re-verifies, and integrates.
-    await runStage(planB.intent, 'qa');
-    await runStage(planB.intent, 'review');
     const integrateSessionB = randomUUID();
     await runStage(planB.intent, 'integrate', integrateSessionB);
 
@@ -223,15 +230,10 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
     assert.equal(await engineering.canReplayCompleted(planB.intent, authority, 'integrate', integrateSessionB), true);
 
     // Plan C conflicts on a.txt -> refuses with INTEGRATION_REBASE_CONFLICT without moving refs/heads/lab.
-    await runStage(planC.intent, 'qa');
-    await runStage(planC.intent, 'review');
     await assert.rejects(() => runStage(planC.intent, 'integrate'), (e: unknown) => e instanceof Refusal && e.code === 'INTEGRATION_REBASE_CONFLICT');
     assert.equal(git(repo, 'rev-parse', 'refs/heads/lab'), tipAfterB);
 
     // Plan D: simulate a crash/restart (new manager epoch) right in the middle of a rebase after QA completed and before review ran.
-    const planD = await makeIntent('d.txt', 'd-from-D\n');
-    await runStage(planD.intent, 'qa');
-    await runStage(planD.intent, 'review');
     const integrateSessionD = randomUUID();
     const realRebase = gitArtifacts.rebase.bind(gitArtifacts);
     let failOnReview = true;
@@ -321,10 +323,25 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
 
     // Canceled intent interrupted mid-rebase (A1 registered in ac_artifact_rebases, no integration intent for A1 yet):
     // reconcileIntegrationResult settles integrate as completed so plan cancellation confirms instead of wedging.
+    // Start Plan G on current tip so QA/review run without pre-rebase, then advance tip before integrate to force integration-time rebase.
+    const tipBeforeG = git(repo, 'rev-parse', 'refs/heads/lab');
     const planG = await makeIntent('g.txt', 'g-from-G\n');
     await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planG.intent.id, authority2.epoch]);
+    git(repo, 'checkout', '-q', '--detach', tipBeforeG);
+    await writeFile(join(repo, 'g.txt'), 'g-from-G\n');
+    await writeFile(join(repo, `synthetic-${planG.intent.operation_id}.txt`), `Synthetic isolated effect ${planG.intent.operation_id}\n`);
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'g on tipBeforeG');
+    await db.pool.query('UPDATE ac_operations SET receipt=$2 WHERE intent_id=$1',
+      [planG.intent.id, {operationId: planG.intent.operation_id, commit: git(repo, 'rev-parse', 'HEAD'), tree: git(repo, 'rev-parse', 'HEAD^{tree}'), base: tipBeforeG, exitCode: 0, synthetic: true}]);
     await runStage2(planG.intent, 'qa');
     await runStage2(planG.intent, 'review');
+    // Advance refs/heads/lab before Plan G integrates so Plan G hits BASE_MOVED at integrate.
+    git(repo, 'checkout', '-q', 'lab');
+    await writeFile(join(repo, 'adv.txt'), 'advance-before-g\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'advance before G');
+    git(repo, 'checkout', '-q', '--detach', base);
     const integrateSessionG = randomUUID();
     let abortOnG = true;
     engineering.start = ((intent: Intent, auth: typeof authority2, nodeId: string, spec: {cwd: string; userPrompt: string; sessionId: string}, ...rest: unknown[]) => {
@@ -342,6 +359,102 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
     const settledG = (await db.pool.query("SELECT state, receipt FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planG.intent.id])).rows[0];
     assert.equal(settledG.state, 'completed');
     assert.equal(settledG.receipt.rebaseFailureCode, 'STAGE_CANCELED');
+
+    // === Pre-verification rebase tests (Item 1) ===
+    // 1. Disjoint plan on stale base rebases BEFORE first QA and review -> only 1 QA + 1 review, 0 BASE_MOVED rejections.
+    const tipBeforePre = git(repo, 'rev-parse', 'refs/heads/lab');
+    const planPre = await makeIntent('pre.txt', 'pre-from-stale-base\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planPre.intent.id, authority2.epoch]);
+    await runStage2(planPre.intent, 'qa');
+    await runStage2(planPre.intent, 'review');
+    await runStage2(planPre.intent, 'integrate');
+    const tipAfterPre = git(repo, 'rev-parse', 'refs/heads/lab');
+    assert.equal(git(repo, 'rev-parse', `${tipAfterPre}^`), tipBeforePre);
+    assert.equal(git(repo, 'show', `${tipAfterPre}:pre.txt`), 'pre-from-stale-base');
+    const preEv = (await db.pool.query(`SELECT e.kind, e.status FROM ac_verification_evidence e JOIN ac_artifacts a ON a.id=e.artifact_id WHERE a.intent_id=$1 ORDER BY e.kind`, [planPre.intent.id])).rows;
+    assert.deepEqual(preEv, [{kind: 'qa', status: 'passed'}, {kind: 'review', status: 'passed'}], 'pre-rebase must run QA and review only once');
+    const preRejected = (await db.pool.query(`SELECT 1 FROM ac_integration_intents t JOIN ac_artifacts a ON a.id=t.artifact_id WHERE a.intent_id=$1 AND t.state='rejected'`, [planPre.intent.id])).rowCount;
+    assert.equal(preRejected, 0, 'pre-rebased artifact integrates on first CAS without BASE_MOVED');
+    const preAudit = (await db.pool.query(`SELECT detail FROM ac_audit WHERE kind='integration.rebased' AND detail->>'intentId'=$1`, [planPre.intent.id])).rows[0];
+    assert.equal(preAudit?.detail?.preVerification, true);
+
+    // 2. Review-before-QA order (Schema v4 native): pre-rebase happens before review, QA reuses the same A1, integrate lands directly.
+    const planRevFirst = await makeIntent('revfirst.txt', 'review-first\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planRevFirst.intent.id, authority2.epoch]);
+    await runStage2(planRevFirst.intent, 'review');
+    await runStage2(planRevFirst.intent, 'qa');
+    await runStage2(planRevFirst.intent, 'integrate');
+    const revFirstEv = (await db.pool.query(`SELECT e.kind, e.status, e.artifact_id FROM ac_verification_evidence e JOIN ac_artifacts a ON a.id=e.artifact_id WHERE a.intent_id=$1 ORDER BY e.kind`, [planRevFirst.intent.id])).rows;
+    assert.equal(revFirstEv.length, 2);
+    assert.equal(revFirstEv[0].artifact_id, revFirstEv[1].artifact_id, 'review and qa must verify the same pre-rebased artifact');
+    assert.equal((await db.pool.query('SELECT count(*)::int n FROM ac_artifact_rebases WHERE intent_id=$1', [planRevFirst.intent.id])).rows[0].n, 1);
+
+    // 3. Conflicting plan on stale base fails BEFORE QA/review -> 0 QA/review grants created.
+    const planPreConflict = await makeIntent('a.txt', 'conflicting-pre\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planPreConflict.intent.id, authority2.epoch]);
+    await assert.rejects(() => runStage2(planPreConflict.intent, 'qa'), (e: unknown) => e instanceof Refusal && e.code === 'INTEGRATION_REBASE_CONFLICT');
+    assert.equal((await db.pool.query("SELECT count(*)::int n FROM ac_capacity_grants WHERE intent_id=$1 AND role IN ('qa','reviewer')", [planPreConflict.intent.id])).rows[0].n, 0);
+
+    // 4. Already-landed identical change on stale base fails BEFORE QA/review with INTEGRATION_REBASE_EMPTY -> 0 QA/review grants.
+    const planPreEmpty = await makeIntent('a.txt', 'a-from-A\n');
+    // Remove the unique synthetic file from planPreEmpty so the diff against tip is truly empty.
+    git(repo, 'checkout', '-q', '--detach', base);
+    await writeFile(join(repo, 'a.txt'), 'a-from-A\n');
+    git(repo, 'add', 'a.txt');
+    git(repo, 'commit', '-qm', 'empty-pre');
+    const emptyCommit = git(repo, 'rev-parse', 'HEAD');
+    const emptyTree = git(repo, 'rev-parse', 'HEAD^{tree}');
+    git(repo, 'checkout', '-q', '--detach', base);
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planPreEmpty.intent.id, authority2.epoch]);
+    await db.pool.query('UPDATE ac_operations SET receipt=$2 WHERE intent_id=$1',
+      [planPreEmpty.intent.id, {operationId: planPreEmpty.intent.operation_id, commit: emptyCommit, tree: emptyTree, base, exitCode: 0, synthetic: true}]);
+    await assert.rejects(() => runStage2(planPreEmpty.intent, 'review'), (e: unknown) => e instanceof Refusal && e.code === 'INTEGRATION_REBASE_EMPTY');
+    assert.equal((await db.pool.query("SELECT count(*)::int n FROM ac_capacity_grants WHERE intent_id=$1 AND role IN ('qa','reviewer')", [planPreEmpty.intent.id])).rows[0].n, 0);
+
+    // 5. Pre-rebased plan whose targetRef moves AGAIN before integrate still falls back to integration-time BASE_MOVED rebase (attempt 2).
+    const planPreMoved = await makeIntent('premoved.txt', 'pre-then-moved\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planPreMoved.intent.id, authority2.epoch]);
+    await runStage2(planPreMoved.intent, 'qa');
+    await runStage2(planPreMoved.intent, 'review');
+    // Another commit lands on refs/heads/lab before planPreMoved integrates.
+    git(repo, 'checkout', '-q', 'lab');
+    await writeFile(join(repo, 'interloper.txt'), 'interloper\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'interloper');
+    const tipInterloper = git(repo, 'rev-parse', 'HEAD');
+    git(repo, 'checkout', '-q', '--detach', base);
+    await runStage2(planPreMoved.intent, 'integrate');
+    const tipAfterMoved = git(repo, 'rev-parse', 'refs/heads/lab');
+    assert.equal(git(repo, 'rev-parse', `${tipAfterMoved}^`), tipInterloper);
+    assert.equal(git(repo, 'show', `${tipAfterMoved}:premoved.txt`), 'pre-then-moved');
+    assert.equal((await db.pool.query('SELECT count(*)::int n FROM ac_artifact_rebases WHERE intent_id=$1', [planPreMoved.intent.id])).rows[0].n, 2);
+
+    // 6. Concurrent pre-verification registerRebased calls (e.g., requiredReviews > 1 race with a moving ref) return the same single artifact with 1 audit row and no 23505 error.
+    const planRace = await makeIntent('race.txt', 'race-content\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planRace.intent.id, authority2.epoch]);
+    const raceBaseArtifact = await quality.register(owner, {
+      id: randomUUID(), contextId, intentId: planRace.intent.id,
+      implementationGrantId: (await db.pool.query('SELECT grant_id FROM ac_operations WHERE intent_id=$1', [planRace.intent.id])).rows[0].grant_id,
+      implementationSessionId: (await db.pool.query('SELECT native_session_id FROM ac_operations WHERE intent_id=$1', [planRace.intent.id])).rows[0].native_session_id,
+      policyRevision: 1, commit: planRace.commit, tree: git(repo, 'rev-parse', `${planRace.commit}^{tree}`), base, risk: 'high',
+    }, authority2);
+    const r1 = await gitArtifacts.rebase(planRace.commit, base, 'refs/heads/lab', ['race.txt', `synthetic-${planRace.intent.operation_id}.txt`]);
+    assert.equal(r1.status, 'rebased');
+    // Advance lab again and produce a second distinct rebased commit for the same sourceArtifactId + attempt=1.
+    git(repo, 'checkout', '-q', 'lab');
+    await writeFile(join(repo, 'race-interloper.txt'), 'interloper2\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'interloper2');
+    git(repo, 'checkout', '-q', '--detach', base);
+    const r2 = await gitArtifacts.rebase(planRace.commit, base, 'refs/heads/lab', ['race.txt', `synthetic-${planRace.intent.operation_id}.txt`]);
+    assert.equal(r2.status, 'rebased');
+    assert.notEqual(r1.commit, r2.commit);
+    const [reg1, reg2] = await Promise.all([
+      quality.registerRebased(owner, {id: randomUUID(), sourceArtifactId: raceBaseArtifact.id, targetRef: 'refs/heads/lab', attempt: 1, commit: r1.commit, tree: r1.tree, base: r1.base}, authority2),
+      quality.registerRebased(owner, {id: randomUUID(), sourceArtifactId: raceBaseArtifact.id, targetRef: 'refs/heads/lab', attempt: 1, commit: r2.commit, tree: r2.tree, base: r2.base}, authority2),
+    ]);
+    assert.equal(reg1.id, reg2.id, 'concurrent pre-verification registerRebased calls must resolve to the same single artifact');
+    assert.equal((await db.pool.query("SELECT count(*)::int n FROM ac_audit WHERE context_id=$1 AND kind='integration.rebased' AND detail->>'intentId'=$2", [contextId, planRace.intent.id])).rows[0].n, 1, 'must record exactly one integration.rebased audit entry');
   } finally {
     engineering?.close();
     await db.close();

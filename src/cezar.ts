@@ -1302,7 +1302,9 @@ export class CezarRuntime {
             if(binding){
               if(!runtime.engineering||binding.phase==='implement'||await realpath(cwd)!==cwd)throw new Refusal('ENGINEERING_NODE_NOT_ADMITTED');
               if(binding.phase==='select'){
-                const row=(await runtime.ledger.pool.query('SELECT id FROM ac_artifacts WHERE intent_id=$1',[intent.id])).rows;
+                const rebased=(await runtime.ledger.pool.query(`SELECT a.id FROM ac_artifact_rebases r JOIN ac_artifacts a ON a.id=r.artifact_id
+                  WHERE r.intent_id=$1 AND r.target_ref=$2 ORDER BY r.attempt DESC LIMIT 1`,[intent.id,unit.targetRef])).rows;
+                const row=rebased.length?rebased:(await runtime.ledger.pool.query('SELECT id FROM ac_artifacts WHERE intent_id=$1',[intent.id])).rows;
                 const principal=(await runtime.ledger.pool.query('SELECT principal_id FROM ac_intents WHERE id=$1',[intent.id])).rows[0]?.principal_id;
                 if(row.length!==1||!principal)throw new Refusal('MANAGED_SELECTION_MISMATCH');
                 await runtime.engineering.selectManagedTask(principal,intent,authority,row[0].id);

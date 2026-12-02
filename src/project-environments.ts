@@ -171,7 +171,7 @@ export async function requireProjectEnvironmentLaunch(c:pg.PoolClient,input:{int
  await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,80))',[owner.parent_id]);
  const pinned=(await c.query('SELECT * FROM ac_project_environment_sources WHERE parent_intent_id=$1',[owner.parent_id])).rows[0];
  if(pinned){if(pinned.project_id!==owner.project_id||pinned.revision!==row.revision)throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);
-  if(pinned.source_commit!==input.base&&!await authorizedCompositionBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit)&&!(input.integration&&await authorizedRebasedBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit)))throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);}
+  if(pinned.source_commit!==input.base&&!await authorizedCompositionBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit)&&!await authorizedRebasedBase(c,owner.parent_id,input.intentId,input.base,pinned.source_commit,Boolean(input.integration)))throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);}
  else{
   if(await branchCommit(row.filesystem.repo,config.sourceBranch)!==input.base)throw new Refusal('PROJECT_ENVIRONMENT_SOURCE_BASE_MISMATCH',403);
   await c.query('INSERT INTO ac_project_environment_sources VALUES($1,$2,$3,$4)',[owner.parent_id,owner.project_id,row.revision,input.base]);
@@ -218,16 +218,30 @@ async function authorizedCompositionBase(c:pg.PoolClient,parentId:string,intentI
  return cursor===original;
 }
 
-/** An integration rebase derived from an authenticated BASE_MOVED rejection of an artifact rooted in the pinned base. */
-async function authorizedRebasedBase(c:pg.PoolClient,parentId:string,intentId:string,base:string,original:string){
+/** An authenticated rebase (at integration or pre-verification) or a managed correction derived from a pre-rebased prior attempt, rooted in the pinned base. */
+async function authorizedRebasedBase(c:pg.PoolClient,parentId:string,intentId:string,base:string,original:string,integration:boolean){
+ const intentIds:string[]=[];
+ let currentIntent:string|undefined=intentId;
+ const seenIntents=new Set<string>();
+ for(let depth=0;depth<8&&currentIntent&&!seenIntents.has(currentIntent);depth++){
+  seenIntents.add(currentIntent);
+  if(integration||depth>0)intentIds.push(currentIntent);
+  const decision:{prior_intent_id:string;base_id:string}|undefined=(await c.query<{prior_intent_id:string;base_id:string}>(
+   `SELECT prior_intent_id,base_id FROM ac_managed_correction_decisions WHERE parent_intent_id=$1 AND next_intent_id=$2 LIMIT 1`,
+   [parentId,currentIntent])).rows[0];
+  if(!decision)break;
+  if(depth===0&&!integration&&decision.base_id!==base)return false;
+  currentIntent=decision.prior_intent_id;
+ }
+ if(!intentIds.length)return false;
  const rows=(await c.query<{source_base_id:string;new_base_id:string}>(
-  `SELECT source_base_id,new_base_id FROM ac_artifact_rebases WHERE intent_id=$1`,[intentId])).rows;
+  `SELECT source_base_id,new_base_id FROM ac_artifact_rebases WHERE intent_id=ANY($1::uuid[])`,[intentIds])).rows;
  if(!rows.length)return false;
  let cursor=base;const visited=new Set<string>();
  for(let depth=0;depth<16&&cursor!==original;depth++){
   if(visited.has(cursor))return false;visited.add(cursor);
   const step=rows.find(r=>r.new_base_id===cursor);
-  if(!step)return await authorizedCompositionBase(c,parentId,intentId,cursor,original);
+  if(!step)return await authorizedCompositionBase(c,parentId,currentIntent,cursor,original);
   cursor=step.source_base_id;
  }
  return cursor===original;
