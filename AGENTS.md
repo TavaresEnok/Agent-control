@@ -41,7 +41,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
 ## Cota
 
 - Registre o erro de cota na hora, no progresso do projeto, com a palavra `COTA`.
-- Nunca compre créditos. Se todos os modelos estiverem sem cota, espere e tente de novo a cada 15 minutos, adiantando o que não depende disso.
+- Nunca compre créditos. Se todos os modelos estiverem sem cota, aguarde até a janela de liberação conhecida (`exhausted_until`) — ou tente de novo a cada 15 minutos quando não houver horário conhecido — adiantando o que não depende disso.
 - Prioridade da conta Max: examinador, depois gerente, depois revisor, depois trabalhadores.
 
 ## Disco
@@ -61,7 +61,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
   - imagens sem pin nem uso;
   - contêineres e volumes rotulados do AC;
   - versões antigas das bases de vulnerabilidade;
-  - backups além dos 3 mais recentes.
+  - backups além dos 3 mais recentes e 7 cópias diárias no destino padrão (preservando o primeiro backup do dia).
 - **Imagens:** só saem por ID, depois de conferir os pins (`deploy/modules/*/digest.txt`, `deploy/design-image-digest.txt` e `nativeBootstrap`). Volume sem rótulo do AC nunca é removido.
 - **Imagem candidata:** registre logo depois do build, com `personal:maintenance -- <instalação> --registrar-imagem --projeto <id> --modulo <módulo> --imagem <sha256:id>`.
 - **Projeto encerrado:** retire com `npm run personal:project -- --remover <instalação> <id> --apagar-dados --sim`. O repositório do projeto nunca é apagado.
