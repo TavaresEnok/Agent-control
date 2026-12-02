@@ -19,6 +19,7 @@ import {compileManagerPlan,frontEndChangeRefusal,frontEndPath,frontEndPlanNotes,
 import {formatListedCombo} from '../src/personal-combo-cli.ts';
 import {applyPersonalCombo,assertPanelComboSave,builtinCombos,describeAppliedCombo,GEMINI_MODEL,panelComboView,PersonalCombo,writeOwnerCombo} from '../src/personal-combos.ts';
 import {personalComboRefusal,personalFailureText} from '../src/personal-conversation.ts';
+import {PersonalManagerChat} from '../src/personal-manager-chat.ts';
 import {personalFirstCombo,publishFirstPersonalPolicies} from '../src/personal-policies.ts';
 import {isolatedDatabase} from './fixtures/isolated-database.ts';
 import {frontEndChangeInRepository} from '../src/native-execution-core.ts';
@@ -426,5 +427,55 @@ test('a proposal the product refused to start is closed and not retried',{skip},
   assert.deepEqual((await unstartedProposals(f.db.pool,context)).map(item=>item.revision),[1]);
   await f.db.pool.query("INSERT INTO ac_audit(context_id,kind,detail) VALUES($1,'proposal.refused',$2)",[context,{revision:1,code:'PLAN_DELICATE_TIER_REQUIRED'}]);
   assert.deepEqual(await unstartedProposals(f.db.pool,context),[]);
+ }finally{await f.close();}
+});
+
+test('manager reserve on @claude (Opus 5.5 medium) is published to emergency and takes over when @reserva is exhausted',{skip},async()=>{
+ const f=await fixture('mgrreserve');
+ try{
+  const ajust=await f.add('claude','Claude'),max=await f.add('claude','Enok Max'),codex=await f.add('codex','codex-titular');
+  await writeOwnerCombo(f.dir,{name:'equilibrado',roles:{
+   manager:{provider:'claude',model:'claude-opus-5-5',effort:'medium',count:1,account:'@reserva',reserves:[{provider:'claude',model:'claude-opus-5-5',effort:'medium',account:'@claude'}]},
+   reviewer:{provider:'claude',model:'claude-sonnet-5-5',effort:'medium',count:1,account:'@claude',reserves:[{provider:'codex',model:'gpt-6.2-sol',effort:'medium',account:'@codex'}]},
+   programmer:{standard:[{provider:'claude',model:'claude-sonnet-5-5',effort:'medium',count:1,account:'@claude'}]},
+  }});
+  const caps={'@claude':{models:['claude-sonnet-5-5','claude-opus-5-5'],maxEffort:'high' as const},'@codex':{models:['gpt-6.2-sol'],maxEffort:'medium' as const},'@reserva':{models:['claude-opus-5-5'],maxEffort:'medium' as const}};
+  const applied=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{accountRoles:roles,accountCaps:caps});
+  const where=async(id:string)=>{const row=(await f.db.pool.query('SELECT account_id,model,effort FROM ac_profiles WHERE id=$1',[id])).rows[0];return `${row.account_id===ajust?'Claude':row.account_id===max?'Max':row.account_id===codex?'Codex':'?'} ${row.model} ${row.effort}`;};
+  const snapshot=CapacityPolicy.parse((await f.db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[f.project,applied.revision])).rows[0].snapshot);
+  assert.deepEqual(await Promise.all(snapshot.roles.manager!.regular.map(where)),['Max claude-opus-5-5 medium']);
+  assert.deepEqual(await Promise.all(snapshot.roles.manager!.emergency.map(where)),['Claude claude-opus-5-5 medium']);
+  const context=await f.db.createContext(f.principal,f.project,randomUUID());
+  await f.capacity.assignPolicy(f.principal,context,applied.revision);
+  const authority=await f.db.acquire(f.principal,context,randomUUID(),'mgr-reserve',60);
+  const command:Command={schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:applied.revision,action:'plan.start',payload:{workflow:'baseline-synthetic-v1',messageRef:'encrypted:mgr-reserve'}};
+  const intent=(await f.db.accept(f.principal,command,authority,'api')).id;
+  const first=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'manager'},authority);
+  assert.equal(await where(first.profile_id),'Max claude-opus-5-5 medium');
+  assert.equal(first.emergency,false);
+  await f.capacity.transition(f.principal,first.id,authority,'released',{processId:'m1',state:'not_started'});
+  await f.capacity.observeQuota(f.principal,max,{status:'exhausted',source:'synthetic://mgr',ttlSeconds:3600});
+  const fallback=await f.capacity.reserve(f.principal,{attemptId:randomUUID(),intentId:intent,contextId:context,role:'manager'},authority);
+  assert.equal(await where(fallback.profile_id),'Claude claude-opus-5-5 medium');
+  assert.equal(fallback.emergency,true);
+  await f.capacity.transition(f.principal,fallback.id,authority,'released',{processId:'m2',state:'not_started'});
+
+  // PersonalManagerChat.profiles() orders regular manager profiles ahead of emergency reserves regardless of account UUID order.
+  const regularAccountId='ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const reserveAccountId='00000000-0000-4000-8000-000000000001';
+  await f.capacity.addAccount(f.principal,f.project,{id:regularAccountId,provider:'claude',label:'Max Chat',resourceIdentity:'claude:max-chat',mode:'subscription_cli',eligibility:'documented_supported',eligibilitySource:'synthetic://chat',maxConcurrent:2});
+  await f.capacity.addAccount(f.principal,f.project,{id:reserveAccountId,provider:'claude',label:'Ajust Chat',resourceIdentity:'claude:ajust-chat',mode:'subscription_cli',eligibility:'documented_supported',eligibilitySource:'synthetic://chat',maxConcurrent:2});
+  await f.capacity.observeQuota(f.principal,regularAccountId,{status:'available',source:'synthetic://chat',ttlSeconds:3600});
+  await f.capacity.observeQuota(f.principal,reserveAccountId,{status:'available',source:'synthetic://chat',ttlSeconds:3600});
+  const chatApplied=await applyPersonalCombo(f.db,f.principal,f.project,'equilibrado',f.dir,{
+   accountRoles:{claude:'Ajust Chat',reserva:'Max Chat',codex:'codex-titular'},accountCaps:caps,
+  });
+  assert.ok(chatApplied.revision>applied.revision);
+  const chat=new PersonalManagerChat(f.db,{imageId:'unused',accountRoot:f.dir});
+  const ordered=await (chat as unknown as {profiles:()=>Promise<{accountId:string;model:string}[]>}).profiles();
+  assert.deepEqual(ordered.map(p=>p.accountId),[regularAccountId,reserveAccountId],'regular manager must precede emergency reserve even when reserve UUID sorts first');
+  await f.db.pool.query("UPDATE ac_accounts SET exhausted_until=clock_timestamp()+interval '1 hour' WHERE id=$1",[regularAccountId]);
+  const afterExhaustion=await (chat as unknown as {profiles:()=>Promise<{accountId:string;model:string}[]>}).profiles();
+  assert.deepEqual(afterExhaustion.map(p=>p.accountId),[reserveAccountId]);
  }finally{await f.close();}
 });

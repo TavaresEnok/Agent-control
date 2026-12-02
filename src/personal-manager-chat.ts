@@ -74,7 +74,12 @@ export class PersonalManagerChat{
  private async profiles():Promise<ManagerProfile[]>{
   const rows=(await this.ledger.pool.query(`SELECT a.id account_id,a.provider,p.model,p.effort FROM ac_profiles p JOIN ac_accounts a ON a.id=p.account_id
    WHERE p.role='manager' AND p.enabled AND a.enabled AND a.mode='subscription_cli' AND (a.exhausted_until IS NULL OR a.exhausted_until<=clock_timestamp())
-   ORDER BY a.id`)).rows;
+   ORDER BY CASE WHEN EXISTS(
+    SELECT 1 FROM ac_policy_revisions r
+    JOIN (SELECT project_id,max(revision) AS revision FROM ac_policy_revisions GROUP BY project_id) latest
+      ON latest.project_id=r.project_id AND latest.revision=r.revision
+    WHERE COALESCE(r.snapshot->'roles'->'manager'->'regular','[]'::jsonb) ? p.id::text
+   ) THEN 0 ELSE 1 END, a.id`)).rows;
   return rows.map(row=>({accountId:String(row.account_id),provider:String(row.provider),model:String(row.model),effort:String(row.effort)}));
  }
  private run(profile:ManagerProfile,prompt:string){
