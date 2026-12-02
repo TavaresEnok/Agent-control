@@ -945,14 +945,17 @@ export class CezarRuntime {
   /** A parked record whose graph walk never began re-enters the queue, the way a queued run does at restart. The walk
    * persists its cursor before the first node's admission, so a record without a cursor, with every step pending and
    * no session, ran no node and launched no effect; its first node still passes awaitNodeAdmission (capacity). */
+  /** 'other' when the record is not a parked one without a cursor; 'uncertain' when it has no cursor but a step
+   * that left pending (or a session), so it is not provably unstarted. */
+  private unstartedShape(run:ReturnType<RunStore['getRun']>):'unstarted'|'uncertain'|'other'{
+    if(!run?.workflowDef||run.status!=='waiting'||run.error!==MANAGED_PARKED||run.askParked||run.attentionRequest||run.graphState?.cursor)return 'other';
+    return run.steps.every(step=>step.status==='pending'&&!step.sessionId)?'unstarted':'uncertain';
+  }
   private async requeueUnstartedRecord(intent:Intent,authority:Authority){
-    const unstarted=(run:ReturnType<RunStore['getRun']>)=>Boolean(run?.workflowDef&&run.status==='waiting'&&run.error===MANAGED_PARKED&&
-      !run.askParked&&!run.attentionRequest&&!run.graphState?.cursor&&run.steps.every(step=>step.status==='pending'&&!step.sessionId));
-    const run=this.store.getRun(intent.run_id);
-    if(!run?.workflowDef||run.status!=='waiting'||run.error!==MANAGED_PARKED||run.askParked||run.attentionRequest||run.graphState?.cursor)return false;
-    // Without a cursor but with a step that left pending (or a session), the record is not provably unstarted:
-    // the plan is refused for itself rather than re-run or left waiting forever.
-    if(!unstarted(run))throw new Refusal('MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
+    const shape=this.unstartedShape(this.store.getRun(intent.run_id));
+    if(shape==='other')return false;
+    // Not provably unstarted: the plan is refused for itself rather than re-run or left waiting forever.
+    if(shape==='uncertain')throw new Refusal('MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
     if(this.manager.isActive(intent.run_id))return false;
     const permitted=await this.ledger.tx(async c=>{
       await this.ledger.fence(c,authority);await this.ledger.assertIntentActive(c,authority.contextId,intent.id);
@@ -962,11 +965,27 @@ export class CezarRuntime {
       await this.ledger.authorize(c,row.principal_id,authority.contextId);return true;
     });
     // The store may have moved while the ledger was checked.
-    if(!permitted||!unstarted(this.store.getRun(intent.run_id))||this.manager.isActive(intent.run_id))return false;
+    if(!permitted||this.unstartedShape(this.store.getRun(intent.run_id))!=='unstarted'||this.manager.isActive(intent.run_id))return false;
     this.store.updateRun(intent.run_id,{status:'queued',error:undefined,currentStepId:undefined,startedAt:undefined,finishedAt:undefined,activity:undefined});
     this.store.flush({throwOnError:true});
     // The engine's own queue watchdog re-adopts a queued record it does not hold; run it now instead of in a minute.
     await this.manager.rescueStalledQueue();
+    return true;
+  }
+  /** True when no unit of a launch left a durable trace: operation still registered without grant or session, and
+   * no capacity grant, frozen input, launch, sandbox or native job. */
+  private async launchHasNoEffect(recipe:ManagedRecipe,ids:string[]){
+    for(const id of ids){
+      const unit=recipe.units.find(value=>value.id===id);if(!unit)return false;
+      const row=(await this.ledger.pool.query(`SELECT o.state='registered' AND o.grant_id IS NULL AND o.handle IS NULL AND o.receipt IS NULL AND o.native_session_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM ac_capacity_grants WHERE intent_id=$1)
+        AND NOT EXISTS(SELECT 1 FROM ac_managed_delivery_inputs WHERE intent_id=$1)
+        AND NOT EXISTS(SELECT 1 FROM ac_execution_launches WHERE operation_id=$2)
+        AND NOT EXISTS(SELECT 1 FROM ac_sandbox_jobs WHERE id=$2)
+        AND NOT EXISTS(SELECT 1 FROM ac_native_execution_jobs WHERE id=$2) AS clean
+        FROM ac_operations o WHERE o.id=$2 AND o.intent_id=$1`,[unit.intentId,unit.operationId])).rows[0];
+      if(row?.clean!==true)return false;
+    }
     return true;
   }
   private async adoptUnstartedManagedOperation(intent:Intent,authority:Authority){
@@ -1002,6 +1021,8 @@ export class CezarRuntime {
    * Returns true when every unit is done and the parent may replay the launch. */
   private async recoverLaunchedUnits(recipe:ManagedRecipe,ids:string[],authority:Authority,native:boolean){
     let done=true,refusal:Refusal|undefined;
+    // Unstarted units are queued again only once every sibling was checked: no work is paid inside a refused plan.
+    const unstarted:Intent[]=[];
     for(const id of ids){
       const unit=recipe.units.find(value=>value.id===id)!;
       const child=this.store.getRun(unit.runId);
@@ -1032,12 +1053,13 @@ export class CezarRuntime {
         if(child.graphState?.cursor==='task')await this.resumeManagedRecord(intent,authority,false);
         // A unit that never began its walk (queued when the gateway stopped) is queued again, never left parked.
         else if(!child.graphState?.cursor){
-          try{await this.requeueUnstartedRecord(intent,authority);}
-          catch(error){if(!(error instanceof Refusal))throw error;refusal??=error;}
+          if(this.unstartedShape(child)==='uncertain')refusal??=new Refusal('MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
+          else unstarted.push(intent);
         }
       }
     }
     if(refusal)throw refusal;
+    for(const intent of unstarted)await this.requeueUnstartedRecord(intent,authority);
     return done;
   }
   private async recoverManagedGraph(parent:Intent,authority:Authority){
@@ -1083,8 +1105,15 @@ export class CezarRuntime {
       const raw=ids.length>1?output?.runIds:output?.runId;
       const saved=typeof raw==='string'?(ids.length>1?raw.split(','):[raw]):[];
       const expected=ids.map(id=>recipe.units.find(unit=>unit.id===id)?.runId);
-      // A partially persisted fork or orphan is not repaired; the plan is refused for itself, never left waiting.
-      if(saved.length!==expected.length||saved.some((id,index)=>!id||id!==expected[index]))throw new Refusal('MANAGED_RECOVERY_PARTIAL_LAUNCH');
+      if(saved.length!==expected.length||saved.some((id,index)=>!id||id!==expected[index])){
+        // A partially persisted fork or orphan is not repaired; the plan is refused for itself, never left waiting.
+        if(used.size||saved.length)throw new Refusal('MANAGED_RECOVERY_PARTIAL_LAUNCH');
+        // The walk persists the cursor before the node's admission and the outputs only after creating the units, so
+        // no output and no unit run means the launch never happened (a pause, a closed admission or low disk before a
+        // restart). It is walked again only when the ledger shows no effect of any of its units; else it stays parked.
+        if(!await this.launchHasNoEffect(recipe,ids))return;
+        await this.resumeManagedRecord(parent,authority,true);return;
+      }
       if(!await this.recoverLaunchedUnits(recipe,ids,authority,native))return;
       this.managedReplayLaunches.set(`${run.id}:${cursor}`,authority.epoch);
       if(!await this.resumeManagedRecord(parent,authority,true))this.managedReplayLaunches.delete(`${run.id}:${cursor}`);

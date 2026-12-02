@@ -75,7 +75,7 @@ test('a parked plan or unit that never began its walk is queued again; a launch 
   const plan={schemaVersion:1 as const,contextId:context,objectiveRef:'message:objective',sourceMessageRef:'message:request',constraintRefs:[],tasks:[task]};const proposal=await new ManagerPlans(db).publish(principal,authority,0,plan);
   const parent=await db.accept(principal,{schemaVersion:1,intentId:randomUUID(),deliveryAttemptId:randomUUID(),contextId:context,policyRevision:1,action:'plan.start',payload:{workflow:'managed-synthetic-v1',messageRef:'encrypted:fixture',proposalRevision:proposal.revision,proposalDigest:proposal.digest,native:true}},authority,'api');
   const recipe=await readManagedRecipe(db,parent.id),unit=recipe.units.find(u=>u.kind==='task')!;const intent=(await db.pool.query('SELECT * FROM ac_intents WHERE id=$1',[unit.intentId])).rows[0];
-  const input={parentIntentId:parent.id,unitId:unit.id,kind:unit.kind,base,writePaths:unit.writePaths,acceptanceRefs:unit.acceptanceRefs,sources:unit.sources};await db.pool.query('INSERT INTO ac_managed_delivery_inputs VALUES($1,$2,$3,$4)',[intent.id,base,input,digest(input)]);
+  const input={parentIntentId:parent.id,unitId:unit.id,kind:unit.kind,base,writePaths:unit.writePaths,acceptanceRefs:unit.acceptanceRefs,sources:unit.sources};
   const account=(await db.pool.query('SELECT account_id FROM ac_account_access WHERE project_id=$1',[project])).rows[0].account_id;
   const spool=join(area,'spool'),accounts=join(area,'accounts');await mkdir(spool);await mkdir(accounts);const keys=generateKeyPairSync('ed25519');
   const supervisor=new NativeExecutionSupervisor(db,{id:'fixture-native',workerImage:'sha256:'+'a'.repeat(64),toolsImage:'sha256:'+'a'.repeat(64),hostRoot:spool,accountRoot:accounts,repository:repo,protectedRepositories:[],signingKeyPem:keys.privateKey.export({format:'pem',type:'pkcs8'}).toString(),providerNetworkId:'b'.repeat(64),accountSubjects:[{accountId:account,subjectDigest:'c'.repeat(64)}],workerEnv:[],toolsEnv:[]});
@@ -89,7 +89,7 @@ test('a parked plan or unit that never began its walk is queued again; a launch 
   const requeued:string[]=[];let resumes=0;
   const boundary={ledger:db,projectId:project,store:{getRun:(id:string)=>store.get(id)},nativeImplementation:native,engineering:{},managedPlans:new Map<string,{used:Set<string>}>(),authorities:new Map(),
    resumeManagedRecord:async()=>{resumes++;return true;},requeueUnstartedRecord:async(i:{id:string})=>{requeued.push(i.id);return true;},
-   recoverLaunchedUnits:(CezarRuntime.prototype as unknown as {recoverLaunchedUnits:unknown}).recoverLaunchedUnits};
+   ...Object.fromEntries(['recoverLaunchedUnits','launchHasNoEffect','unstartedShape'].map(name=>[name,(CezarRuntime.prototype as unknown as Record<string,unknown>)[name]]))};
   const recover=(CezarRuntime.prototype as unknown as {recoverManagedGraph:(this:unknown,i:typeof parent,a:typeof authority)=>Promise<void>}).recoverManagedGraph;
   // 1. The plan never began its walk (no cursor, no unit run): it is queued again with every unit still unused.
   await recover.call(boundary,parent,authority);
@@ -100,7 +100,16 @@ test('a parked plan or unit that never began its walk is queued again; a launch 
   run.graphState={cursor,outputs:{}};
   await assert.rejects(recover.call(boundary,parent,authority),/MANAGED_RECOVERY_PARTIAL_LAUNCH/);
   store.delete(unit.runId);
+  run.graphState={cursor,outputs:{[cursor]:{runId:randomUUID()}}};
   await assert.rejects(recover.call(boundary,parent,authority),/MANAGED_RECOVERY_PARTIAL_LAUNCH/,'a launch persisted only in part is refused');
+  // Cursor at the launch, no output and no unit run: the launch never happened (a pause or closed admission before a
+  // restart). Without any durable trace of its units the launch node is walked again (not replayed).
+  run.graphState={cursor,outputs:{}};
+  await recover.call(boundary,parent,authority);assert.equal(resumes,1,'the unlaunched node is resumed');
+  // With a trace of a unit (here its frozen input, which is immutable) it stays parked, neither refused nor walked.
+  await db.pool.query('INSERT INTO ac_managed_delivery_inputs VALUES($1,$2,$3,$4)',[intent.id,base,input,digest(input)]);
+  await recover.call(boundary,parent,authority);assert.equal(resumes,1);
+  resumes=0;
   assert.deepEqual(requeued,[parent.id]);
   // 3. The parent recorded the launch and the unit never began its walk: the unit is adopted and queued again.
   run.graphState={cursor,outputs:{[cursor]:{runId:unit.runId}}};store.set(unit.runId,child);

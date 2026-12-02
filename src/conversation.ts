@@ -5,7 +5,7 @@ import { Authority, Checkpoint, Command, digest, Refusal } from './contracts.ts'
 import { Ledger } from './ledger.ts';
 import { ContextKeys, type EncryptionVariant } from './context-keys.ts';
 import { Template } from './templates.ts';
-import type { CezarRuntime } from './cezar.ts';
+import {MANAGED_PARKED,type CezarRuntime} from './cezar.ts';
 import type { SemanticPlanning } from './semantic-planning.ts';
 import { managerPlanPublishedSchema } from '../upstream/cezar/packages/contract/src/agent-control-plans.ts';
 import {Notifications,NotificationPolicy,nativeImagesRemovedNotice,notificationReason,notificationStatus} from './notifications.ts';
@@ -38,8 +38,6 @@ export function stableId(value: string) {
   const h = createHash('sha256').update(value).digest('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
-/** The error of a managed run parked for authoritative reconciliation (MANAGED_PARKED in cezar.ts; only its type is imported here). */
-const MANAGED_PARKED='Managed execution awaiting authoritative reconciliation';
 const UserRequest = z.object({ text: z.string().min(1).max(100000), localId: z.string().min(1).max(200), meta: z.unknown().optional() });
 
 const AUTOMATED_WORK_ORDER=/^(?:replan-|verify-fix-|module-|rodada-)/;

@@ -7,7 +7,7 @@ import {CezarRuntime} from '../src/cezar.ts';
 // implementation are in-memory shells: what is checked is which units are prepared or resumed, and when the plan
 // is refused for itself.
 const PARKED='Managed execution awaiting authoritative reconciliation';
-type Child={status:string;error?:string;session?:string;cursor?:string;refuse?:boolean};
+type Child={status:string;error?:string;session?:string;cursor?:string;stepStatus?:string};
 type Op={state:string;native_session_id:string|null};
 
 function runtimeWith(children:Record<string,Child>,operations:Record<string,Op>,jobs:string[]=[]){
@@ -16,8 +16,8 @@ function runtimeWith(children:Record<string,Child>,operations:Record<string,Op>,
  const prepared:string[]=[],resumed:string[]=[],requeued:string[]=[];
  const runtime=Object.create(CezarRuntime.prototype);
  Object.assign(runtime,{
-  store:{getRun:(runId:string)=>{const child=children[runId.slice(4)];return child&&{id:runId,status:child.status,error:child.error,
-   graphState:child.cursor?{cursor:child.cursor}:undefined,steps:[{id:'task',sessionId:child.session}]};}},
+  store:{getRun:(runId:string)=>{const child=children[runId.slice(4)];return child&&{id:runId,status:child.status,error:child.error,workflowDef:{name:'(planned)'},
+   graphState:child.cursor?{cursor:child.cursor}:undefined,steps:[{id:'task',status:child.stepStatus??'pending',sessionId:child.session}]};}},
   ledger:{pool:{query:async(sql:string,params:string[])=>{
    if(sql.startsWith('SELECT * FROM ac_intents'))return {rows:[{id:params[0]}]};
    if(sql.includes('FROM ac_operations')){const op=operations[String(params[0]).slice(3)];return {rows:op?[op]:[]};}
@@ -26,7 +26,7 @@ function runtimeWith(children:Record<string,Child>,operations:Record<string,Op>,
   }}},
   nativeImplementation:{prepareRecovery:async(intent:{id:string})=>{prepared.push(intent.id.slice(7));return true;}},
   resumeManagedRecord:async(intent:{id:string})=>{resumed.push(intent.id.slice(7));return true;},
-  requeueUnstartedRecord:async(intent:{id:string})=>{const id=intent.id.slice(7);if(children[id]?.refuse)throw new Refusal('MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');requeued.push(id);return true;},
+  requeueUnstartedRecord:async(intent:{id:string})=>{requeued.push(intent.id.slice(7));return true;},
  });
  return {recover:()=>runtime.recoverLaunchedUnits(recipe,ids,{contextId:'c',epoch:2},true) as Promise<boolean>,prepared,resumed,requeued,prune:(id:string)=>{delete children[id];}};
 }
@@ -77,11 +77,15 @@ test('every unit done lets the parent replay the launch',async()=>{
  assert.deepEqual(s.prepared,['a','b']);assert.deepEqual(s.resumed,[]);
 });
 
-test('an unstarted unit that cannot be proven unstarted refuses the plan after its siblings were handled',async()=>{
- const s=runtimeWith({a:{status:'waiting',error:PARKED,refuse:true},b:{status:'waiting',error:PARKED}},
+test('a plan that will be refused queues none of its healthy unstarted units again',async()=>{
+ // a ran a step without a cursor: not provably unstarted. b is healthy but would be paid inside a refused plan.
+ const s=runtimeWith({a:{status:'waiting',error:PARKED,stepStatus:'running'},b:{status:'waiting',error:PARKED}},
   {a:{state:'registered',native_session_id:null},b:{state:'registered',native_session_id:null}});
  await assert.rejects(s.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_UNSTARTED_UNCERTAIN');
- assert.deepEqual(s.prepared,['a','b']);assert.deepEqual(s.requeued,['b']);
+ assert.deepEqual(s.prepared,['a','b']);assert.deepEqual(s.requeued,[]);
+ const failed=runtimeWith({a:{status:'failed',session:'s-a'},b:{status:'waiting',error:PARKED}},{a:started('s-a'),b:{state:'registered',native_session_id:null}});
+ await assert.rejects(failed.recover(),(e:unknown)=>e instanceof Refusal&&e.code==='MANAGED_RECOVERY_UNIT_FAILED');
+ assert.deepEqual(failed.prepared,['b']);assert.deepEqual(failed.requeued,[]);
 });
 
 // requeueUnstartedRecord itself: store, manager and ledger shells.
