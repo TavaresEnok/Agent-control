@@ -26,3 +26,14 @@ Projeto reaberto no AC em 29/11/2026, a partir do ramo `teste/ondas-1-4` (commit
 - 02/12 11:37 UTC: promovido `7d3ac9d9` (retomada dos 142 planos estacionados que nunca começaram, sem fila travada). 11:38 o ajust voltou a programar. Codex fora até 06/12 04:05 UTC; Gemini pede login (`auth_required`).
 - 02/12 16:33 UTC: titular informou a volta do Codex e do ajust; marcas de cota liberadas (`releasePersonalAccount`) e NexoISP despausado. 16:36 o Codex programa (gpt-6.2-sol) e 16:38 o ajust também (Sonnet 5.5); o job do ajust que esperava a cota retomou e terminou.
 - 02/12 17:01 UTC: o Codex programador falhava sempre (`NATIVE_FINALIZER_SCOPE_MISMATCH`, nenhum arquivo gravado) porque o AppArmor do host bloqueava o sandbox `bwrap` (`kernel.apparmor_restrict_unprivileged_userns=1`). O titular instalou /etc/apparmor.d/bwrap; às 17:02 o primeiro job do Codex programador concluiu. Codex de volta aos programadores do combo equilibrado.
+- 02/12 20:29–21:14 UTC (Parte 1 — ordem do titular):
+  - Promovido `0ae4621f` (sobre `761716b5`, modelo Gemini por conta com `@geminiplus` / `gemini-4-hydrogen` e ressalvas de documentação fechadas; suíte completa 412/412, 2.470 testes).
+  - Contas vivas atualizadas: Gemini Plus (`72242467`, Hydrogen) e Gemini Neon (`5ea26b79`, Neon) compartilhadas com `NexoISP`; `@gemini` apontado para Gemini Neon; Gemini antiga (`30962cc3`) desabilitada via `account-remove --sim`; combo `equilibrado` aplicado em `NexoISP` e `ispagent` (7 programadores por contexto, Max `@reserva` fora de revisor/QA/programadores/exames).
+  - Promovido `e8eb6881` (`22ed6cc9` + `e8eb6881`: reserva do gerente `claude-opus-5-5 medium` no `@claude`, regras da Max atualizadas em `AGENTS.md` e `docs/USO-PESSOAL.md`, e limpeza segura de `trustedWorkspaces` da pasta de login do `agy` sem deixar conta/home órfã em `src/account-add.ts`; suíte completa 412/412, 2.471 testes). Reserva Opus `@claude` aplicada ao gerente no combo `equilibrado`.
+- 02/12 (Parte 2 — economia de cota, QA por modelo mantido ativo):
+  - `230f9cc6`: rebase serializado antes do primeiro QA e da primeira revisão quando a base já andou.
+  - `7d2274a0`: correção incremental no mesmo ramo após recusa do revisor, com teto (`1..2`), estacionamento e aviso ao titular.
+  - `b5724772`: agrupamento de achados do mesmo arquivo em lotes de até 5 por plano de correção (separando `dependencias`).
+  - `f8c504db`: revisor por regra fixa de risco (`src/review-risk.ts`), com família/conta distinta do autor no comum e fallback Opus no `@claude` para alto risco (sem usar Max `@reserva`).
+  - `0473f553`: desduplicação de avisos `intent.held` por `(context_id, intentId, code)` entre reinícios.
+  - NexoISP (`71a979e7`, rodada `6fbf7b37`) mantido **pausado** aguardando liberação do titular.
