@@ -127,3 +127,40 @@ test('descarte de diretório legado incompleto com prefixo ambíguo preserva os 
     assert.match(await readFile(join(second.directory, 'run.json'), 'utf8'), new RegExp(secondId));
   });
 });
+
+test('migração 130 aceita achados de 3 e 4 dígitos (ACH-001..ACH-9999) e recusa formatos inválidos', async () => {
+  assert.ok(process.env.AC_TEST_DATABASE_URL);
+  const database = await isolatedDatabase(process.env.AC_TEST_DATABASE_URL, 'vmod130ach4');
+  const ledger = new Ledger(database.url);
+  try {
+    await ledger.migrate();
+    const principal = 'owner-ach4';
+    const projectId = randomUUID();
+    await ledger.pool.query('INSERT INTO ac_projects VALUES($1,$2)', [projectId, 'Projeto']);
+    await ledger.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')", [projectId, principal]);
+    await ledger.createContext(principal, projectId, randomUUID());
+    const {contextId} = await ledger.ensureExamContext(principal, projectId, 'qa');
+    const authority = await ledger.acquire(principal, contextId, randomUUID(), 'test-ach4', 60);
+    const runId = randomUUID(), intent = randomUUID();
+    await ledger.pool.query(`INSERT INTO ac_intents (id,context_id,principal_id,digest,command,operation_id,run_id,manager_epoch,plan_revision)
+      VALUES ($1,$2,$3,$4,'{}'::jsonb,$5,$6,$7,0)`, [intent, contextId, principal, '0'.repeat(64), randomUUID(), randomUUID(), authority.epoch]);
+    await ledger.pool.query(`INSERT INTO ac_verify_runs(id,project_id,context_id,intent_id,principal_id,commit_id,status,report_dir,module)
+      VALUES($1,$2,$3,$4,$5,$6,'done','/tmp/r','qa')`, [runId, projectId, contextId, intent, principal, 'a'.repeat(40)]);
+    for (const id of ['ACH-001', 'ACH-999', 'ACH-1000', 'ACH-9999']) {
+      await ledger.pool.query(`INSERT INTO ac_verify_findings(run_id,achado_id,status,severity,file,line,payload)
+        VALUES($1,$2,'provavel','media','src/a.ts',1,'{}'::jsonb)`, [runId, id]);
+    }
+    const saved = (await ledger.pool.query('SELECT achado_id FROM ac_verify_findings WHERE run_id=$1 ORDER BY achado_id', [runId])).rows.map(r => r.achado_id);
+    assert.deepEqual(saved, ['ACH-001', 'ACH-1000', 'ACH-999', 'ACH-9999']);
+    for (const bad of ['ACH-12', 'ACH-10000', 'BAD-001']) {
+      await assert.rejects(
+        ledger.pool.query(`INSERT INTO ac_verify_findings(run_id,achado_id,status,severity,file,line,payload)
+          VALUES($1,$2,'provavel','media','src/a.ts',1,'{}'::jsonb)`, [runId, bad]),
+        /ac_verify_findings_achado_id_check/,
+      );
+    }
+  } finally {
+    await ledger.pool.end();
+    await database.close();
+  }
+});
