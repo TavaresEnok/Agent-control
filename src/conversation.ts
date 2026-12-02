@@ -495,6 +495,8 @@ export class ConversationEndpoint {
     const contextPaused=Boolean((await this.ledger.pool.query('SELECT paused FROM ac_contexts WHERE id=$1',[this.options.authority.contextId])).rows[0]?.paused);
     let recoveryFailure:unknown;
     try{await this.runtime.reconcileCancellations(this.options.authority,this.options.principal);}catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure=error;}
+    // Read before recovery and the serial-queue checks: a plan waiting only for quota does not hold the queue.
+    await this.runtime.refreshQuotaWaiting?.().catch(containFailure('QUOTA_WAITING_READ_FAILED',undefined));
     if(!contextPaused){
       try{for(const held of await this.runtime.recoverManaged(this.options.authority)??[])await this.holdIntent(held.intent,'recovery',held.error);}
       catch(error){if(!workflowRuntimeParkingReason(error))recoveryFailure??=error;}
@@ -530,10 +532,11 @@ export class ConversationEndpoint {
       return rank(a)-rank(b);
     }):intents.rows;
     // A plan parked for reconciliation that this tick's recovery did not re-queue cannot progress now: it must not keep
-    // the serial queue occupied forever. One whose unit recovery re-queued counts through hasActiveExecutionPlan.
+    // the serial queue occupied forever. One whose unit recovery re-queued counts through hasActiveExecutionPlan. Neither
+    // does a plan live only through host jobs waiting for their account's quota (quotaWaitingPlan).
     const parkedRun=(runId:string)=>{const run=this.runtime.store?.getRun?.(runId) as {status?:string;error?:string;askParked?:unknown;attentionRequest?:unknown}|undefined;
       return run?.status==='waiting'&&run.error===MANAGED_PARKED&&!run.askParked&&!run.attentionRequest;};
-    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||orderedIntents.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state)&&!parkedRun(row.run_id))):false;
+    let serializedExecutionBusy=this.runtime.serializePlans?(Boolean(this.runtime.hasActiveExecutionPlan?.())||orderedIntents.some(row=>!row.cancellation_state&&!this.heldIntents.has(row.id)&&row.command.payload.workflow!=='semantic-proposal-v1'&&row.command.payload.workflow!=='design-readonly-v1'&&row.command.payload.workflow!=='security-verify-readonly-v1'&&!terminalStates.has(row.state)&&!parkedRun(row.run_id)&&!this.runtime.quotaWaitingPlan?.(row.run_id))):false;
     for (const intent of orderedIntents) {
       if(intent.cancellation_state){
         // A confirmed cancellation is the plan's final state: its run no longer needs to wait for a projection.

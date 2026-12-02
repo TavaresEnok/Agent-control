@@ -3,6 +3,7 @@
  "executar": [
   "managed-recovery-units.test.ts",
   "serialized-parked-impasse.test.ts",
+  "serialized-quota-wait.test.ts",
   "host-writer-epoch-retirement.test.ts",
   "run-projection-conflict.test.ts",
   "account-add-claude-login.test.ts",

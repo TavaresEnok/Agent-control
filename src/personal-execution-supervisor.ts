@@ -122,6 +122,11 @@ export class PersonalExecutionSupervisor extends NativeExecutionSupervisor{
   await rm(kept,{force:true});
   await rm(join(p.root,QUOTA_WAIT),{force:true});
  }
+ /** A host job with its quota-wait mark and no stop request (the caller checks the account's exhausted_until). */
+ override async waitingForQuota(jobId:string){
+  const root=this.paths(jobId).root;
+  return Boolean(await lstat(join(root,QUOTA_WAIT)).catch(ignoreMissing))&&!await lstat(join(root,'stop-requested')).catch(ignoreMissing);
+ }
  private async hostRow(id:string){
   return (await this.ledger.pool.query('SELECT * FROM ac_native_execution_jobs WHERE id=$1 AND launch_digest=ANY($2::text[])',[id,hostLaunchDigests])).rows[0];
  }

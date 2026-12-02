@@ -269,13 +269,45 @@ export class CezarRuntime {
   get nativeExecutionReady(){return this.executionEnabled&&Boolean(this.nativeImplementation&&this.engineering?.options.nativeQa&&this.engineering?.options.nativeVerification);}
   get executionMode():'administration-only'|'execution'{return this.executionEnabled?'execution':'administration-only';}
   /** True when another root execution plan in this repo is actively queued or running. A plan whose root is parked
-   * while one of its units was re-queued by recovery is active as well (the unit runs on the plan's behalf). */
+   * while one of its units was re-queued by recovery is active as well (the unit runs on the plan's behalf). A plan live only
+   * through host jobs waiting for quota (refreshQuotaWaiting) is not. */
   hasActiveExecutionPlan(excludeRunId?:string):boolean{
+    const plans=new Map<string,{root:boolean;unit:boolean;waiting:boolean}>();
     for(const run of this.store.listRuns()){
       if(run.id===excludeRunId||(excludeRunId&&run.dispatch?.rootRunId===excludeRunId))continue;
-      if(run.status==='running'||run.status==='queued')return true;
+      if(run.status!=='running'&&run.status!=='queued')continue;
+      if(!this.quotaWaitingRuns?.size)return true;
+      const id=run.dispatch?.rootRunId??run.id,plan=plans.get(id)??{root:false,unit:false,waiting:false};plans.set(id,plan);
+      if(this.quotaWaitingRuns.has(run.id))plan.waiting=true;else if(run.id===id)plan.root=true;else plan.unit=true;
     }
+    // A running root only coordinates its units: with one of them waiting for quota and no other live unit, the plan is idle.
+    for(const plan of plans.values())if(plan.unit||(plan.root&&!plan.waiting))return true;
     return false;
+  }
+  /** True when the plan rooted at `runId` is live only through host jobs waiting for their account's quota. */
+  quotaWaitingPlan(runId:string):boolean{
+    if(!this.quotaWaitingRuns?.size)return false;
+    const runs=this.store.listRuns().filter(run=>(run.id===runId||run.dispatch?.rootRunId===runId)&&(run.status==='running'||run.status==='queued'));
+    return runs.some(run=>this.quotaWaitingRuns.has(run.id))&&runs.every(run=>run.id===runId||this.quotaWaitingRuns.has(run.id));
+  }
+  /** Runs whose host job waits for its account's quota (quota-wait mark, no stop request, account exhausted_until in the
+   * future), read once per manager tick. Under serializePlans such a plan does not hold the serial queue, so the next plan
+   * reaches the combo's reserve. Limit: one plan really runs plus the ones waiting; when an account is back its waiting job
+   * resumes and runs alongside the reserve's plan. A failed read clears the set, so every live run counts as busy again. */
+  private quotaWaitingRuns=new Set<string>();
+  async refreshQuotaWaiting():Promise<void>{
+    if(!this.serializePlans||!this.nativeExecutions.length){this.quotaWaitingRuns=new Set();return;}
+    try{
+      const rows=(await this.ledger.pool.query(`SELECT j.id,j.account_id,j.executor_digest,j.key_fingerprint,i.run_id FROM ac_native_execution_jobs j
+        JOIN ac_intents i ON i.id=j.intent_id AND i.context_id=j.context_id JOIN ac_contexts cx ON cx.id=j.context_id
+        JOIN ac_accounts a ON a.id=j.account_id WHERE cx.project_id=$1 AND j.state='running' AND a.exhausted_until>clock_timestamp()`,[this.projectId])).rows;
+      const next=new Set<string>();
+      for(const job of rows){
+        const supervisor=this.nativeExecutions.find(s=>s.supportsAccount(job.account_id)&&s.executorDigest===job.executor_digest&&s.keyFingerprint===job.key_fingerprint);
+        if(supervisor&&await supervisor.waitingForQuota(job.id))next.add(String(job.run_id));
+      }
+      this.quotaWaitingRuns=next;
+    }catch(error){this.quotaWaitingRuns=new Set();throw error;}
   }
   private managedExecutionReady():boolean{return this.executionEnabled&&Boolean(this.isolated)&&Boolean(this.engineering);}
   async readManagedSourceArtifacts(intent:Intent,authority:Authority):Promise<readonly {unitId:string;artifactId:string;cwd:string}[]>{
