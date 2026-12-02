@@ -267,12 +267,22 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
     // 1. reconcileIntegrationResult MUST NOT prematurely close the integrate stage with A0's BASE_MOVED rejection.
     await engineering.reconcileIntegrationResult(planD.intent, authority2);
     assert.equal((await db.pool.query("SELECT state FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planD.intent.id])).rows[0].state, 'uncertain');
-    // 2. While a rebase child stage is still physically uncertain, prepareUnstartedNode fails closed.
+    // 2. While a rebase child stage (including a verdict-retry stage) is still physically uncertain, prepareUnstartedNode fails closed.
     await db.pool.query("UPDATE ac_stage_operations SET state='uncertain' WHERE intent_id=$1 AND node_id='review' AND state='registered'", [planD.intent.id]);
     assert.equal(await engineering.prepareUnstartedNode(planD.intent, authority2, 'integrate', integrateSessionD), false);
-    // 3. Once the child stage is unstarted ('registered'), prepareUnstartedNode adopts both integrate and child review to epoch 2.
+    // Also test a verdict-retry child session on the rebase attempt.
     await db.pool.query("UPDATE ac_stage_operations SET state='registered' WHERE intent_id=$1 AND node_id='review' AND state='uncertain'", [planD.intent.id]);
+    const reviewBaseSession = (await db.pool.query("SELECT session_id FROM ac_stage_operations WHERE intent_id=$1 AND node_id='review' AND state='registered'", [planD.intent.id])).rows[0].session_id as string;
+    const retryHash = digest({domain: 'review-verdict-retry-v1', parent: reviewBaseSession, attempt: 1});
+    const retrySessionId = `${retryHash.slice(0, 8)}-${retryHash.slice(8, 12)}-5${retryHash.slice(13, 16)}-a${retryHash.slice(17, 20)}-${retryHash.slice(20, 32)}`;
+    await db.pool.query(`INSERT INTO ac_stage_operations(id,intent_id,node_id,session_id,attempt_id,manager_epoch,state)
+      VALUES($1,$2,'review',$3,$4,$5,'uncertain')`, [randomUUID(), planD.intent.id, retrySessionId, randomUUID(), authority.epoch]);
+    assert.equal(await engineering.prepareUnstartedNode(planD.intent, authority2, 'integrate', integrateSessionD), false, 'uncertain rebase verdict-retry stage must fail closed');
+    await db.pool.query("UPDATE ac_stage_operations SET state='registered' WHERE intent_id=$1 AND session_id=$2", [planD.intent.id, retrySessionId]);
+    // 3. Once all rebase child stages (including verdict-retry) are unstarted ('registered'), prepareUnstartedNode adopts them and integrate to epoch 2.
     assert.equal(await engineering.prepareUnstartedNode(planD.intent, authority2, 'integrate', integrateSessionD), true);
+    assert.equal(Number((await db.pool.query('SELECT manager_epoch FROM ac_stage_operations WHERE intent_id=$1 AND session_id=$2', [planD.intent.id, retrySessionId])).rows[0].manager_epoch), authority2.epoch);
+    await db.pool.query('DELETE FROM ac_stage_operations WHERE intent_id=$1 AND session_id=$2', [planD.intent.id, retrySessionId]);
     // 4. Resuming integrate on epoch 2 replays QA, completes review on A1, and integrates cleanly without redoing rebase.
     const resumedSession = engineering.start(planD.intent, authority2, 'integrate', {cwd: repo, userPrompt: 'integrate', sessionId: integrateSessionD});
     await resumedSession.result;
@@ -308,6 +318,30 @@ test('EngineeringStages rebases on BASE_MOVED, re-runs QA and independent review
     await engineering.reconcileIntegrationResult(planF.intent, authority2);
     assert.equal((await db.pool.query("SELECT state FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planF.intent.id])).rows[0].state, 'completed');
     assert.equal(await engineering.canReplayCompleted(planF.intent, authority2, 'integrate', integrateSessionF), true);
+
+    // Canceled intent interrupted mid-rebase (A1 registered in ac_artifact_rebases, no integration intent for A1 yet):
+    // reconcileIntegrationResult settles integrate as completed so plan cancellation confirms instead of wedging.
+    const planG = await makeIntent('g.txt', 'g-from-G\n');
+    await db.pool.query('UPDATE ac_intents SET manager_epoch=$2 WHERE id=$1', [planG.intent.id, authority2.epoch]);
+    await runStage2(planG.intent, 'qa');
+    await runStage2(planG.intent, 'review');
+    const integrateSessionG = randomUUID();
+    let abortOnG = true;
+    engineering.start = ((intent: Intent, auth: typeof authority2, nodeId: string, spec: {cwd: string; userPrompt: string; sessionId: string}, ...rest: unknown[]) => {
+      if (abortOnG && intent.id === planG.intent.id && nodeId === 'review' && rest[4]) {
+        abortOnG = false;
+        return {result: Promise.reject(new Refusal('STAGE_CANCELED')), open: false, sendMessage: () => false, end() {}, interrupt() {}, hardStop() {}};
+      }
+      return (origStart as (...args: unknown[]) => ReturnType<typeof origStart>)(intent, auth, nodeId, spec, ...rest);
+    }) as typeof engineering.start;
+    await assert.rejects(() => runStage2(planG.intent, 'integrate', integrateSessionG), (e: unknown) => e instanceof Refusal && e.code === 'STAGE_CANCELED');
+    engineering.start = origStart;
+    await db.pool.query('INSERT INTO ac_plan_cancellations(intent_id,context_id,requested_by,plan_revision) VALUES($1,$2,$3,$4)',
+      [planG.intent.id, contextId, owner, planG.intent.plan_revision]);
+    await engineering.reconcileIntegrationResult(planG.intent, authority2);
+    const settledG = (await db.pool.query("SELECT state, receipt FROM ac_stage_operations WHERE intent_id=$1 AND node_id='integrate'", [planG.intent.id])).rows[0];
+    assert.equal(settledG.state, 'completed');
+    assert.equal(settledG.receipt.rebaseFailureCode, 'STAGE_CANCELED');
   } finally {
     engineering?.close();
     await db.close();

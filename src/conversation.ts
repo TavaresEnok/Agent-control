@@ -534,6 +534,7 @@ export class ConversationEndpoint {
       if(intent.command.payload.workflow==='design-readonly-v1'||intent.command.payload.workflow==='security-verify-readonly-v1')continue;
       if(contextPaused){
         this.announced.delete('admission-ok|'+intent.run_id);
+        this.announced.delete('serialized-wait|'+intent.id);
         if(intent.command.payload.workflow==='semantic-proposal-v1'){
           const inFlight=(await this.ledger.pool.query("SELECT 1 FROM ac_semantic_planning_calls WHERE intent_id=$1 AND state IN ('uncertain','running','ready') LIMIT 1",[intent.id])).rowCount;
           if(!inFlight){
@@ -566,6 +567,7 @@ export class ConversationEndpoint {
       catch(error){if(!workflowRuntimeParkingReason(error))throw error;
         this.heldIntents.add(intent.id);
         this.announced.delete('admission-ok|'+intent.run_id);
+        this.announced.delete('serialized-wait|'+intent.id);
         await this.notifications.observe(this.options.principal,this.options.authority,this.options.sessionId,{entityId:intent.run_id,source:'admission',planRevision:intent.plan_revision,seq:0,status:'waiting',reason:'RUNTIME_UNAVAILABLE'});continue;}
       if(intent.command.payload.workflow==='semantic-proposal-v1'){
         if(this.runtime.serializePlans&&serializedExecutionBusy){

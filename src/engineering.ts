@@ -33,6 +33,13 @@ const MAX_INTEGRATION_REBASES=3;
 function verdictRetrySession(parent:string,attempt:number){const h=digest({domain:'review-verdict-retry-v1',parent,attempt});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
 function rebaseStageSession(parent:string,attempt:number,node:'qa'|'review'|'judge'){const h=digest({domain:'integration-rebase-stage-v1',parent,attempt,node});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
 function reviewSession(parent:string,index:number){const h=digest({domain:'review-session-v1',parent,index});return `${h.slice(0,8)}-${h.slice(8,12)}-5${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;}
+/** All deterministic child stage sessions (base + verdict-retry chains) belonging to one rebase attempt. */
+function rebaseAttemptSessions(parent:string,attempt:number,requiredReviews:number):string[]{
+ const withRetries=(base:string)=>{const chain=[base];let cur=base;for(let r=1;r<=MAX_VERDICT_RETRIES;r++){cur=verdictRetrySession(cur,r);chain.push(cur);}return chain;};
+ const reviewBase=rebaseStageSession(parent,attempt,'review');
+ const reviewHeads=requiredReviews>1?Array.from({length:requiredReviews},(_,i)=>reviewSession(reviewBase,i)):[reviewBase];
+ return [rebaseStageSession(parent,attempt,'qa'),...withRetries(rebaseStageSession(parent,attempt,'judge')),...reviewHeads.flatMap(withRetries)];
+}
 function stop(child:ChildProcess|undefined){if(!child||child.exitCode!==null||child.signalCode!==null)return;try{if(child.pid)process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}}
 type CorrectionClient=Parameters<Quality['assertCorrectionFailures']>[0];
 /** A finished reviewer turn may reject. Container exit other than zero is infrastructure, not a verdict, and must not open a correction. Judge output never does. */
@@ -486,13 +493,8 @@ export class EngineeringStages{
     EXISTS(SELECT 1 FROM ac_stage_execution_launches l WHERE l.stage_id=s.id) launched,
     EXISTS(SELECT 1 FROM ac_sandbox_jobs j WHERE j.id=s.id) has_job
     FROM ac_stage_operations s LEFT JOIN ac_capacity_grants g ON g.attempt_id=s.attempt_id
-    WHERE s.intent_id=$1 AND s.session_id=ANY($2::uuid[]) FOR UPDATE OF s`,[intent.id,[
-     rebaseStageSession(sessionId,latestRebaseAttempt,'qa'),
-     rebaseStageSession(sessionId,latestRebaseAttempt,'judge'),
-     ...(policy.requiredReviews>1
-       ?Array.from({length:policy.requiredReviews},(_,index)=>reviewSession(rebaseStageSession(sessionId,latestRebaseAttempt,'review'),index))
-       :[rebaseStageSession(sessionId,latestRebaseAttempt,'review')]),
-    ]])).rows:[];
+    WHERE s.intent_id=$1 AND s.session_id=ANY($2::uuid[]) FOR UPDATE OF s`,
+    [intent.id,rebaseAttemptSessions(sessionId,latestRebaseAttempt,policy.requiredReviews)])).rows:[];
    if(rebaseChildStages.some(s=>Number(s.manager_epoch)>authority.epoch))return null;
    const preparations=[...stages.filter(s=>s.state!=='completed'),...rebaseChildStages.filter(s=>s.state!=='completed')];
    for(const stage of preparations){
@@ -955,10 +957,12 @@ export class EngineeringStages{
  async reconcileIntegrationResult(intent:Intent,authority:Authority){
   const saved=await this.ledger.tx(async c=>{
    await this.ledger.fence(c,authority,true);
-   const bound=(await c.query<{principal_id:string;quality_revision:number;target_ref:string;digest:string;stage_id:string;integration_id:string|null;rebase_attempt:number;is_canceled:boolean}>(`SELECT i.principal_id,x.quality_revision,x.target_ref,x.digest,s.id stage_id,t.id integration_id,
-    COALESCE(r.attempt,0) rebase_attempt,
-    EXISTS(SELECT 1 FROM ac_plan_cancellations p WHERE p.intent_id=i.id) is_canceled
+   const bound=(await c.query<{principal_id:string;quality_revision:number;target_ref:string;digest:string;stage_id:string;stage_session_id:string;integration_id:string|null;integration_state:string|null;rebase_attempt:number;is_canceled:boolean;policy_snapshot:unknown;policy_digest:string}>(`SELECT i.principal_id,x.quality_revision,x.target_ref,x.digest,s.id stage_id,s.session_id stage_session_id,
+    t.id integration_id,t.state integration_state,COALESCE(r.attempt,0) rebase_attempt,
+    EXISTS(SELECT 1 FROM ac_plan_cancellations p WHERE p.intent_id=i.id) is_canceled,
+    q.snapshot policy_snapshot,q.digest policy_digest
     FROM ac_intents i JOIN ac_execution_contracts x ON x.intent_id=i.id
+    JOIN ac_quality_policies q ON q.project_id=x.project_id AND q.revision=x.quality_revision
     JOIN ac_stage_operations s ON s.intent_id=i.id AND s.node_id='integrate'
     JOIN ac_operations o ON o.intent_id=i.id
     JOIN ac_artifacts a ON a.intent_id=i.id AND (
@@ -970,12 +974,31 @@ export class EngineeringStages{
     WHERE i.id=$1 AND i.context_id=$2 AND x.project_id=$3 AND s.state IN ('uncertain','running') AND s.manager_epoch<=$4
     ORDER BY COALESCE(r.attempt,0) DESC, (t.state='uncertain') DESC, (t.state='integrated') DESC LIMIT 1`,
     [intent.id,authority.contextId,this.projectId,authority.epoch])).rows[0];
-   if(!bound||!bound.integration_id)return null;
+   if(!bound)return null;
    await this.ledger.authorize(c,bound.principal_id,authority.contextId);
    if(bound.digest!==digest({qualityRevision:bound.quality_revision,targetRef:bound.target_ref}))throw new Refusal('EXECUTION_CONTRACT_MISMATCH');
    const allowed=this.options.allowedTargets??(this.options.targetRef?[this.options.targetRef]:[]);
    if(!allowed.includes(bound.target_ref))throw new Refusal('INTEGRATION_TARGET_FORBIDDEN',403);
-   return {...bound,integration_id:bound.integration_id,rebase_attempt:Number(bound.rebase_attempt)};
+   const rebaseAttempt=Number(bound.rebase_attempt);
+   if(!bound.integration_id||bound.integration_state==='registered'){
+    // A canceled intent interrupted mid-rebase (before CAS started on the latest rebased artifact) has no uncertain Git CAS:
+    // once all grants and rebase child stages are settled, close integrate with the prior BASE_MOVED receipt so cancellation confirms.
+    if(!bound.is_canceled||rebaseAttempt<=0)return null;
+    if((await c.query(`SELECT 1 FROM ac_integration_intents t JOIN ac_artifacts a ON a.id=t.artifact_id
+      WHERE a.intent_id=$1 AND t.target_ref=$2 AND t.state='uncertain' LIMIT 1`,[intent.id,bound.target_ref])).rowCount)return null;
+    if((await c.query("SELECT 1 FROM ac_capacity_grants WHERE intent_id=$1 AND state<>'released' LIMIT 1",[intent.id])).rowCount)return null;
+    if(digest(bound.policy_snapshot)!==bound.policy_digest)throw new Refusal('QUALITY_POLICY_DIGEST_MISMATCH');
+    const policy=QualityPolicy.parse(bound.policy_snapshot);
+    const childSessions=Array.from({length:rebaseAttempt},(_,idx)=>rebaseAttemptSessions(bound.stage_session_id,idx+1,policy.requiredReviews)).flat();
+    if((await c.query("SELECT 1 FROM ac_stage_operations WHERE intent_id=$1 AND session_id=ANY($2::uuid[]) AND state IN ('uncertain','running') LIMIT 1",[intent.id,childSessions])).rowCount)return null;
+    const priorReceipt=(await c.query(`SELECT t.receipt FROM ac_integration_intents t JOIN ac_artifacts a ON a.id=t.artifact_id
+      LEFT JOIN ac_artifact_rebases r ON r.artifact_id=a.id WHERE a.intent_id=$1 AND t.target_ref=$2 AND t.state='rejected'
+      ORDER BY COALESCE(r.attempt,0) DESC LIMIT 1`,[intent.id,bound.target_ref])).rows[0]?.receipt??{status:'rejected',reason:'BASE_MOVED'};
+    await c.query("UPDATE ac_stage_operations SET state='completed',receipt=$2,finished_at=clock_timestamp() WHERE id=$1 AND state IN ('uncertain','running') AND manager_epoch<=$3",
+      [bound.stage_id,{integration:priorReceipt,rebaseFailureCode:'STAGE_CANCELED'},authority.epoch]);
+    return null;
+   }
+   return {...bound,integration_id:bound.integration_id,rebase_attempt:rebaseAttempt};
   });
   if(!saved)return;
   const receipt=await new Integrator(this.ledger,this.options.quality,this.options.git,this.projectId,saved.target_ref)
