@@ -10,7 +10,7 @@ import {tmpdir} from 'node:os';
 import {basename,dirname,join} from 'node:path';
 import {test} from 'node:test';
 import {addProviderAccount,repinGeminiAccount} from '../src/account-add.ts';
-import {GEMINI_MODEL} from '../src/account-roles.ts';
+import {AccountRef,GEMINI_MODEL,GEMINI_MODELS,geminiModelFor} from '../src/account-roles.ts';
 import {Capacity,CapacityPolicy} from '../src/capacity.ts';
 import {Refusal,type Command} from '../src/contracts.ts';
 import {resolveExamChain} from '../src/exam-team.ts';
@@ -18,7 +18,7 @@ import {assertFreshGeminiSession,assertGeminiPinned,GEMINI_TOKEN_FILE,geminiAcce
  geminiPinPath,geminiSettingsRisks,pinGeminiAccount,readGeminiOutput,verifyGeminiPinnedCopy} from '../src/gemini-cli.ts';
 import {Ledger} from '../src/ledger.ts';
 import {NativeExecutionRequest} from '../src/native-execution-shared.ts';
-import {applyPersonalCombo} from '../src/personal-combos.ts';
+import {applyPersonalCombo,writeOwnerCombo} from '../src/personal-combos.ts';
 import {PERSONAL_EGRESS_HOSTS} from '../src/personal-egress.ts';
 import {noteGeminiHostFailure} from '../src/personal-execution-supervisor.ts';
 import {agentConfigNotices,loginNotices} from '../src/personal-health.ts';
@@ -54,6 +54,19 @@ test('agy argv: a fresh headless session, Neon at high, no role skips permission
  assertFreshGeminiSession(['--model','m','--print','use --continue -c --dangerously-skip-permissions']);
  assert.throws(()=>assertFreshGeminiSession(['--print','x','extra']),refused('REVIEW_SESSION_NOT_FRESH'));
  assert.throws(()=>geminiCliArgs({writer:true,model:GEMINI_MODEL,effort:'high',task:'x'.repeat(130*1024)}),refused('EXECUTION_TASK_TOO_LARGE'));
+});
+
+test('Gemini model per account: Neon by default, Hydrogen where the cap allows only it, none above the cap; @geminiplus is an alias',()=>{
+ assert.deepEqual([...GEMINI_MODELS],['gemini-4-neon','gemini-4-hydrogen']);
+ const plus={id:'72242467-8b44-453a-8e49-c0b598d2f5b2',label:'Gemini Plus'},other={id:randomUUID(),label:'Gemini'};
+ assert.equal(geminiModelFor(undefined,plus),GEMINI_MODEL);
+ const settings={accountRoles:{gemini:'Gemini',geminiplus:plus.id},accountCaps:{'@gemini':{models:[GEMINI_MODEL],maxEffort:'high' as const},'@geminiplus':{models:['gemini-4-hydrogen'],maxEffort:'high' as const}}};
+ assert.equal(geminiModelFor(settings,plus),'gemini-4-hydrogen');
+ assert.equal(geminiModelFor(settings,other),GEMINI_MODEL);
+ assert.equal(geminiModelFor({accountCaps:{'Gemini Plus':{models:['gemini-4-hydrogen'],maxEffort:'medium'}}},plus),null);
+ assert.equal(AccountRef.safeParse('@geminiplus').success,true);
+ assert.equal(AccountRef.safeParse('@geminiultra').success,false);
+ assert.deepEqual(geminiCliArgs({writer:true,model:'gemini-4-hydrogen',effort:'high',task:'x'}).slice(0,4),['--model','gemini-4-hydrogen','--effort','high']);
 });
 
 test('agy reply: tokens, structured verdict, and quota or login failures read only from the error field and agy stderr lines',()=>{
@@ -412,6 +425,52 @@ test('account-add gemini logs in through agy in a terminal with auto-update off,
  assert.ok((await lstat(join(f.homes,added.accountId,'.config','antigravity'))).isDirectory());
  assert.ok((await stat(geminiPinPath(f.data,added.accountId))).isFile());
  assert.deepEqual((await readdir(f.homes)).filter(name=>name.startsWith('.login-')),[]);
+ const profiles=async(id:string)=>(await f.ledger.pool.query('SELECT model,effort,role FROM ac_profiles WHERE account_id=$1',[id])).rows;
+ assert.deepEqual(await profiles(added.accountId),[{model:GEMINI_MODEL,effort:'high',role:'programmer'}]);
+ // The Gemini Plus account has no Neon: its cap names Hydrogen, and its default profile follows the cap.
+ const plusCaps={accountRoles:{geminiplus:'Gemini Plus'},accountCaps:{'@geminiplus':{models:['gemini-4-hydrogen'],maxEffort:'high'}}};
+ const plus=await addProviderAccount(f.config(plusCaps),f.ledger,{provider:'gemini',label:'Gemini Plus'},{interactive:true});
+ assert.equal(plus.state,'active');
+ assert.deepEqual(await profiles(plus.accountId),[{model:'gemini-4-hydrogen',effort:'high',role:'programmer'}]);
+ const before=await f.accounts();
+ await assert.rejects(addProviderAccount(f.config({accountCaps:{'Gemini Plus':{models:['gemini-4-hydrogen'],maxEffort:'medium'}}}),f.ledger,{provider:'gemini',label:'Gemini Plus'},{interactive:true}),refused('COMBO_ACCOUNT_CAP_EXCEEDED'));
+ assert.equal(await f.accounts(),before);
+});
+
+test('combo: a Gemini reserve and slot on @geminiplus run Hydrogen on that account; Neon there is skipped by the cap',{skip},async t=>{
+ const database=await isolatedDatabase(databaseUrl!,'geminiplus'),db=new Ledger(database.url),dir=await mkdtemp(join(tmpdir(),'ac-gemini-plus-'));
+ t.after(async()=>{await db.close();await database.close();await rm(dir,{recursive:true,force:true});});
+ await db.migrate();
+ await db.pool.query("UPDATE ac_installation_activation SET mode='personal' WHERE id=1");
+ const principal='gemini-plus-owner',project=randomUUID(),capacity=new Capacity(db);
+ await db.pool.query('INSERT INTO ac_projects VALUES($1,$2)',[project,'GeminiPlus']);
+ await db.pool.query("INSERT INTO ac_memberships VALUES($1,$2,'owner')",[project,principal]);
+ await db.pool.query('INSERT INTO ac_control_admins VALUES($1)',[principal]);
+ await capacity.configure(principal,{programmingLimit:10,evaluationLimit:4});
+ const ids:Record<string,string>={};
+ for(const [provider,label] of [['claude','Claude'],['gemini','Gemini'],['gemini','Gemini Plus']] as const){
+  const id=randomUUID();ids[label]=id;
+  await capacity.addAccount(principal,project,{id,provider,label,resourceIdentity:provider+':'+id,mode:'synthetic',eligibility:'documented_supported',eligibilitySource:'synthetic://gemini',maxConcurrent:4});
+  await capacity.observeQuota(principal,id,{status:'available',source:'synthetic://gemini',ttlSeconds:3600});
+ }
+ // The account that existed before the cap got the Neon profile from account-add; the combo leaves it unused.
+ await capacity.registerModel(principal,{provider:'gemini',model:GEMINI_MODEL,efforts:['high'],roles:['manager','programmer','reviewer','qa','specialist','judge'],source:'synthetic://gemini'});
+ await capacity.addProfile(principal,project,{id:randomUUID(),accountId:ids['Gemini Plus']!,model:GEMINI_MODEL,effort:'high',role:'programmer'});
+ const sonnet={provider:'claude' as const,model:'claude-sonnet-5-5',effort:'medium' as const,account:'@claude'};
+ const hydrogen={provider:'gemini' as const,model:'gemini-4-hydrogen',effort:'high' as const,account:'@geminiplus'};
+ const neon={provider:'gemini' as const,model:GEMINI_MODEL,effort:'high' as const,account:'@gemini'};
+ await writeOwnerCombo(dir,{name:'plus',roles:{manager:sonnet,reviewer:{...sonnet,reserves:[neon,hydrogen]},programmer:{standard:[
+  {...sonnet,reserves:[neon,hydrogen]},{...hydrogen,optional:true},{...neon,account:'@geminiplus',optional:true}]}}});
+ const settings={activation:'personal',accountRoles:{claude:'Claude',gemini:'Gemini',geminiplus:'Gemini Plus'},
+  accountCaps:{'@gemini':{models:[GEMINI_MODEL],maxEffort:'high' as const},'@geminiplus':{models:['gemini-4-hydrogen'],maxEffort:'high' as const}}};
+ const applied=await applyPersonalCombo(db,principal,project,'plus',dir,settings);
+ assert.deepEqual((applied.skippedSlots??[]).map(item=>[item.provider,item.account,item.reason]),[['gemini','@geminiplus','cap']]);
+ const rows=(await db.pool.query('SELECT model,role,enabled FROM ac_profiles WHERE account_id=$1 ORDER BY role,enabled',[ids['Gemini Plus']])).rows;
+ assert.deepEqual(rows,[{model:GEMINI_MODEL,role:'programmer',enabled:false},{model:'gemini-4-hydrogen',role:'programmer',enabled:true},{model:'gemini-4-hydrogen',role:'reviewer',enabled:true}]);
+ const snapshot=CapacityPolicy.parse((await db.pool.query('SELECT snapshot FROM ac_policy_revisions WHERE project_id=$1 AND revision=$2',[project,applied.revision])).rows[0].snapshot);
+ const id=async(account:string,model:string,role:string)=>String((await db.pool.query('SELECT id FROM ac_profiles WHERE account_id=$1 AND model=$2 AND role=$3 AND enabled',[ids[account],model,role])).rows[0]?.id);
+ assert.ok(snapshot.programmerTiers!.standard.includes(await id('Gemini Plus','gemini-4-hydrogen','programmer')));
+ assert.deepEqual(snapshot.roles.reviewer!.emergency,[await id('Gemini',GEMINI_MODEL,'reviewer'),await id('Gemini Plus','gemini-4-hydrogen','reviewer')]);
 });
 
 test('equilibrado with @gemini: Gemini seats, strict isolation skips them, an evaluator never lands on the Gemini programmer account, and a blocked account yields',{skip},async t=>{

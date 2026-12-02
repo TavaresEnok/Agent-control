@@ -5,7 +5,7 @@ import {basename, dirname, join, resolve} from 'node:path';
 import {z} from 'zod';
 import {AccountHomes} from './account-homes.ts';
 import {Capacity} from './capacity.ts';
-import {assertAccountCap,GEMINI_MODEL} from './account-roles.ts';
+import {assertAccountCap,GEMINI_MODEL,geminiModelFor} from './account-roles.ts';
 import {GEMINI_BIN,GEMINI_CLI_ENV,GEMINI_TOKEN_FILE,pinGeminiAccount} from './gemini-cli.ts';
 import {Refusal} from './contracts.ts';
 import {syncInstallationActivation, type Installation} from './installation.ts';
@@ -53,7 +53,14 @@ export const ACCOUNT_ADD_ROLES={
  grok:[{role:'programmer' as const,model:'grok-4.6'}],
  gemini:[{role:'programmer' as const,model:GEMINI_MODEL}],
 };
-/** Effort of the default profiles. Gemini runs only at high (owner's cap: Neon high). */
+/** The default profiles of a new account. A Gemini account gets the Gemini model its cap allows (geminiModelFor; Neon without a
+ * cap, Hydrogen for the Gemini Plus account); a cap that allows none keeps Neon, so assertAccountCap refuses it. */
+function accountAddProfiles(config:Installation,provider:keyof typeof ACCOUNT_ADD_ROLES,account:{id:string;label:string}){
+ if(provider!=='gemini')return ACCOUNT_ADD_ROLES[provider];
+ const model=geminiModelFor(config,account)??GEMINI_MODEL;
+ return ACCOUNT_ADD_ROLES.gemini.map(profile=>({...profile,model}));
+}
+/** Effort of the default profiles. Gemini runs only at high (owner's cap: Neon or Hydrogen high). */
 const ACCOUNT_ADD_EFFORT={codex:'medium',claude:'medium',grok:'medium',gemini:'high'} as const;
 
 export function providerLogin(accountId:string){return sessions.get(accountId)??null;}
@@ -222,7 +229,8 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
  // mapped to either), before any login or ledger write.
  const accountId=randomUUID();
  const effort=ACCOUNT_ADD_EFFORT[provider];
- for(const profile of ACCOUNT_ADD_ROLES[provider])assertAccountCap(config,{id:accountId,label},profile.model,effort);
+ const profiles=accountAddProfiles(config,provider,{id:accountId,label});
+ for(const profile of profiles)assertAccountCap(config,{id:accountId,label},profile.model,effort);
  if(options.adoptHome!==undefined&&provider!=='gemini')throw new Refusal('ACCOUNT_ADOPT_PROVIDER_UNSUPPORTED',400);
  // Claude and Gemini log in interactively and save their own refresh token. The panel and other non-terminal callers cannot drive it.
  if(provider==='claude'&&!options.interactive)throw new Refusal('CLAUDE_LOGIN_TERMINAL_REQUIRED',409);
@@ -264,11 +272,11 @@ export async function addProviderAccount(config:Installation,ledger:Ledger,raw:{
   if(!(await ledger.pool.query('SELECT 1 FROM ac_capacity_config WHERE id=1')).rowCount)
    await capacity.configure(owner,{programmingLimit:4,evaluationLimit:2});
   const subject=createHash('sha256').update(provider+'\0'+accountId).digest('hex');
-  for(const profile of ACCOUNT_ADD_ROLES[provider])
+  for(const profile of profiles)
    await capacity.registerModel(owner,{provider,model:profile.model,efforts:provider==='gemini'?['high']:['low','medium','high'],roles:[...ACCOUNT_ADD_MODEL_ROLES],source:'personal://account-add'});
   registered=accountId;
   await capacity.addAccount(owner,projectId,{id:accountId,provider,label,resourceIdentity:provider+':'+subject,mode:'subscription_cli',eligibility:'documented_supported',eligibilitySource:'personal://owner',maxConcurrent:2});
-  for(const profile of ACCOUNT_ADD_ROLES[provider])
+  for(const profile of profiles)
    await capacity.addProfile(owner,projectId,{id:randomUUID(),accountId,model:profile.model,effort,role:profile.role});
   await capacity.observeQuota(owner,accountId,{status:'available',source:'personal://account-add',ttlSeconds:3600});
   const login:ProviderLogin={accountId,provider,label,state:'pending'};

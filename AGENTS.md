@@ -21,7 +21,7 @@ Só regras vigentes. Regra nova do titular substitui a antiga no mesmo lugar, se
   - correções comuns: Sonnet 5.5 `medium`;
   - correções graves (segurança, banco, arquitetura): Opus 5.5 `medium`.
 - Os modelos do Antigravity (`agy`) entram antes do Claude quando a conta tiver cota. Nos combos `complexo`, `intermediário` e `economia` o Codex aparece só como reserva do revisor; fora deles fica desligado até o titular reativar. O Grok foi retirado e não volta para a fila.
-- As equipes dos projetos usam o combo `equilibrado`, com a reserva de cada papel na ordem: a própria conta, depois o Gemini (só Gemini 4 Neon `high`, pelo `agy`), depois a Max (sempre a última).
+- As equipes dos projetos usam o combo `equilibrado`, com a reserva de cada papel na ordem: a própria conta, depois o Gemini (Gemini 4 Neon `high` ou, na conta Gemini Plus, Gemini 4 Hydrogen `high`, pelo `agy`), depois a Max (sempre a última).
 - **Front-end:** qualquer `web/`, `upstream/cezar/packages/web` e telas são escritos só por Claude Opus 5.5 ou Fable 5.2.
   - Antes de integrar um ramo, confira `git diff --name-only` nessas pastas.
   - Front-end escrito por outro modelo é desfeito e refeito.

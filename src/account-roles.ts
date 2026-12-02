@@ -2,10 +2,14 @@ import {z} from 'zod';
 import {Refusal} from './contracts.ts';
 import type {Effort} from './effort.ts';
 
-/** Gemini 4 Neon as `agy --model` names it (agy 1.5.19; the effort goes in `--effort`, so no `-high` suffix). */
+/** Gemini 4 Neon as `agy --model` names it (agy 1.5.19; the effort goes in `--effort`, so no `-high` suffix). The default Gemini model. */
 export const GEMINI_MODEL='gemini-4-neon';
-/** Names a combo slot may use as `@<name>`. Each installation maps them to one of its own accounts. */
-export const ACCOUNT_ROLE_NAMES=['reserva','claude','codex','gemini'] as const;
+/** Gemini models the product runs, in order of preference: Neon, then Hydrogen (`gemini-4-hydrogen` in agy's model list), for an
+ * account whose plan has no Neon (the Gemini Plus account). Each account's model comes from its `accountCaps` entry. */
+export const GEMINI_MODELS=[GEMINI_MODEL,'gemini-4-hydrogen'] as const;
+/** Names a combo slot may use as `@<name>`. Each installation maps them to one of its own accounts. `geminiplus` is a second
+ * Gemini account (its cap names its model). */
+export const ACCOUNT_ROLE_NAMES=['reserva','claude','codex','gemini','geminiplus'] as const;
 export type AccountRoleName=typeof ACCOUNT_ROLE_NAMES[number];
 const plain=(value:string)=>value.trim()===value&&!/[\x00-\x1f\x7f]/.test(value);
 /** An account id or label (ac_accounts.label). */
@@ -59,4 +63,9 @@ export function accountCapAllows(settings:AccountSettings|undefined,account:{id:
 /** Refuses a model or effort above the cap of the account `{id,label}`. Every cap key that names this account applies. */
 export function assertAccountCap(settings:AccountSettings|undefined,account:{id:string;label:string},model:string,effort:Effort){
  if(!accountCapAllows(settings,account,model,effort))throw new ComboAccountRefusal('COMBO_ACCOUNT_CAP_EXCEEDED',account.label,`${model} ${effort}`);
+}
+
+/** The Gemini model of the account `{id,label}`: the first of GEMINI_MODELS its caps allow at high (Neon when it has no cap). Null when none. */
+export function geminiModelFor(settings:AccountSettings|undefined,account:{id:string;label:string}){
+ return GEMINI_MODELS.find(model=>accountCapAllows(settings,account,model,'high'))??null;
 }
