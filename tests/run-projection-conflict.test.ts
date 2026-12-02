@@ -136,9 +136,9 @@ test('a canceled or orphaned plan run is released to retention, a plan run not y
  try{
   const store=RunStore.open(folder),projected=new Set<string>();
   store.retainSettled=run=>planRunRetained(run,projected);
-  const plan=(status:'cancelled'|'failed')=>{const run=store.createRun({title:'plan',workflow:'w',task:'Intent '+randomUUID(),steps:[]});store.updateRun(run.id,{status});return run;};
+  const plan=(status:'cancelled'|'failed',createdAt:string)=>{const run=store.createRun({title:'plan',workflow:'w',task:'Intent '+randomUUID(),steps:[]});store.updateRun(run.id,{status,createdAt});return run;};
   const filler=()=>{const run=store.createRun({title:'filler',workflow:'w',task:'other',steps:[]});store.updateRun(run.id,{status:'done'});return run;};
-  const canceled=plan('cancelled'),orphan=plan('failed');
+  const canceled=plan('cancelled','2000-01-01T00:00:00.000Z'),orphan=plan('failed','2000-01-01T00:00:01.000Z');
   filler();filler();filler();
   assert.ok(store.getRun(canceled.id)&&store.getRun(orphan.id),'not projected: kept past the quota');
   // The tick marks the run of a confirmed cancellation.
