@@ -13,7 +13,7 @@ import {classifyPersonalText,personalComboRefusal,personalComboRequest,personalC
 import {frontEndPlanNotes,frontEndScopeFor,storedPlanFrontEndRefusal} from './planning.ts';
 import {applyPersonalCombo,describeAppliedCombo} from './personal-combos.ts';
 import {ComboAccountRefusal} from './account-roles.ts';
-import {isRepeatablePersonalNotice,recentPersonalNotices,suppressRepeatedPersonalNotice} from './personal-notice.ts';
+import {PERSONAL_NOTICE_WINDOW_MS,isRepeatablePersonalNotice,recentPersonalNotices,suppressRepeatedPersonalNotice} from './personal-notice.ts';
 import {personalPushBody,type PersonalPushNotice} from './personal-push.ts';
 import type {PanelPage} from './personal-panel-conversation.ts';
 import {announceTeamJobs,failureFacts,reserveAssumptionNotices,teamStatus} from './personal-team-feed.ts';
@@ -60,6 +60,9 @@ export class ConversationEndpoint {
   private readonly conversation: ConversationTransport;
   private lastPendingAt = 0;
   private announced=new Map<string,string>();
+  /** Manager local_ids already stored in ac_personal_messages, hydrated once per process to avoid restart notice storms. */
+  private publishedPersonalLocalIds?:Set<string>;
+  private lastQueueNoticeAt=0;
   /** Team message ids already in the conversation, read once per process (src/personal-team-feed.ts). */
   private readonly teamFeed:{announced:Map<string,string>;published?:Set<string>}={announced:this.announced};
   private teamModelsAt=0;
@@ -338,7 +341,22 @@ export class ConversationEndpoint {
    }
    const message={role:'agent',content:{type:'output',data:{type:'assistant',uuid:localId,message:{role:'assistant',content:[{type:'text',text}]}}},meta:{sentFrom:'cli'}};
    await this.ledger.tx(async c=>{await this.ledger.authorize(c,this.options.principal,this.options.authority.contextId,false);await this.conversation.publishManagerText(localId,text,message,c,0);});
+   this.publishedPersonalLocalIds?.add(localId);
    this.notePersonalPush(localId,text);
+  }
+  private async loadPublishedPersonalLocalIds():Promise<Set<string>|null>{
+   if(this.publishedPersonalLocalIds)return this.publishedPersonalLocalIds;
+   const result=await this.ledger.pool.query<{local_id:string}>(`SELECT local_id FROM ac_personal_messages WHERE context_id=$1 AND role='manager' AND local_id IS NOT NULL`,[this.options.authority.contextId])
+    .catch(containFailure('PERSONAL_PUBLISHED_IDS_UNAVAILABLE',null));
+   if(!result)return null;
+   this.publishedPersonalLocalIds=new Set(result.rows.map(row=>String(row.local_id)));
+   return this.publishedPersonalLocalIds;
+  }
+  private async sayOnce(localId:string,text:string,published?:Set<string>){
+   const seen=published??await this.loadPublishedPersonalLocalIds();
+   if(!seen||seen.has(localId))return;
+   await this.say(localId,text);
+   seen.add(localId);
   }
   /** Schedules a phone alert after the conversation write. A send failure is logged and never blocks the bridge. */
   private notePersonalPush(localId:string,text:string){
@@ -645,11 +663,15 @@ export class ConversationEndpoint {
       if(this.options.personalConversation){
        // Native plans expose progress as run steps; the task intents never change state.
        const labels:Record<string,string>={running:'em andamento',done:'concluída',failed:'falhou'};
-       for(const step of ((run as {steps?:{id:string;name:string;status:string;kind?:string}[]}).steps??[])){
+       const stepPublished=await this.loadPublishedPersonalLocalIds();
+       if(stepPublished)for(const step of ((run as {steps?:{id:string;name:string;status:string;kind?:string}[]}).steps??[])){
         const label=labels[step.status];if(!label||this.announced.get(run.id+'|'+step.id)===label)continue;
-        this.announced.set(run.id+'|'+step.id,label);tickActive=true;
+        this.announced.set(run.id+'|'+step.id,label);
+        const stepLocalId='step-'+stableId(run.id+'|'+step.id+'|'+step.status);
+        if(stepPublished.has(stepLocalId))continue;
+        tickActive=true;
         const name=step.kind==='check'?step.name+': programação':step.name;
-        await this.say('step-'+stableId(run.id+'|'+step.id+'|'+step.status),'Etapa '+name.slice(0,120)+' '+label+'.').catch(containFailure('PERSONAL_STEP_MESSAGE_NOT_PUBLISHED',undefined));
+        await this.sayOnce(stepLocalId,'Etapa '+name.slice(0,120)+' '+label+'.',stepPublished).catch(containFailure('PERSONAL_STEP_MESSAGE_NOT_PUBLISHED',undefined));
        }
       }
       // A status change the native store makes without a new event (a restart parks a run as waiting) keeps its
@@ -716,41 +738,65 @@ export class ConversationEndpoint {
       await this.say('remote-push-'+notice.id+'-'+notice.told,notice.text);
       await markRemotePushNotice(notice.id,notice.told);
      }
-     const children=(await this.ledger.pool.query('SELECT id,state,parent_intent_id,parent_unit_id FROM ac_intents WHERE context_id=$1 AND parent_intent_id IS NOT NULL',[this.options.authority.contextId])).rows;
-     for(const child of children){
-      const label=personalProgressLabel(String(child.state));
-      if(this.announced.get(child.id)===label)continue;
-      this.announced.set(child.id,label);
-      const parent=String(child.parent_intent_id);
-      if(label!=='falhou'){await this.say('progress-'+child.id+'-'+label,'Tarefa '+label+'.');continue;}
-      if(this.replanned.size>0||await this.replanAlreadyRequested()){await this.say('progress-'+child.id+'-'+label,'A tarefa '+String(child.parent_unit_id)+' falhou de novo depois do replanejamento. Veja o erro no painel.');continue;}
-      this.replanned.add(parent);
-      await this.say('progress-'+child.id+'-'+label,'A tarefa '+String(child.parent_unit_id)+' falhou. Pedi ao gerente um plano corrigido.');
-      await this.replan(parent,String(child.parent_unit_id)).catch(async()=>{await this.say('replan-failed-'+parent,'Não consegui pedir o replanejamento. Envie o pedido de novo com a correção.');});
-     }
-     // Native plans report failure on the plan intent itself; the task intents stay accepted.
-     // One automatic replan per conversation: a failed replanned plan is only reported.
-     const failedPlans=(await this.ledger.pool.query(`SELECT i.id FROM ac_intents i WHERE i.context_id=$1 AND i.parent_intent_id IS NULL AND i.command->>'action'='plan.start' AND i.state='failed'
-       AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations x WHERE x.intent_id=i.id) ORDER BY i.created_at`,[this.options.authority.contextId])).rows;
-     for(const plan of failedPlans){
-      const id=String(plan.id);
-      if(this.announced.get(id)==='falhou')continue;
-      this.announced.set(id,'falhou');
-      const already=this.replanned.size>0||await this.replanAlreadyRequested();
-      if(already){await this.say('plan-failed-'+id,'O plano falhou de novo depois do replanejamento. Veja o diagnóstico no painel.');continue;}
-      this.replanned.add(id);
-      await this.say('plan-failed-'+id,'O plano falhou. Pedi ao gerente um plano corrigido.');
-      await this.replan(id,'do plano').catch(async()=>{await this.say('replan-failed-'+id,'Não consegui pedir o replanejamento. Envie o pedido de novo com a correção.');});
-     }
-     const claudeLimit=await this.claudeLimitAnnouncement();
-     if(claudeLimit&&this.announced.get('claude-limit')!==claudeLimit.localId){
-      await this.say(claudeLimit.localId,claudeLimit.text).catch(containFailure('CLAUDE_LIMIT_NOTICE_NOT_PUBLISHED',undefined));
-      this.announced.set('claude-limit',claudeLimit.localId);
-     }
-     for(const notice of await reserveAssumptionNotices(this.ledger.pool,this.options.authority.contextId).catch(containFailure('RESERVE_NOTICES_UNAVAILABLE',[]))){
-      if(this.announced.get(notice.localId)==='said')continue;
-      await this.say(notice.localId,notice.text).catch(containFailure('RESERVE_NOTICE_NOT_PUBLISHED',undefined));
-      this.announced.set(notice.localId,'said');
+     const published=await this.loadPublishedPersonalLocalIds();
+     if(published){
+      // Children of native plans stay in state='accepted' permanently; ignore queued children of settled/canceled parents
+      // and throttle repeated 'Tarefa na fila.' notices in memory so restarts never trigger hundreds of PERSONAL_NOTICE_SUPPRESSED lines.
+      const children=(await this.ledger.pool.query(`SELECT c.id,c.state,c.parent_intent_id,c.parent_unit_id
+        FROM ac_intents c JOIN ac_intents p ON p.id=c.parent_intent_id
+        WHERE c.context_id=$1 AND c.parent_intent_id IS NOT NULL
+          AND c.state NOT IN ('canceled','cancelled','cancellation_requested')
+          AND NOT (c.state='accepted' AND (p.state IN ('done','failed','canceled','cancelled')
+            OR EXISTS(SELECT 1 FROM ac_plan_cancellations x WHERE x.intent_id=p.id)))`,[this.options.authority.contextId])).rows;
+      for(const child of children){
+       const label=personalProgressLabel(String(child.state));
+       if(this.announced.get(child.id)===label)continue;
+       if(label==='na fila'&&contextPaused)continue;
+       this.announced.set(child.id,label);
+       const progressId='progress-'+child.id+'-'+label;
+       const parent=String(child.parent_intent_id);
+       if(label!=='falhou'){
+        if(label==='na fila'){
+         if(published.has(progressId))continue;
+         if(this.lastQueueNoticeAt&&now-this.lastQueueNoticeAt<PERSONAL_NOTICE_WINDOW_MS)continue;
+         this.lastQueueNoticeAt=now;
+        }
+        await this.sayOnce(progressId,'Tarefa '+label+'.',published);
+        continue;
+       }
+       if(this.replanned.size>0||published.has('replan-failed-'+parent)||await this.replanAlreadyRequested()){
+        await this.sayOnce(progressId,'A tarefa '+String(child.parent_unit_id)+' falhou de novo depois do replanejamento. Veja o erro no painel.',published);
+        continue;
+       }
+       this.replanned.add(parent);
+       await this.sayOnce(progressId,'A tarefa '+String(child.parent_unit_id)+' falhou. Pedi ao gerente um plano corrigido.',published);
+       await this.replan(parent,String(child.parent_unit_id)).catch(async()=>{await this.sayOnce('replan-failed-'+parent,'Não consegui pedir o replanejamento. Envie o pedido de novo com a correção.',published);});
+      }
+      // Native plans report failure on the plan intent itself; the task intents stay accepted.
+      // One automatic replan per conversation: a failed replanned plan is only reported.
+      const failedPlans=(await this.ledger.pool.query(`SELECT i.id FROM ac_intents i WHERE i.context_id=$1 AND i.parent_intent_id IS NULL AND i.command->>'action'='plan.start' AND i.state='failed'
+        AND NOT EXISTS(SELECT 1 FROM ac_plan_cancellations x WHERE x.intent_id=i.id) ORDER BY i.created_at`,[this.options.authority.contextId])).rows;
+      for(const plan of failedPlans){
+       const id=String(plan.id);
+       if(this.announced.get(id)==='falhou')continue;
+       this.announced.set(id,'falhou');
+       const failedId='plan-failed-'+id;
+       const already=this.replanned.size>0||published.has('replan-failed-'+id)||await this.replanAlreadyRequested();
+       if(already){await this.sayOnce(failedId,'O plano falhou de novo depois do replanejamento. Veja o diagnóstico no painel.',published);continue;}
+       this.replanned.add(id);
+       await this.sayOnce(failedId,'O plano falhou. Pedi ao gerente um plano corrigido.',published);
+       await this.replan(id,'do plano').catch(async()=>{await this.sayOnce('replan-failed-'+id,'Não consegui pedir o replanejamento. Envie o pedido de novo com a correção.',published);});
+      }
+      const claudeLimit=await this.claudeLimitAnnouncement();
+      if(claudeLimit&&this.announced.get('claude-limit')!==claudeLimit.localId){
+       await this.sayOnce(claudeLimit.localId,claudeLimit.text,published).catch(containFailure('CLAUDE_LIMIT_NOTICE_NOT_PUBLISHED',undefined));
+       this.announced.set('claude-limit',claudeLimit.localId);
+      }
+      for(const notice of await reserveAssumptionNotices(this.ledger.pool,this.options.authority.contextId).catch(containFailure('RESERVE_NOTICES_UNAVAILABLE',[]))){
+       if(this.announced.get(notice.localId)==='said')continue;
+       await this.sayOnce(notice.localId,notice.text,published).catch(containFailure('RESERVE_NOTICE_NOT_PUBLISHED',undefined));
+       this.announced.set(notice.localId,'said');
+      }
      }
     }
     this.lastTickActive=tickActive;

@@ -307,3 +307,53 @@ test('serializePlans prioritizes owner requests over automated verify-fix orders
   {status:'waiting',reason:'HUMAN_PAUSED'},
  ]);
 });
+
+test('personal sweep hydrates published manager local_ids once per process, throttles queued-child storms, and preserves replan crash recovery',async()=>{
+ const published:string[]=[],replans:string[]=[];
+ let hydrateQueries=0,paused=true,replanExists=false;
+ const claudeUntil=new Date(Date.now()+60*60_000).toISOString();
+ const s=endpointWith([],async()=>({id:'run-x',status:'done',lastSeq:1}));
+ const origQuery=s.endpoint.ledger.pool.query;
+ s.endpoint.ledger.pool.query=async(sql:string,params:unknown[])=>{
+  const text=String(sql);
+  if(text.includes('SELECT paused FROM ac_contexts'))return {rows:[{paused}]};
+  if(text.includes('SELECT local_id FROM ac_personal_messages')){
+   hydrateQueries++;
+   return {rows:[{local_id:'progress-child-old-integrado'},{local_id:'plan-failed-plan-crash'},{local_id:'claude-limit-'+claudeUntil}]};
+  }
+  if(text.includes('parent_intent_id IS NOT NULL'))return {rows:[
+   {id:'child-old',state:'done',parent_intent_id:'p1',parent_unit_id:'u1'},
+   {id:'child-q1',state:'accepted',parent_intent_id:'p2',parent_unit_id:'u2'},
+   {id:'child-q2',state:'accepted',parent_intent_id:'p2',parent_unit_id:'u3'},
+   {id:'child-q3',state:'accepted',parent_intent_id:'p2',parent_unit_id:'u4'},
+  ]};
+  if(text.includes("i.state='failed'"))return {rows:[{id:'plan-crash'}]};
+  if(text.includes('FROM ac_accounts'))return {rows:[{until:claudeUntil}]};
+  if(text.includes('FROM ac_personal_messages')&&text.includes('age_ms'))return {rows:[]};
+  return origQuery(sql,params);
+ };
+ Object.assign(s.endpoint.ledger,{authorize:async()=>{}});
+ Object.assign(s.runtime,{projectId:'p',store:{listRuns:()=>[],getRun:()=>undefined}});
+ Object.assign(s.endpoint,{
+  options:{...s.endpoint.options,personalConversation:true},
+  replanned:new Set<string>(),
+  titled:new Set<string>(),
+  conversation:{...s.endpoint.conversation,publishManagerText:async(localId:string)=>{published.push(localId);}},
+  replanAlreadyRequested:async()=>replanExists,
+  replan:async(id:string)=>{replans.push(id);replanExists=true;},
+  recoverProposalStarts:async()=>{},
+ });
+ // Tick 1 (paused): claude-limit and child-old skipped; queued children skipped while paused; plan-crash recovers replan without re-publishing plan-failed.
+ await s.tick();
+ assert.equal(hydrateQueries,1);
+ assert.deepEqual(published,[],'already-published notices and paused queued children must not publish');
+ assert.deepEqual(replans,['plan-crash'],'crash between plan-failed notice and replan must still trigger replan');
+ assert.equal(s.logged.filter(l=>l.includes('PERSONAL_NOTICE_SUPPRESSED')).length,0);
+ // Tick 2 (unpaused): hydration is NOT queried again; 3 queued children emit at most 1 notice with 0 PERSONAL_NOTICE_SUPPRESSED.
+ paused=false;
+ s.endpoint.lastPersonalSweepAt=0;
+ await s.tick();
+ assert.equal(hydrateQueries,1,'hydration query must run only once per process');
+ assert.deepEqual(published,['progress-child-q1-na fila'],'multiple queued children must emit at most one queue notice in memory');
+ assert.equal(s.logged.filter(l=>l.includes('PERSONAL_NOTICE_SUPPRESSED')).length,0,'no PERSONAL_NOTICE_SUPPRESSED storm');
+});
